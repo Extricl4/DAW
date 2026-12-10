@@ -69,8 +69,8 @@ TrackHeader::TrackHeader (ViewState& v, te::AudioTrack& t) : track (&t), view (v
         if (auto* vp = track->getVolumePlugin()) vp->setVolumeDb ((float) vol.slider.getValue());
         if (vol.slider.isMouseButtonDown() && onVolumeTip)
         {
-            auto thumb = vol.slider.getPositionOfValue (vol.slider.getValue());
-            onVolumeTip (*track, (float) vol.slider.getValue(), getParentComponent()->getLocalPoint (&vol.slider, juce::Point<int> ((int) thumb + 8, 8)));
+            // the design puts it just past the end of the volume bar
+            onVolumeTip (*track, (float) vol.slider.getValue(), getParentComponent()->getLocalPoint (&vol, juce::Point<int> (vol.getWidth() - 1, vol.getHeight() / 2)));
         }
     };
     vol.slider.onDragEnd = [this] { if (onVolumeTipEnd) onVolumeTipEnd(); };
@@ -226,7 +226,9 @@ void TrackHeader::resized()
         // .arow: 56 px, the indent, the lane icon, the setting, R, the shape, and the value at the right
         auto a = getLocalBounds().withTrimmedTop (view.heightOf (*track)).withTrimmedBottom (1).reduced (10, 0);
         a.removeFromLeft (34 + 6 + 13 + 6);
-        autoParam.setBounds (a.removeFromLeft (150).withSizeKeepingCentre (150, 26)); a.removeFromLeft (6);
+        // .fsel: as wide as its text, at most 150
+        const int pw = juce::jmin (150, juce::GlyphArrangement::getStringWidthInt (Theme::font (12.0f), autoParam.getText()) + 8 + 22 + 2);
+        autoParam.setBounds (a.removeFromLeft (pw).withSizeKeepingCentre (pw, 26)); a.removeFromLeft (6);
         autoRead.setBounds (a.removeFromLeft (22).withSizeKeepingCentre (22, 20)); a.removeFromLeft (6);
         autoShape.setBounds (a.removeFromLeft (22).withSizeKeepingCentre (22, 20));
     }
@@ -262,7 +264,7 @@ void TrackHeader::paint (juce::Graphics& g)
         icon (g, Icons::autoLine, in.removeFromLeft (13).withSizeKeepingCentre (13, 13).toFloat(), dim, 2.2f);
         g.setColour (soft);
         g.setFont (Theme::mono (11.0f, 500));
-        g.drawText (autoValue, in, juce::Justification::centredRight, true);
+        g.drawText (autoValue, in.withLeft (autoShape.getRight() + 6), juce::Justification::centredRight, true);
     }
 }
 
@@ -342,12 +344,17 @@ void TrackHeaders::rebuild()
             h->onMenu = [this] (const juce::MouseEvent& e, te::AudioTrack& tr) { if (onMenu) onMenu (e, &tr); };
             h->onVolumeTip = [this] (te::AudioTrack&, float db, juce::Point<int> at)
             {
-                auto old = tip;
-                tip = { true, at, Fmt::db (db, 2) + " dB" };
-                repaint (juce::Rectangle<int> (old.at.x, old.at.y - 11, 80, 23));
-                repaint (juce::Rectangle<int> (at.x, at.y - 11, 80, 23));
+                // the bubble floats over the timeline too, so it lives on the window, not in this list
+                if (Pop::host == nullptr) return;
+                if (bubble.getParentComponent() != Pop::host.getComponent()) Pop::host->addAndMakeVisible (bubble);
+                auto p = Pop::host->getLocalPoint (this, at);
+                bubble.text = Fmt::db (db, 2) + " dB";
+                bubble.setBounds (p.x, p.y - 11, 78, 26);
+                bubble.setVisible (true);
+                bubble.toFront (false);
+                bubble.repaint();
             };
-            h->onVolumeTipEnd = [this] { tip.on = false; repaint(); };
+            h->onVolumeTipEnd = [this] { bubble.setVisible (false); };
             addAndMakeVisible (h);
         }
         next.add (h);
@@ -389,29 +396,29 @@ void TrackHeaders::paintOverChildren (juce::Graphics& g)
     g.setColour (rulerLine);
     g.fillRect (0, capH - 1, getWidth(), 1);
 
-    // the volume bubble while dragging a track's volume
-    if (tip.on)
-    {
-        juce::Path p;
-        auto o = tip.at.toFloat().translated (0.0f, -11.0f);
-        p.startNewSubPath (o.x + 0.5f, o.y + 11.0f);
-        p.lineTo (o.x + 7.5f, o.y + 0.5f);
-        p.lineTo (o.x + 73.5f, o.y + 0.5f);
-        p.quadraticTo (o.x + 77.5f, o.y + 0.5f, o.x + 77.5f, o.y + 4.5f);
-        p.lineTo (o.x + 77.5f, o.y + 17.5f);
-        p.quadraticTo (o.x + 77.5f, o.y + 21.5f, o.x + 73.5f, o.y + 21.5f);
-        p.lineTo (o.x + 7.5f, o.y + 21.5f);
-        p.closeSubPath();
-        g.setColour (juce::Colours::black.withAlpha (0.35f));
-        g.fillPath (p, juce::AffineTransform::translation (0.0f, 3.0f));
-        g.setColour (ctl);
-        g.fillPath (p);
-        g.setColour (juce::Colour (0xff5f6267));
-        g.strokePath (p, juce::PathStrokeType (1.0f));
-        g.setColour (white);
-        g.setFont (Theme::mono (11.0f));
-        g.drawText (tip.text, juce::Rectangle<float> (o.x + 7.0f, o.y, 71.0f, 22.0f), juce::Justification::centred, false);
-    }
+}
+
+void TrackHeaders::Bubble::paint (juce::Graphics& g)
+{
+    // .tip: a dark box with a point on its left, at the end of the volume bar
+    juce::Path p;
+    p.startNewSubPath (0.5f, 11.0f);
+    p.lineTo (7.5f, 0.5f);
+    p.lineTo (73.5f, 0.5f);
+    p.quadraticTo (77.5f, 0.5f, 77.5f, 4.5f);
+    p.lineTo (77.5f, 17.5f);
+    p.quadraticTo (77.5f, 21.5f, 73.5f, 21.5f);
+    p.lineTo (7.5f, 21.5f);
+    p.closeSubPath();
+    g.setColour (juce::Colours::black.withAlpha (0.35f));
+    g.fillPath (p, juce::AffineTransform::translation (0.0f, 3.0f));
+    g.setColour (juce::Colour (0xff2c2d30));
+    g.fillPath (p);
+    g.setColour (juce::Colour (0xff5f6267));
+    g.strokePath (p, juce::PathStrokeType (1.0f));
+    g.setColour (Theme::white);
+    g.setFont (Theme::mono (11.0f));
+    g.drawText (text, juce::Rectangle<float> (7.0f, 0.0f, 71.0f, 22.0f), juce::Justification::centred, false);
 }
 
 void TrackHeaders::mouseDown (const juce::MouseEvent& e)

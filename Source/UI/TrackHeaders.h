@@ -72,7 +72,12 @@ private:
     ViewState& view;
     juce::OwnedArray<TrackHeader> headers;
     juce::ValueTree watched;
-    struct Tip { bool on = false; juce::Point<int> at; juce::String text; } tip;     // the volume bubble
+    struct Bubble : public juce::Component                  // the volume bubble (.tip) while dragging a volume bar
+    {
+        Bubble()  { setInterceptsMouseClicks (false, false); setOpaque (false); }
+        juce::String text;
+        void paint (juce::Graphics&) override;
+    } bubble;
 
     void rebuild();
     void layout();
