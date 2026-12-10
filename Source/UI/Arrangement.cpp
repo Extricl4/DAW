@@ -12,6 +12,7 @@ ClipView::ClipView (ViewState& v, te::Clip& c) : clip (&c), view (v)
 {
     setInterceptsMouseClicks (false, false);
     setOpaque (false);
+    setAccessible (false);      // the timeline itself is what screen readers and the keyboard deal with
     if (auto* w = dynamic_cast<te::WaveAudioClip*> (&c))
         thumb = std::make_unique<te::SmartThumbnail> (c.edit.engine, w->getPlaybackFile(), *this, &c.edit);
 }
@@ -416,6 +417,7 @@ void Lanes::rebuild()
         }
     clipViews.clear();          // whatever is left belongs to deleted clips
     clipViews.swapWith (next);
+    ++lookGeneration;           // something in the project changed: every clip draws itself again
 
     // forget selections of clips that are gone
     for (auto it = view.selectedClips.begin(); it != view.selectedClips.end();)
@@ -443,22 +445,101 @@ void Lanes::cancelDrag()
     dragged = false;
 }
 
+// Everything that changes how a clip looks, apart from where it sits. Each clip keeps a picture of itself and
+// is only drawn again when this changes, so scrolling and the moving playhead just reuse the pictures.
+juce::int64 Lanes::lookOf (const ClipView& cv) const
+{
+    return lookOf (cv, cv.clip->getTrack());
+}
+
+juce::int64 Lanes::lookOf (const ClipView& cv, const te::Track* track) const
+{
+    juce::int64 h = lookGeneration;
+    h = h * 1000003 + juce::roundToInt (view.pxPerBeat * 1000.0);
+    h = h * 1000003 + cv.getWidth();
+    h = h * 1000003 + cv.getHeight();
+    h = h * 31 + (view.isSelected (*cv.clip) ? 1 : 0);
+    h = h * 31 + (track != nullptr && track->itemID == view.selectedTrack ? 1 : 0);
+    h = h * 31 + (cv.preview.isEmpty() ? 0 : 1);
+    h = h * 1000003 + juce::jmin (0, cv.getX());    // the name follows the left edge when the clip starts off-screen
+    return h;
+}
+
 void Lanes::layoutClips()
 {
+    // where each track's row is, worked out once (clip views are grouped by track, so the last match is usually it)
+    struct Row { const te::Track* track; int top, height; };
+    std::vector<Row> rows;
+    {
+        int y = -view.scrollY;
+        for (auto* t : view.session.tracks())
+        {
+            rows.push_back ({ t, y, view.heightOf (*t) });
+            y += view.rowHeight (*t);
+        }
+    }
+    size_t last = 0;
+    auto rowOf = [&] (const te::Track* t) -> const Row*
+    {
+        if (last < rows.size() && rows[last].track == t) return &rows[last];
+        for (size_t i = 0; i < rows.size(); ++i)
+            if (rows[i].track == t) { last = i; return &rows[i]; }
+        return nullptr;
+    };
+    auto boundsOf = [&] (te::Clip& c, const te::Track* track) -> juce::Rectangle<int>
+    {
+        auto* row = rowOf (track);
+        if (row == nullptr) return {};
+        auto r = c.getEditTimeRange();
+        auto x0 = view.beatToX (view.toBeat (r.getStart())), x1 = view.beatToX (view.toBeat (r.getEnd()));
+        return juce::Rectangle<int>::leftTopRightBottom ((int) std::floor (x0), row->top + 2, (int) std::floor (x1), row->top + row->height - 2);
+    };
+
+    const auto vis = getLocalBounds().expanded (200, 0);
     for (auto* cv : clipViews)
     {
-        auto b = cv->preview.isEmpty() ? clipBounds (*cv->clip) : cv->preview;
-        // keep components a sane size when zoomed far in: clip them to the visible area (plus a margin)
-        auto vis = getLocalBounds().expanded (200, 0);
+        const auto* track = cv->clip->getTrack();
+        auto b = cv->preview.isEmpty() ? boundsOf (*cv->clip, track) : cv->preview;
         auto shown = b.getIntersection (vis.withY (b.getY()).withHeight (b.getHeight()));
-        if (shown.isEmpty() || b.getBottom() < 0 || b.getY() > getHeight()) { cv->setVisible (false); continue; }
+        if (shown.isEmpty() || b.getBottom() < 0 || b.getY() > getHeight())
+        {
+            cv->setVisible (false);
+            if (cv->getCachedComponentImage() != nullptr) cv->setBufferedToImage (false);   // off-screen clips keep no picture
+            continue;
+        }
         cv->setVisible (true);
         cv->setBounds (b);
+
+        // keep a picture only for clips about the size of the screen or smaller (a long take zoomed far in would
+        // make a huge one, mostly of parts nobody sees)
+        const bool buffer = b.getWidth() <= getWidth() + 400 && b.getHeight() <= 1024;
+        if (buffer != (cv->getCachedComponentImage() != nullptr))
+            cv->setBufferedToImage (buffer);
+        if (auto look = lookOf (*cv, track); look != cv->look)
+        {
+            cv->look = look;
+            cv->repaint();
+        }
     }
+}
+
+// Selection and similar changes often only repaint the timeline: catch clips whose picture is out of date
+// before they are drawn, so they are drawn fresh in this same pass.
+void Lanes::refreshLooks()
+{
+    for (auto* cv : clipViews)
+        if (cv->isVisible())
+            if (auto look = lookOf (*cv); look != cv->look)
+            {
+                cv->look = look;
+                if (auto* cache = cv->getCachedComponentImage())
+                    cache->invalidateAll();
+            }
 }
 
 void Lanes::paint (juce::Graphics& g)
 {
+    refreshLooks();
     const int w = getWidth(), h = getHeight();
     g.fillAll (juce::Colour (0xff18191b));
 
@@ -490,16 +571,17 @@ void Lanes::paint (juce::Graphics& g)
     const double end = view.xToBeat (clip.getRight());
     for (int guard = 0; b <= end && guard < 5000; ++guard)
     {
+        // whole pixels (the same rounding as the clips): sharp lines, and much cheaper than soft-edged ones
         auto len = view.barLength (b);
         g.setColour (juce::Colour (0xff3b3e43));
-        g.fillRect ((float) view.beatToX (b), 0.0f, 1.0f, (float) contentBottom);
+        g.fillRect ((int) std::floor (view.beatToX (b)), 0, 1, contentBottom);
         auto step = view.effectiveGrid (b);
         if (step * view.pxPerBeat >= 8.0)
             for (double q = step; q < len - 1e-6; q += step)
             {
                 const bool beat = std::abs (q - std::round (q)) < 1e-6;
                 g.setColour (beat ? juce::Colour (0xff2c2f33) : juce::Colour (0xff25272a));
-                g.fillRect ((float) view.beatToX (b + q), 0.0f, 1.0f, (float) contentBottom);
+                g.fillRect ((int) std::floor (view.beatToX (b + q)), 0, 1, contentBottom);
             }
         b += len;
     }
@@ -573,38 +655,59 @@ void Lanes::paintAuto (juce::Graphics& g, te::AudioTrack& t, juce::Rectangle<int
     g.reduceClipRegion (area);
     juce::Path line;
     const int n = c.getNumPoints();
+    const auto clip = g.getClipBounds().getIntersection (area);
     if (n == 0)
     {
         // no points yet: a dashed line at the current setting
-        float yy = autoY (l, l.param->getCurrentValue());
-        float dashes[] = { 4.0f, 4.0f };
-        juce::Path flat;
-        flat.startNewSubPath (0.0f, yy);
-        flat.lineTo ((float) area.getRight(), yy);
-        juce::PathStrokeType (1.0f).createDashedStroke (line, flat, dashes, 2);
+        const int yy = juce::roundToInt (autoY (l, l.param->getCurrentValue()));
         g.setColour (juce::Colour (0xff5a6068));
-        g.fillPath (line);
+        for (int x = clip.getX() - clip.getX() % 8; x < clip.getRight(); x += 8)
+            g.fillRect (x, yy, 4, 1);
     }
     else
     {
-        // drawn from the engine's own values, so straight, smooth and steps look exactly as they play
-        auto clip = g.getClipBounds().getIntersection (area);
+        // Straight stretches are drawn point to point; only curved ones are traced from the engine's own values
+        // (so smooth and steps look exactly as they play). Only the points near the visible part are read.
         const float x0 = (float) juce::jmax (area.getX(), clip.getX() - 2), x1 = (float) juce::jmin (area.getRight(), clip.getRight() + 2);
-        line.startNewSubPath (x0, autoY (l, c.getValueAt (view.toTime (view.xToBeat (x0)))));
-        for (float x = x0 + 2.0f; x < x1; x += 2.0f)
-            line.lineTo (x, autoY (l, c.getValueAt (view.toTime (view.xToBeat (x)))));
-        line.lineTo (x1, autoY (l, c.getValueAt (view.toTime (view.xToBeat (x1)))));
+        auto xOf = [&] (int i)   { return (float) view.beatToX (view.toBeat (c.getPointTime (i))); };
+        auto yOf = [&] (int i)   { return autoY (l, c.getPointValue (i)); };
+        auto yAt = [&] (float x) { return autoY (l, c.getValueAt (view.toTime (view.xToBeat (x)))); };
+
+        int lo = 0, hi = n;                     // the first point at or right of x0
+        while (lo < hi) { const int mid = (lo + hi) / 2; if (xOf (mid) < x0) lo = mid + 1; else hi = mid; }
+        const int first = juce::jmax (0, lo - 1);
+
+        float px = xOf (first), py = yOf (first);
+        if (px > x0) { line.startNewSubPath (x0, py); line.lineTo (px, py); }   // before the first point: its value
+        else          line.startNewSubPath (px, py);
+        int last = first;
+        for (int i = first; i < n - 1 && px <= x1; ++i)
+        {
+            const float nx = xOf (i + 1), ny = yOf (i + 1);
+            if (c.getPointCurve (i) != 0.0f && nx - px >= 3.0f)
+            {
+                const float a = juce::jmax (px, x0), b = juce::jmin (nx, x1);
+                if (a > px) line.lineTo (a, yAt (a));
+                for (float x = a + 2.0f; x < b; x += 2.0f)
+                    line.lineTo (x, yAt (x));
+            }
+            line.lineTo (nx, ny);
+            px = nx; py = ny; last = i + 1;
+        }
+        if (px < x1) line.lineTo (x1, py);      // after the last point: its value
+        const float lineEnd = juce::jmax (x1, px);
+
         auto fill = line;
-        fill.lineTo (x1, (float) area.getBottom());
-        fill.lineTo (x0, (float) area.getBottom());
+        fill.lineTo (lineEnd, (float) area.getBottom());
+        fill.lineTo (juce::jmin (x0, xOf (first)), (float) area.getBottom());
         fill.closeSubPath();
         g.setColour (Theme::blue.withAlpha (0.12f));
         g.fillPath (fill);
         g.setColour (Theme::blue);
         g.strokePath (line, juce::PathStrokeType (1.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-        for (int i = 0; i < n; ++i)
+        for (int i = first; i <= last; ++i)
         {
-            auto pt = juce::Rectangle<float> (7.0f, 7.0f).withCentre ({ (float) view.beatToX (view.toBeat (c.getPointTime (i))), autoY (l, c.getPointValue (i)) });
+            auto pt = juce::Rectangle<float> (7.0f, 7.0f).withCentre ({ xOf (i), yOf (i) });
             g.setColour (Theme::lane);
             g.fillEllipse (pt);
             g.setColour (Theme::blue);
@@ -1157,8 +1260,8 @@ void ArrangeView::handleAsyncUpdate()
 
 void ArrangeView::changeListenerCallback (juce::ChangeBroadcaster*)
 {
+    lanes.repaint();            // first: then moving each clip adds nothing new to what has to be redrawn
     lanes.layoutClips();
-    lanes.repaint();
     ruler.repaint();
     updateScrollBars();
     lastHeadX = -1;

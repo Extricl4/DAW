@@ -8,6 +8,7 @@
 #include "Bars.h"
 
 class StressTest;
+class Bench;
 
 class MainComponent : public juce::Component,
                       public juce::DragAndDropContainer,
@@ -32,6 +33,7 @@ public:
 
 private:
     friend class StressTest;
+    friend class Bench;
     Session& session;
     juce::PropertiesFile& settings;
     ViewState view { session };

@@ -24,6 +24,7 @@ void Session::closeEdit()
         return;
     if (onEditAboutToChange) onEditAboutToChange();       // the UI lets go of clips, tracks and plugins first
     transport().stop (false, true);
+    auto temp = editPtr->getTempDirectory (false);         // the engine's scratch files for this project
     editPtr.reset();                                       // plugin windows of the old project close with it
 
     // A new project that was never saved and has nothing recorded or imported in it: don't leave an empty
@@ -35,7 +36,11 @@ void Session::closeEdit()
         for (auto& f : dir.findChildFiles (juce::File::findFiles, true))
             if (! f.hasFileExtension (te::editFileSuffix)) { onlyProjectFiles = false; break; }
         if (onlyProjectFiles)
+        {
             dir.deleteRecursively();
+            if (temp.isDirectory() && temp.getFileName().startsWith ("edit_"))
+                temp.deleteRecursively();                  // its waveform caches go too
+        }
     }
     fresh = false;
 }

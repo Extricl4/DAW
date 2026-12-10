@@ -38,8 +38,10 @@ struct ViewState : public juce::ChangeBroadcaster
     double toBeat (te::TimePosition t) const   { return tempo().toBeats (t).inBeats(); }
     te::TimePosition toTime (double beat) const { return tempo().toTime (te::BeatPosition::fromBeats (juce::jmax (0.0, beat))); }
 
-    double beatToX (double beat) const  { return (beat - scrollBeats) * pxPerBeat; }
-    double xToBeat (double x) const     { return x / pxPerBeat + scrollBeats; }
+    // Scrolling moves everything by whole pixels, so clips keep their exact width (and their cached pictures).
+    double scrollPx() const             { return std::round (scrollBeats * pxPerBeat); }
+    double beatToX (double beat) const  { return beat * pxPerBeat - scrollPx(); }
+    double xToBeat (double x) const     { return (x + scrollPx()) / pxPerBeat; }
 
     double barLength (double beat) const
     {

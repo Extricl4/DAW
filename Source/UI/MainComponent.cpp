@@ -78,7 +78,7 @@ MainComponent::MainComponent (Session& s, juce::PropertiesFile& p) : session (s)
     session.onEditChanged = [this] { editChanged(); };
     session.onEditAboutToChange = [this] { releaseEdit(); };
     if (session.hits != nullptr)
-        session.hits->onFound = [this] { arrange.lanes.repaint(); editor.repaint(); };
+        session.hits->onFound = [this] { arrange.lanes.restyleClips(); editor.repaint(); };
     arrange.onRebuilt = [this] { checkEditors(); };
     editChanged();
     setBottomTab (settings.getIntValue ("bottomTab", 0));

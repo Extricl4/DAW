@@ -80,7 +80,8 @@ target_sources(${APP_NAME} PRIVATE
     Source/UI/Bars.cpp
     Source/UI/PluginWindows.cpp
     Source/UI/MainComponent.cpp
-    Source/UI/StressTest.cpp)
+    Source/UI/StressTest.cpp
+    Source/UI/Bench.cpp)
 target_include_directories(${APP_NAME} PRIVATE Source)
 
 target_compile_definitions(${APP_NAME} PRIVATE

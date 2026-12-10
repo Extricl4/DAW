@@ -9,6 +9,7 @@ public:
     void paint (juce::Graphics&) override;
     te::Clip::Ptr clip;
     juce::Rectangle<int> preview;         // while dragging: where the clip will land (empty = not dragging)
+    juce::int64 look = 0;                 // what it was last drawn for (see Lanes::lookOf): redrawn only when that changes
 private:
     ViewState& view;
     std::unique_ptr<te::SmartThumbnail> thumb;
@@ -68,6 +69,7 @@ public:
     void layoutClips();
     void releaseEdit();                                  // the project is closing: drop every clip view and drag
     void cancelDrag();
+    void restyleClips()                                  { ++lookGeneration; layoutClips(); }   // something every clip shows changed
 
     void mouseMove (const juce::MouseEvent&) override;
     void mouseDown (const juce::MouseEvent&) override;
@@ -94,6 +96,10 @@ private:
     enum class Mode { none, move, trimStart, trimEnd, fadeIn, fadeOut, box, drawClip, resizeTrack, autoPoint };
 
     struct AutoLane { te::AudioTrack::Ptr track; te::AutomatableParameter::Ptr param; juce::Rectangle<int> area; };
+    int lookGeneration = 0;
+    juce::int64 lookOf (const ClipView&) const;
+    juce::int64 lookOf (const ClipView&, const te::Track*) const;
+    void refreshLooks();
     AutoLane autoLaneAt (juce::Point<int>) const;
     int autoPointAt (const AutoLane&, juce::Point<int>) const;
     float autoY (const AutoLane&, float value) const;

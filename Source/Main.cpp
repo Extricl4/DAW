@@ -5,6 +5,7 @@
 
 int runSelfTest (te::Engine&, juce::PropertiesFile&);
 void startStressTest (MainComponent&, Session&, const juce::String& commandLine);
+void startBench (MainComponent&, Session&);
 void makeDemoProject (Session&);
 
 namespace
@@ -162,7 +163,7 @@ public:
             session->newProject();
             makeDemoProject (*session);
         }
-        else if (commandLine.contains ("--stress"))
+        else if (commandLine.contains ("--stress") || commandLine.contains ("--bench"))
         {
             session->newProject();
         }
@@ -208,6 +209,9 @@ public:
 
         if (commandLine.contains ("--crashtest"))          // for testing the crash report and the backup
             juce::Timer::callAfterDelay (2500, [] { volatile int* p = nullptr; *p = 1; });
+
+        if (commandLine.contains ("--bench") && window->main != nullptr)
+            startBench (*window->main, *session);
 
         if (commandLine.contains ("--stress") && window->main != nullptr)
             startStressTest (*window->main, *session, commandLine);

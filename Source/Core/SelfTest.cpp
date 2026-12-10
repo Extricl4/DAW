@@ -114,13 +114,16 @@ int runSelfTest (te::Engine& engine, juce::PropertiesFile& props)
 
     // ---- plugins: built-in effect on audio, built-in synth on the instrument track
     s.mark ("plugins");
-    auto rev = s.addBuiltIn (*audio, "reverb");
-    check (rev != nullptr && Session::userPlugins (*audio).size() == 1, "add an effect");
-    check (audio->pluginList.indexOf (rev.get()) < audio->pluginList.indexOf (audio->getVolumePlugin()), "effects sit before the track's volume");
-    auto syn = s.addBuiltIn (*inst, "4osc");
-    check (syn != nullptr && s.instrumentOf (*inst) == syn.get(), "add an instrument");
-    auto syn2 = s.addBuiltIn (*inst, "4osc");
-    check (Session::userPlugins (*inst).size() == 1 && s.instrumentOf (*inst) == syn2.get(), "a new instrument replaces the old one");
+    {
+        // (in a block: a plugin must not outlive its project, and the project is reopened below)
+        auto rev = s.addBuiltIn (*audio, "reverb");
+        check (rev != nullptr && Session::userPlugins (*audio).size() == 1, "add an effect");
+        check (audio->pluginList.indexOf (rev.get()) < audio->pluginList.indexOf (audio->getVolumePlugin()), "effects sit before the track's volume");
+        auto syn = s.addBuiltIn (*inst, "4osc");
+        check (syn != nullptr && s.instrumentOf (*inst) == syn.get(), "add an instrument");
+        auto syn2 = s.addBuiltIn (*inst, "4osc");
+        check (Session::userPlugins (*inst).size() == 1 && s.instrumentOf (*inst) == syn2.get(), "a new instrument replaces the old one");
+    }
 
     // ---- tempo / signature
     s.setBpm (140.0);
