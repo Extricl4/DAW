@@ -135,6 +135,11 @@ namespace Theme
     inline void setKind (juce::Component& c, const char* kind)  { c.getProperties().set ("kind", kind); }
     inline juce::String kindOf (const juce::Component& c)       { return c.getProperties()["kind"].toString(); }
 
+    // Menus, tips and message boxes have round corners, so their windows are see-through outside them. On Windows
+    // they're drawn with the software renderer, whose see-through corners are reliable (Direct2D's could show a
+    // white or black square in each corner). Call it once per window; it applies whenever the window is shown.
+    void keepCornersClear (juce::Component&);
+
     class LookAndFeel : public juce::LookAndFeel_V4
     {
     public:
@@ -164,6 +169,9 @@ namespace Theme
         void getIdealPopupMenuItemSize (const juce::String& text, bool isSeparator, int standardMenuItemHeight, int& w, int& h) override;
         int getPopupMenuBorderSize() override   { return 6; }
         int getMenuWindowFlags() override       { return 0; }
+        void preparePopupMenuWindow (juce::Component& w) override       { keepCornersClear (w); }
+        // no square shadow windows around anything (they showed as dark squares at round corners)
+        std::unique_ptr<juce::DropShadower> createDropShadowerForComponent (juce::Component&) override { return nullptr; }
 
         // selects (.gsel / .fsel / .ssel)
         juce::Font getComboBoxFont (juce::ComboBox&) override;
@@ -182,7 +190,7 @@ namespace Theme
                                               const juce::String& b3, juce::MessageBoxIconType icon, int numButtons, juce::Component* associated) override
         {
             auto* w = juce::LookAndFeel_V4::createAlertWindow (title, message, b1, b2, b3, icon, numButtons, associated);
-            if (w != nullptr) { w->setOpaque (false); w->setDropShadowEnabled (false); }
+            if (w != nullptr) { w->setOpaque (false); w->setDropShadowEnabled (false); keepCornersClear (*w); }
             return w;
         }
         juce::Font getAlertWindowTitleFont() override   { return font (15.0f, 600); }

@@ -70,6 +70,7 @@ PluginWindow::PluginWindow (te::Plugin& p)
       plugin (p)
 {
     tips.setOpaque (false);
+    Theme::keepCornersClear (tips);
     setUsingNativeTitleBar (false);
     setTitleBarHeight (0);
     for (auto* b : { &power, &pin, &close })

@@ -99,6 +99,41 @@ void drawGem (juce::Graphics& g, juce::Rectangle<float> r)
     facet (30, 16, 15, 32, 15, 16, juce::Colour (120, 116, 108));
 }
 
+namespace
+{
+    void useSoftwareRenderer (juce::Component& c)
+    {
+       #if JUCE_WINDOWS
+        if (auto* peer = c.getPeer())
+        {
+            const auto engines = peer->getAvailableRenderingEngines();
+            const int software = juce::jmax (0, engines.indexOf ("Software Renderer"));
+            if (engines.size() > 1 && peer->getCurrentRenderingEngine() != software)
+                peer->setCurrentRenderingEngine (software);
+        }
+       #else
+        juce::ignoreUnused (c);
+       #endif
+    }
+
+    struct CornerKeeper : public juce::ComponentListener
+    {
+        // the window got a new native window (shown again): draw it with the software renderer too
+        void componentParentHierarchyChanged (juce::Component& c) override   { if (c.isOnDesktop()) useSoftwareRenderer (c); }
+        void componentBeingDeleted (juce::Component& c) override             { c.removeComponentListener (this); }
+    };
+}
+
+void keepCornersClear (juce::Component& c)
+{
+    static CornerKeeper keeper;              // holds nothing: one for every window
+    c.removeComponentListener (&keeper);
+    c.addComponentListener (&keeper);
+    c.setOpaque (false);
+    if (c.isOnDesktop())
+        useSoftwareRenderer (c);
+}
+
 juce::Image appIcon()
 {
     return juce::ImageCache::getFromMemory (BinaryData::obsidianicon_png, BinaryData::obsidianicon_pngSize);

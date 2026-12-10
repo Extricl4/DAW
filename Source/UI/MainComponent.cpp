@@ -14,7 +14,8 @@ MainComponent::MainComponent (Session& s, juce::PropertiesFile& p) : session (s)
     setLookAndFeel (&laf);
     juce::LookAndFeel::setDefaultLookAndFeel (&laf);
     setOpaque (true);
-    tooltips.setOpaque (false);         // its corners are round: what's behind them shows, not a white or black square
+    tooltips.setOpaque (false);
+    Theme::keepCornersClear (tooltips);         // its corners are round: what's behind them shows, not a white or black square
     setWantsKeyboardFocus (true);
 
     for (auto* c : std::initializer_list<juce::Component*> { &top, &bottom, &arrange, &headers, &browser, &mixer, &chain, &roll, &editor })
@@ -675,6 +676,7 @@ namespace
             setResizeLimits (640, 360, 16000, 16000);
             tips = std::make_unique<juce::TooltipWindow> (this, 600);     // its buttons' tips (the main window's don't reach here)
             tips->setOpaque (false);
+            Theme::keepCornersClear (*tips);
         }
         ~RollWindow() override
         {
