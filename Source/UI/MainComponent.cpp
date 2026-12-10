@@ -112,6 +112,8 @@ MainComponent::MainComponent (Session& s, juce::PropertiesFile& p) : session (s)
     editChanged();
     setBottomTab (settings.getIntValue ("bottomTab", 0));
     startTimerHz (2);
+    songEnd.startTimerHz (30);
+    juce::Desktop::getInstance().addGlobalMouseListener (&focusFollower);
 
     // anything start-up wants to tell you (a project that couldn't be opened, a crash last time, safe start)
     if (session.startupNote.isNotEmpty())
@@ -131,6 +133,8 @@ MainComponent::MainComponent (Session& s, juce::PropertiesFile& p) : session (s)
 MainComponent::~MainComponent()
 {
     Updater::events().removeChangeListener (this);
+    juce::Desktop::getInstance().removeGlobalMouseListener (&focusFollower);
+    songEnd.stopTimer();
     Updater::onRestartRequested = nullptr;
     PluginWindow::songKeys = nullptr;
     juce::Desktop::getInstance().removeFocusChangeListener (this);
@@ -230,6 +234,64 @@ void MainComponent::reclaimKeyboard()
     auto* focused = juce::Component::getCurrentlyFocusedComponent();
     if ((focused == nullptr || focused == getTopLevelComponent()) && isShowing())
         grabKeyboardFocus();
+}
+
+void MainComponent::FocusFollower::mouseDown (const juce::MouseEvent& e)
+{
+    auto* c = e.eventComponent;
+    if (c == nullptr) return;
+    PianoRoll* r = nullptr;
+    for (auto* p = c; p != nullptr && r == nullptr; p = p->getParentComponent())
+        r = dynamic_cast<PianoRoll*> (p);
+    juce::Component::SafePointer<juce::Component> target;
+    if (r != nullptr)
+        target = r;                                       // the bottom roll or the one in its own window
+    else if (c == &mc || mc.isParentOf (c))
+    {
+        for (auto* p = c; p != nullptr && p != &mc; p = p->getParentComponent())
+            if (p->getWantsKeyboardFocus() && dynamic_cast<juce::Button*> (p) == nullptr && dynamic_cast<juce::Slider*> (p) == nullptr)
+                return;                                   // it takes the keyboard itself (a text box, a list)
+        target = &mc;
+    }
+    else
+        return;                                           // another window (a plugin's): it looks after itself
+    juce::MessageManager::callAsync ([target]
+    {
+        if (target == nullptr || ! target->isShowing()) return;
+        if (auto* f = juce::Component::getCurrentlyFocusedComponent(); f != nullptr && dynamic_cast<juce::TextEditor*> (f) != nullptr)
+            return;                                       // typing a name, say: leave it be
+        target->grabKeyboardFocus();
+    });
+}
+
+void MainComponent::SongEnd::timerCallback()
+{
+    if (! mc.session.hasEdit()) return;
+    auto& tc = mc.session.transport();
+    const auto end = mc.view.endTime();
+    if (tc.getPosition() >= end)
+    {
+        if (tc.isPlaying() || tc.isRecording())
+        {
+            tc.stop (false, false);
+            trimTicks = 15;
+            mc.bottom.refresh();
+        }
+        if (tc.getPosition() > end && ! tc.isUserDragging())
+            tc.setPosition (end);
+    }
+    if (trimTicks > 0)
+    {
+        // the take may have run a moment past the end before it stopped: cut it at the end (part of the take's undo step)
+        --trimTicks;
+        for (auto* t : mc.session.tracks())
+            for (auto* c : t->getClips())
+            {
+                auto r = c->getEditTimeRange();
+                if (r.getStart() < end && r.getEnd() > end)
+                    c->setEnd (end, true);
+            }
+    }
 }
 
 void MainComponent::timerCallback()
@@ -413,6 +475,7 @@ void MainComponent::togglePlay()
             showNoSound();                           // nothing to play through at all
             return;
         }
+        playFrom = tc.getPosition();                 // numpad 0 comes back here
         tc.play (false);
         checkSoundAt = juce::Time::getMillisecondCounter() + 1600;
     }
@@ -563,6 +626,7 @@ void MainComponent::toggleRecord()
         Theme::notify ("Can't record yet", problem, this);
         return;
     }
+    playFrom = tc.getPosition();
     tc.record (false);
     bottom.refresh();
 }
@@ -620,6 +684,20 @@ namespace
         }
         std::unique_ptr<juce::TooltipWindow> tips;
         void closeButtonPressed() override { juce::MessageManager::callAsync ([f = onClose] { f(); }); }
+        // this window in front: its roll is the active area (keys 1, 2, 3 pick the roll's tools, Space plays...)
+        bool keyPressed (const juce::KeyPress& k) override
+        {
+            if (auto* r = dynamic_cast<PianoRoll*> (getContentComponent()); r != nullptr && ! r->hasKeyboardFocus (true))
+                return r->keyPressed (k);                 // (with the keyboard, the roll has already seen the key)
+            return juce::DocumentWindow::keyPressed (k);
+        }
+        void activeWindowStatusChanged() override
+        {
+            juce::DocumentWindow::activeWindowStatusChanged();
+            if (isActiveWindow())
+                if (auto* r = getContentComponent(); r != nullptr && r->isShowing() && ! r->hasKeyboardFocus (true))
+                    r->grabKeyboardFocus();
+        }
         std::function<void()> onClose;
         juce::PropertiesFile& props;
     };
@@ -802,7 +880,7 @@ void MainComponent::nudge (int direction, bool byBar)
         auto stepLen = byBar ? view.barLength (now) : (view.grid > 0 ? view.grid : view.barLength (now));
         auto target = direction > 0 ? std::floor (now / stepLen + 1e-6) * stepLen + stepLen
                                     : std::ceil (now / stepLen - 1e-6) * stepLen - stepLen;
-        session.transport().setPosition (view.toTime (juce::jmax (0.0, target)));
+        session.transport().setPosition (view.clampedTime (target));
         return;
     }
     double first = 1e18;
@@ -869,6 +947,22 @@ bool MainComponent::keyPressed (const juce::KeyPress& k)
     }
 
     if (k == juce::KeyPress::spaceKey)  { togglePlay(); return true; }
+    if ((k.getKeyCode() == juce::KeyPress::numberPad0 || k.getKeyCode() == juce::KeyPress::insertKey) && ! mods.isAnyModifierKeyDown())
+    {
+        // numpad 0 (Insert when Num Lock is off): back to where playback started; twice quickly: back to bar 1
+        auto& tc = session.transport();
+        const auto now = juce::Time::getMillisecondCounter();
+        const bool twice = now - lastReturnKey < 450;
+        lastReturnKey = twice ? 0 : now;
+        if (tc.isPlaying() || tc.isRecording())
+            tc.stop (false, false);
+        tc.setPosition (twice ? te::TimePosition() : juce::jmin (playFrom, view.endTime()));
+        const auto x = view.beatToX (view.toBeat (tc.getPosition()));
+        if (x < 0 || x > arrange.lanes.getWidth() - 20)
+            arrange.scrollToPlayhead();
+        bottom.refresh();
+        return true;
+    }
     if (k.isKeyCode (juce::KeyPress::leftKey) || k.isKeyCode (juce::KeyPress::rightKey)) { nudge (k.isKeyCode (juce::KeyPress::rightKey) ? 1 : -1, mods.isShiftDown()); return true; }
     if (k.isKeyCode (juce::KeyPress::upKey) || k.isKeyCode (juce::KeyPress::downKey))
     {
@@ -1002,11 +1096,46 @@ void MainComponent::clipMenu (te::Clip& c)
     });
 }
 
+void MainComponent::showStartWindow()
+{
+    if (startWindow != nullptr)
+    {
+        startWindow->toFront (true);
+        return;
+    }
+    auto* w = new StartWindow (session, settings);
+    startWindow.reset (w);
+    juce::Component::SafePointer<MainComponent> safe (this);
+    w->onOpen = [safe] (const juce::File& f)
+    {
+        if (safe == nullptr) return;
+        safe->whenSafeToDiscard ([safe, f]
+        {
+            if (safe != nullptr && ! safe->session.open (f))
+                Theme::notify ("Couldn't open \"" + f.getFileNameWithoutExtension() + "\"", safe->session.lastError + "\n\n" + f.getFullPathName(), safe.getComponent());
+        });
+    };
+    w->onOpenOther = [safe] { if (safe != nullptr) safe->openProject(); };
+    w->onDone = [safe]
+    {
+        if (safe == nullptr) return;
+        safe->startWindow.reset();
+        safe->reclaimKeyboard();
+    };
+    if (auto* top = getTopLevelComponent(); top != nullptr && top->isShowing())
+        w->centreAroundComponent (top, w->getWidth(), w->getHeight());
+    else
+        w->centreWithSize (w->getWidth(), w->getHeight());
+    w->setVisible (true);
+    w->enterModalState (true);                  // like Cubase's Hub: pick something first
+}
+
 void MainComponent::fileMenu()
 {
     juce::PopupMenu m;
     DButton::addItem (m, 1, "New project", nullptr, true, {}, "Ctrl+N");
     DButton::addItem (m, 2, juce::String::fromUTF8 ("Open\xe2\x80\xa6"), nullptr, true, {}, "Ctrl+O");
+    DButton::addItem (m, 6, juce::String::fromUTF8 ("Start window\xe2\x80\xa6"));
     m.addSeparator();
     DButton::addItem (m, 3, "Save", nullptr, true, {}, "Ctrl+S");
     DButton::addItem (m, 4, juce::String::fromUTF8 ("Save as\xe2\x80\xa6"), nullptr, true, {}, "Ctrl+Shift+S");
@@ -1025,6 +1154,7 @@ void MainComponent::fileMenu()
             case 3: safe->session.save(); break;
             case 4: safe->saveProjectAs(); break;
             case 5: Dialogs::showExport (safe->session, safe.getComponent()); break;
+            case 6: safe->showStartWindow(); break;
             default: break;
         }
     });

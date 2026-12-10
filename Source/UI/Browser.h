@@ -13,12 +13,11 @@ namespace PluginKinds
     juce::String name (const juce::String& name, const juce::String& maker);   // without the maker's name in front
 }
 
-// Plugin logos: the icon a plugin's VST3 bundle carries for Windows Explorer (PlugIn.ico), if it has one.
-namespace PluginLogos
+// Each maker's colour in the plugin list: Neural DSP light lavender, every other maker its own colour.
+namespace PluginColours
 {
-    juce::Image fromIco (const juce::MemoryBlock&);     // the biggest picture in an .ico (PNG or 32/24-bit bitmap)
-    juce::Image forPlugin (const juce::String& file);   // remembered; empty when the plugin has none
-    void drawMonogram (juce::Graphics&, juce::Rectangle<float>, const juce::String& maker, const juce::String& name);   // the maker's initials on lavender
+    void assign (const juce::StringArray& makers);       // the makers you have: each gets a colour no other one has
+    juce::Colour forMaker (const juce::String& maker);
 }
 
 // The browser down the right (.brow): Effects / Instruments, a search box, then your VST3 plugins in groups.

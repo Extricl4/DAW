@@ -367,6 +367,11 @@ public:
                 juce::Timer::callAfterDelay (1500, [this] { if (engine != nullptr && props != nullptr) Dialogs::scanPlugins (*engine, *props); });
         }
 
+        // the start window (like Cubase's Hub), when the app starts with a new, empty project
+        if ((! testing && session->isFresh() && session->startupNote.isEmpty() && props->getBoolValue ("showStartWindow", true))
+            || commandLine.contains ("--startwindow"))
+            juce::MessageManager::callAsync ([this] { if (window != nullptr && window->main != nullptr) window->main->showStartWindow(); });
+
         // it started: a later crash isn't a start-up problem (that's handled by the backup instead)
         juce::Timer::callAfterDelay (15000, [] { runningFlag.deleteFile(); });
     }

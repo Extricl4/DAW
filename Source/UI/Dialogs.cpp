@@ -1009,6 +1009,8 @@ namespace
             k ("Record", { "R" });
             k ("Loop on / off", { "L" });
             k ("Metronome on / off", { "C" });
+            k ("Back to where playback started", { "Num 0" });
+            k ("Back to bar 1", { "Num 0", "Num 0" });
             k ("Back to the start", { "Home" });
             k ("Selected notes a half step up / down", { "Home", "End" });
             k ("Undo", { "Ctrl", "Z" });
@@ -1024,7 +1026,8 @@ namespace
             k ("Mute selected track", { "M" });
             k ("Solo selected track", { "S" });
             k ("Select track above / below", { up, down });
-            k ("Select, Pencil, Eraser, Split", { "1", "2", "3", "4" });
+            k ("Select, Pencil, Eraser, Split (timeline)", { "1", "2", "3", "4" });
+            k ("Cursor, Pencil, Eraser (piano roll, when clicked last)", { "1", "2", "3" });
             k ("Zoom in / out", { "+", minus });
             k ("Zoom in / out with the mouse", { "Ctrl", "Wheel" });
             k ("Taller / shorter tracks", { "Shift", "Wheel" });

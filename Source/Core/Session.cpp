@@ -122,12 +122,7 @@ void Session::adopt (std::unique_ptr<te::Edit> newEdit, const juce::File& f)
     applyInputs();
     editPtr->getUndoManager().clearUndoHistory();        // nothing to undo in a project that just opened
 
-    auto recent = juce::StringArray::fromLines (settings.getValue ("recent"));
-    recent.removeString (f.getFullPathName());
-    recent.insert (0, f.getFullPathName());
-    recent.removeEmptyStrings();
-    while (recent.size() > 10) recent.remove (10);
-    settings.setValue ("recent", recent.joinIntoString ("\n"));
+    rememberRecent (f);
 
     settings.setValue ("lastProject", file.getFullPathName());
     settings.saveIfNeeded();
@@ -197,11 +192,28 @@ bool Session::open (const juce::File& f)
     return true;
 }
 
+void Session::rememberRecent (const juce::File& f)
+{
+    auto recent = juce::StringArray::fromLines (settings.getValue ("recent"));
+    recent.removeString (f.getFullPathName());
+    recent.insert (0, f.getFullPathName());
+    recent.removeEmptyStrings();
+    while (recent.size() > 20) recent.remove (20);
+    settings.setValue ("recent", recent.joinIntoString ("\n"));
+    auto hidden = juce::StringArray::fromLines (settings.getValue ("startHidden"));   // taken off the start window, now back
+    if (hidden.contains (f.getFullPathName()))
+    {
+        hidden.removeString (f.getFullPathName());
+        settings.setValue ("startHidden", hidden.joinIntoString ("\n"));
+    }
+}
+
 bool Session::save()
 {
     if (editPtr == nullptr || ! te::EditFileOperations (*editPtr).save (true, true, false))
         return false;
     fresh = false;
+    rememberRecent (file);
     autosaveFile().deleteFile();             // the backup is only needed while there are unsaved changes
     return true;
 }
@@ -213,6 +225,7 @@ bool Session::saveAs (const juce::File& newFile)
     fresh = false;
 
     file = newFile;
+    rememberRecent (file);
     settings.setValue ("lastProject", file.getFullPathName());
     sendChangeMessage();
     return true;
@@ -304,6 +317,26 @@ te::AudioTrack* Session::addTrack (TrackKind kind, int insertIndex, juce::String
         t->state.setProperty (stereoProp, true, nullptr);
 
     return t.get();
+}
+
+void Session::renameTrack (te::AudioTrack& t, juce::String newName)
+{
+    newName = newName.trim().substring (0, 40);
+    const auto old = t.getName();
+    if (newName.isEmpty() || newName == old)
+        return;
+    mark ("Rename track");
+    // the parts named after the track (its recordings: "Audio 1 Recording 2") take the new name too
+    for (auto* c : t.getClips())
+    {
+        const auto n = c->getName();
+        if (n == old)                     c->setName (newName);
+        else if (n.startsWith (old + " ")) c->setName (newName + n.substring (old.length()));
+    }
+    t.setName (newName);
+    if (kindOf (t) == TrackKind::fx)
+        editPtr->setAuxBusName (busOf (t), newName);
+    sendChangeMessage();
 }
 
 void Session::deleteTrack (te::AudioTrack& t)

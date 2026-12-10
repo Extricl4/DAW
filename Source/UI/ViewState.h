@@ -37,7 +37,16 @@ struct ViewState : public juce::ChangeBroadcaster
     static int gridIndex (double g)               { for (int i = 0; i < 7; ++i) if (std::abs (gridValue (i) - g) < 1e-9) return i; return 3; }
     static constexpr double minZoom = 1.5, maxZoom = 200000.0;   // in: down to single samples
 
-    void changed()                      { sendChangeMessage(); }
+    // the song is at most 300 bars long: nothing is drawn, played or recorded after that
+    static constexpr int maxBars = 300;
+    double endBeat() const              { return tempo().toBeats (te::tempo::BarsAndBeats { maxBars, {} }).inBeats(); }
+    te::TimePosition endTime() const    { return toTime (endBeat()); }
+    te::TimePosition clampedTime (double beat) const { return toTime (juce::jlimit (0.0, endBeat(), beat)); }
+    int lanesWidth = 0;                 // the timeline's width (set by the arrangement)
+    double maxScroll() const            { return juce::jmax (0.0, endBeat() - lanesWidth / pxPerBeat); }
+    void clampScroll()                  { scrollBeats = juce::jlimit (0.0, maxScroll(), scrollBeats); }
+
+    void changed()                      { clampScroll(); sendChangeMessage(); }
 
     te::TempoSequence& tempo() const    { return session.edit().tempoSequence; }
     double toBeat (te::TimePosition t) const   { return tempo().toBeats (t).inBeats(); }

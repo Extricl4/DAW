@@ -29,17 +29,13 @@ PianoRoll::PianoRoll (ViewState& v) : view (v), vblank (this, [this]
     for (auto* c : std::initializer_list<juce::Component*> { &snapBtn, &gridBox, &hearBtn, &lenBox, &quantizeBtn, &popBtn })
         addAndMakeVisible (c);
 
-    const char* tips[] = { "Cursor: click to select, drag notes to move them, drag the right edge to resize, drag empty space to select several",
-                           "Pencil: click to add a note, drag to set its length",
-                           "Eraser: click or drag over notes to delete them" };
+    const char* tips[] = { "Cursor (1): click to select, drag notes to move them, drag the right edge to resize, drag empty space to select several",
+                           "Pencil (2): click to add a note, drag to set its length",
+                           "Eraser (3): click or drag over notes to delete them" };
     for (int i = 0; i < 3; ++i)
     {
         tools[i].setTooltip (tips[i]);
-        tools[i].onClick = [this, i]
-        {
-            tool = (Tool) i;
-            for (int k = 0; k < 3; ++k) tools[k].setPressed (k == i);
-        };
+        tools[i].onClick = [this, i] { setToolIndex (i); };
     }
     tools[0].setPressed (true);
     snapBtn.setTooltip ("Snap notes to grid");
@@ -93,15 +89,15 @@ PianoRoll::PianoRoll (ViewState& v) : view (v), vblank (this, [this]
             safe->repaint();
         });
     };
-    showVel = view.session.settings.getBoolValue ("rollVelocity", true);
+    showVel = view.session.settings.getBoolValue ("rollVelocityShown", false);    // only when you ask for it
     laneH = juce::jlimit (60, 400, view.session.settings.getIntValue ("rollVelocityHeight", 130));
     velTab.setPressed (showVel);
-    velTab.setTooltip ("Show or hide the velocity lane (drag its top edge to make it taller)");
+    velTab.setTooltip ("Velocity lane: show / hide (drag its top edge to make it taller)");
     velTab.onClick = [this]
     {
         showVel = ! showVel;
         velTab.setPressed (showVel);
-        view.session.settings.setValue ("rollVelocity", showVel);
+        view.session.settings.setValue ("rollVelocityShown", showVel);
         layoutVelocity();
     };
     releaser.fn = [this] { stopNotes(); };
@@ -316,10 +312,7 @@ void PianoRoll::resized()
     namesBtn.setBounds (x, cy - 13, nw, 26);
     popBtn.setBounds (r.getRight() - 28, cy - 13, 28, 26);
     if (big)
-    {
-        const int tw = juce::GlyphArrangement::getStringWidthInt (Theme::font (12.5f, 600), velTab.text) + 32;
-        velTab.setBounds (8, getHeight() - tabsH, tw, tabsH);
-    }
+        velTab.setBounds (r.getRight() - 28 - 6 - 32, cy - 15, 32, 30);        // next to the window button
     if (big && showVel && velH != juce::jmin (laneH, juce::jmax (40, getHeight() - barH - rulerH - tabsH - 120)))
         juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<PianoRoll> (this)] { if (safe != nullptr) safe->layoutVelocity(); });
 }
@@ -564,8 +557,8 @@ void PianoRoll::paint (juce::Graphics& g)
         g.fillRect (hx, grid.getY() - rulerH, 1, grid.getHeight() + rulerH);
     }
 
-    // the tab bar along the bottom of its own window
-    if (big)
+    // the tab bar along the bottom of its own window (none now)
+    if (big && tabsH > 0)
     {
         auto tabs = getLocalBounds().removeFromBottom (tabsH);
         g.setColour (Theme::bar);
@@ -612,7 +605,8 @@ void PianoRoll::mouseMove (const juce::MouseEvent& e)
     bool edge = false;
     auto* n = gridArea().contains (e.getPosition()) ? noteAt (e.getPosition(), edge) : nullptr;
     using MC = juce::MouseCursor;
-    if (velH > 0 && std::abs (e.y - velRow().getY()) <= 3) setMouseCursor (MC::UpDownResizeCursor);
+    if (inRuler (e.getPosition()))             setMouseCursor (MC::NormalCursor);       // the ruler moves the playhead, whatever the tool
+    else if (velH > 0 && std::abs (e.y - velRow().getY()) <= 3) setMouseCursor (MC::UpDownResizeCursor);
     else if (velH > 0 && velArea().contains (e.getPosition()))  setMouseCursor (MC::UpDownResizeCursor);
     else if (tool == Tool::draw)               setMouseCursor (n != nullptr && edge ? MC::LeftRightResizeCursor : MC::CrosshairCursor);
     else if (tool == Tool::erase)              setMouseCursor (MC::PointingHandCursor);
@@ -631,6 +625,13 @@ void PianoRoll::mouseDown (const juce::MouseEvent& e)
     downBeat = xToBeat (e.x);
     auto& seq = clip->getSequence();
 
+    if (inRuler (downPos) && ! e.mods.isPopupMenu())                             // the ruler: drag the playhead, with any tool
+    {
+        mode = Mode::scrub;
+        view.session.transport().setUserDragging (true);
+        seekTo (e.x);
+        return;
+    }
     if (velH > 0 && std::abs (e.y - velRow().getY()) <= 3)                       // the velocity lane's top edge: its height
     {
         mode = Mode::laneSize;
@@ -730,6 +731,11 @@ void PianoRoll::mouseDrag (const juce::MouseEvent& e)
         return;
     }
     if (clip == nullptr) return;
+    if (mode == Mode::scrub)
+    {
+        seekTo (e.x);
+        return;
+    }
     if (mode == Mode::keys)
     {
         // run along the keys: each one sounds as you reach it
@@ -804,8 +810,21 @@ void PianoRoll::mouseDrag (const juce::MouseEvent& e)
     repaint();
 }
 
+void PianoRoll::seekTo (int x)
+{
+    if (clip == nullptr) return;
+    auto& tc = view.session.transport();
+    tc.setPosition (view.clampedTime (contentStart() + juce::jmax (0.0, xToBeat (x))));
+}
+
 void PianoRoll::mouseUp (const juce::MouseEvent&)
 {
+    if (mode == Mode::scrub)
+    {
+        view.session.transport().setUserDragging (false);
+        mode = Mode::none;
+        return;
+    }
     stopNotes();                                  // the note you were holding stops with the mouse
     if (mode == Mode::laneSize)
         view.session.settings.setValue ("rollVelocityHeight", laneH);
@@ -894,8 +913,21 @@ bool PianoRoll::deleteSelected()
     return true;
 }
 
+void PianoRoll::setToolIndex (int i)
+{
+    tool = (Tool) juce::jlimit (0, 2, i);
+    for (int k = 0; k < 3; ++k) tools[k].setPressed (k == (int) tool);
+}
+
 bool PianoRoll::keyPressed (const juce::KeyPress& k)
 {
+    // 1, 2, 3: the roll's own tools while the roll is the active area (4, the arrangement's split, does nothing here)
+    if (! k.getModifiers().isAnyModifierKeyDown())
+    {
+        const auto c = k.getTextCharacter();
+        if (c >= '1' && c <= '3') { setToolIndex (c - '1'); return true; }
+        if (c == '4') return true;
+    }
     if (clip == nullptr) return onOtherKey && onOtherKey (k);
     if (k == juce::KeyPress::deleteKey || k == juce::KeyPress::backspaceKey)
     {

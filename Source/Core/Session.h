@@ -27,6 +27,10 @@ public:
     std::unique_ptr<WavePeaks> peaks;               // what audio files look like, for drawing waveforms
 
     te::Edit& edit() const                          { return *editPtr; }
+    bool hasEdit() const                            { return editPtr != nullptr; }
+    bool isFresh() const                            { return fresh; }     // the new project nothing was done to yet
+    void rememberRecent (const juce::File&);        // top of the recent projects (the start window lists them)
+    void renameTrack (te::AudioTrack&, juce::String newName);   // one undo step; its recordings ("<name> Recording 1") follow
     te::TransportControl& transport() const         { return editPtr->getTransport(); }
     juce::File getFile() const                      { return file; }
     juce::String getTitle() const                   { return file.getFileNameWithoutExtension(); }

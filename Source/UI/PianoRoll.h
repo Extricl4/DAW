@@ -32,6 +32,8 @@ public:
     void quantize();                                    // selected notes (or all) to the grid
     std::function<void()> onPopOut;                     // open in its own window / put back
     void setBig (bool);                                 // in its own window: bigger rows and keys (.roll.big)
+    int toolIndex() const                               { return (int) tool; }
+    void setToolIndex (int);                            // 0 cursor, 1 pencil, 2 eraser (keys 1, 2, 3 while the roll is active)
     void fitToView()                                    { if (clip != nullptr) { needsFit = true; resized(); repaint(); } }
     std::function<bool (const juce::KeyPress&)> onOtherKey;   // play/stop etc. still work while the roll has the keyboard
 
@@ -39,7 +41,9 @@ private:
     friend class StressTest;
     friend class Bench;
     enum class Tool { select, draw, erase };
-    enum class Mode { none, move, resize, box, erase, velocity, draw, keys, laneSize };
+    enum class Mode { none, move, resize, box, erase, velocity, draw, keys, laneSize, scrub };
+    bool inRuler (juce::Point<int> p) const   { auto g = gridArea(); return p.x >= keyW && p.x < g.getRight() && p.y >= g.getY() - rulerH && p.y < g.getY(); }
+    void seekTo (int x);                       // the ruler: the playhead goes here (any tool)
 
     ViewState& view;
     te::MidiClip::Ptr clip;
@@ -55,12 +59,12 @@ private:
                        { DButton::Kind::ibGrp, {}, Theme::Icons::eraser } };
     DButton snapBtn { DButton::Kind::ibGrp, {}, Theme::Icons::snap }, hearBtn { DButton::Kind::ib, {}, Theme::Icons::monitor },
             quantizeBtn { DButton::Kind::btn, "Quantize" }, popBtn { DButton::Kind::ibGrp, {}, Theme::Icons::popout };
-    DButton velTab { DButton::Kind::ftab, "Velocity" };        // its own window: shows / hides the velocity lane
+    DButton velTab { DButton::Kind::ibPanel, "bottom" };       // its own window: shows / hides the velocity lane
     DButton namesBtn { DButton::Kind::btn, "Note names" };      // names on the notes / on the keys (a menu)
     bool namesOnNotes = true, namesOnKeys = true;
-    bool showVel = true;
+    bool showVel = false;
     int laneH = 130;                           // the velocity lane's height in its own window (drag its top edge)
-    static constexpr int tabsH = 34;           // the tab bar along the bottom of its own window
+    static constexpr int tabsH = 0;            // (no tab bar any more: the velocity lane has a button in the top bar)
     juce::ComboBox gridBox, lenBox;
     juce::Rectangle<int> toolGrp, snapGrp, lenLabel;
     int sepX = 0;

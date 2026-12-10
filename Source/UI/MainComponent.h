@@ -6,6 +6,7 @@
 #include "AudioEditor.h"
 #include "Browser.h"
 #include "Bars.h"
+#include "StartWindow.h"
 
 class StressTest;
 class Bench;
@@ -26,6 +27,8 @@ public:
     void mouseDown (const juce::MouseEvent&) override;
     void mouseDrag (const juce::MouseEvent&) override;
     void mouseMove (const juce::MouseEvent&) override;
+
+    void showStartWindow();                         // the start window (your projects, New, Open other)
 
     // Unsaved changes? Asks Save / Don't save / Cancel (without blocking), then runs `then` unless cancelled.
     void whenSafeToDiscard (std::function<void()> then);
@@ -60,12 +63,35 @@ private:
     void restartIntoUpdate();                       // asks to save, then closes; the new version opens the same project
     void offerUpdateRestart();
     juce::uint32 lastAutoRetry = 0;
+    te::TimePosition playFrom;                      // where Play / Record last started (numpad 0 goes back there)
+    juce::uint32 lastReturnKey = 0;
     int bottomTab = 0, bottomH = 300, splitStart = 0;
     juce::Rectangle<int> splitter;
     std::unique_ptr<PianoRoll> popRoll;                   // the piano roll in its own window (the bottom one stays too)
     std::unique_ptr<juce::DocumentWindow> rollWindow;     // that window
+    std::unique_ptr<StartWindow> startWindow;
     void setRollClip (te::MidiClip*);                     // both piano rolls show the same part
     std::set<te::EditItemID> clipsBeforeTake;
+
+    // the song ends after bar 300: playing and recording stop there, and a take is cut off right at the end
+    struct SongEnd : public juce::Timer
+    {
+        explicit SongEnd (MainComponent& m) : mc (m) {}
+        MainComponent& mc;
+        int trimTicks = 0;
+        void timerCallback() override;
+    };
+    SongEnd songEnd { *this };
+
+    // the keyboard follows the mouse: a click in the piano roll makes it the active area (keys 1, 2, 3 pick its
+    // tools), a click anywhere else in the window makes the arrangement active again
+    struct FocusFollower : public juce::MouseListener
+    {
+        explicit FocusFollower (MainComponent& m) : mc (m) {}
+        MainComponent& mc;
+        void mouseDown (const juce::MouseEvent&) override;
+    };
+    FocusFollower focusFollower { *this };
 
     void editChanged();
     void releaseEdit();                           // before the old project is deleted: every panel lets go of it

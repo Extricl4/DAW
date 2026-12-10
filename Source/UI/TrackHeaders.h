@@ -10,6 +10,9 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
     void mouseDown (const juce::MouseEvent&) override;
+    void mouseMove (const juce::MouseEvent&) override;
+    void mouseDrag (const juce::MouseEvent&) override;
+    void mouseUp (const juce::MouseEvent&) override;
     void refresh (int number);
     void tick();                                  // faders and the automation value follow playback
     void startRename();
@@ -38,6 +41,10 @@ private:
     float shownVol = -1000.0f, shownPan = -1000.0f;
 
     bool compact() const        { return view.heightOf (*track) < 56; }
+    // drag the line between two tracks to make the one above it taller or shorter
+    te::AudioTrack* edgeAt (int y) const;
+    te::EditItemID resizing;
+    int resizeStart = 0, resizeDownY = 0;
     juce::Rectangle<int> row (int which) const;
     juce::Rectangle<int> nameArea;
 };
@@ -72,6 +79,7 @@ public:
     void renameTrack (te::AudioTrack&);
 
 private:
+    friend class UITest;
     ViewState& view;
     juce::OwnedArray<TrackHeader> headers;
     juce::ValueTree watched;

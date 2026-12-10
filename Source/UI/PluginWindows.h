@@ -37,7 +37,8 @@ public:
     {
         const auto cmd = k.getModifiers().isCommandDown();
         const auto code = (int) juce::CharacterFunctions::toUpperCase ((juce::juce_wchar) k.getKeyCode());
-        if (songKeys && (k == juce::KeyPress::spaceKey || (cmd && (code == 'Z' || code == 'Y' || code == 'S'))))
+        if (songKeys && (k == juce::KeyPress::spaceKey || k.getKeyCode() == juce::KeyPress::numberPad0
+                         || (cmd && (code == 'Z' || code == 'Y' || code == 'S'))))
         {
             // afterwards, not from inside this window: an undo can remove this very plugin, and its window with it
             juce::MessageManager::callAsync ([k] { if (songKeys) songKeys (k); });

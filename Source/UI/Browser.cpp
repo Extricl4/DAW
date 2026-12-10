@@ -152,100 +152,72 @@ namespace PluginKinds
 }
 
 //==============================================================================
-namespace PluginLogos
+namespace PluginColours
 {
-    static int u16 (const juce::uint8* p) { return p[0] | (p[1] << 8); }
-    static juce::int64 u32 (const juce::uint8* p) { return (juce::int64) (juce::uint32) (p[0] | (p[1] << 8) | (p[2] << 16) | ((juce::uint32) p[3] << 24)); }
-
-    juce::Image fromIco (const juce::MemoryBlock& mb)
+    namespace
     {
-        auto* d = static_cast<const juce::uint8*> (mb.getData());
-        const auto size = (juce::int64) mb.getSize();
-        if (size < 6 || u16 (d) != 0 || u16 (d + 2) != 1) return {};
-        const int count = u16 (d + 4);
-        // the biggest picture (we draw at about 26 px; a big one stays sharp on high-resolution screens)
-        int best = -1, bestW = 0;
-        for (int i = 0; i < count && 6 + 16 * (i + 1) <= size; ++i)
-        {
-            auto* e = d + 6 + 16 * i;
-            const int w = e[0] == 0 ? 256 : e[0];
-            const auto len = u32 (e + 8), off = u32 (e + 12);
-            if (off + len <= size && len > 0 && w > bestW) { best = i; bestW = w; }
-        }
-        if (best < 0) return {};
-        auto* e = d + 6 + 16 * best;
-        const auto len = u32 (e + 8), off = u32 (e + 12);
-        auto* img = d + off;
-        if (len >= 8 && img[0] == 0x89 && img[1] == 'P' && img[2] == 'N' && img[3] == 'G')
-            return juce::PNGImageFormat::loadFrom (img, (size_t) len);
+        const juce::uint32 lavender = 0xffc9bdf3;           // Neural DSP
+        const juce::uint32 palette[] = {
+            0xff4fc1a6,   // teal
+            0xffe6a23c,   // amber
+            0xffe8685a,   // coral
+            0xff5b9cf0,   // blue
+            0xff86c35a,   // green
+            0xffe57fb8,   // pink
+            0xffe3d05a,   // yellow
+            0xffef8a3c,   // orange
+            0xff4cc9e6,   // sky
+            0xffd9576f,   // red
+            0xff8fe0b8,   // mint
+            0xffb8916a,   // brown
+        };
+        constexpr int numColours = (int) std::size (palette);
+        std::map<juce::String, int> assigned;               // maker (lower case) -> its colour
 
-        // a bitmap: its header, then the colours bottom row first, then a 1-bit see-through mask
-        if (len < 40) return {};
-        const int hdr = (int) u32 (img), w = (int) u32 (img + 4), h = (int) u32 (img + 8) / 2, bits = u16 (img + 14);
-        if (w <= 0 || h <= 0 || w > 512 || h > 512 || (bits != 32 && bits != 24)) return {};
-        const int stride = ((w * bits + 31) / 32) * 4, maskStride = ((w + 31) / 32) * 4;
-        if (hdr + (juce::int64) stride * h > len) return {};
-        auto* px = img + hdr;
-        auto* mask = px + stride * h;
-        const bool hasMask = hdr + (juce::int64) stride * h + (juce::int64) maskStride * h <= len;
-        bool anyAlpha = false;
-        if (bits == 32)
-            for (int i = 0; i < w * h && ! anyAlpha; ++i) anyAlpha = px[(i / w) * stride + (i % w) * 4 + 3] != 0;
-        juce::Image out (juce::Image::ARGB, w, h, true);
-        for (int y = 0; y < h; ++y)
-            for (int x = 0; x < w; ++x)
-            {
-                auto* p = px + (h - 1 - y) * stride + x * (bits / 8);
-                juce::uint8 a = 255;
-                if (bits == 32 && anyAlpha) a = p[3];
-                else if (hasMask) a = ((mask[(h - 1 - y) * maskStride + x / 8] >> (7 - x % 8)) & 1) ? 0 : 255;
-                out.setPixelAt (x, y, juce::Colour (p[2], p[1], p[0], a));
-            }
-        return out;
+        bool isNeural (const juce::String& key)             { return key.contains ("neural"); }
+        int slotOf (const juce::String& key)
+        {
+            juce::uint32 h = 2166136261u;                   // FNV-1a: the same on every computer and every run
+            for (auto c : key) { h ^= (juce::uint32) c; h *= 16777619u; }
+            return (int) (h % (juce::uint32) numColours);
+        }
     }
 
-    juce::Image forPlugin (const juce::String& file)
+    void assign (const juce::StringArray& makers)
     {
-        static std::map<juce::String, juce::Image> cache;
-        if (auto it = cache.find (file); it != cache.end()) return it->second;
-        juce::Image logo;
-        juce::File bundle (file);
-        if (juce::File::isAbsolutePath (file) && bundle.isDirectory())
+        // every maker gets its own colour (as long as there are colours left): in alphabetical order, each takes its
+        // usual colour, or the next free one if another maker already has it
+        juce::StringArray keys;
+        for (auto& m : makers)
         {
-            // Windows: the bundle's own icon; also looked for inside it
-            juce::Array<juce::File> tries { bundle.getChildFile ("PlugIn.ico"), bundle.getChildFile ("Plugin.ico"), bundle.getChildFile ("plugin.ico") };
-            for (auto& f : bundle.getChildFile ("Contents").getChildFile ("Resources").findChildFiles (juce::File::findFiles, false, "*.ico"))
-                tries.add (f);
-            for (auto& f : tries)
-                if (f.existsAsFile() && f.getSize() < 4 * 1024 * 1024)
-                {
-                    juce::MemoryBlock mb;
-                    if (f.loadFileAsData (mb)) logo = fromIco (mb);
-                    if (logo.isValid()) break;
-                }
+            auto k = m.trim().toLowerCase();
+            if (k.isNotEmpty() && ! isNeural (k)) keys.addIfNotAlreadyThere (k);
         }
-        cache[file] = logo;
-        return logo;
+        keys.sort (true);
+        std::map<juce::String, int> next;
+        std::vector<bool> taken ((size_t) numColours, false);
+        int used = 0;
+        for (auto& k : keys)
+        {
+            int slot = slotOf (k);
+            if (used < numColours)
+                while (taken[(size_t) slot]) slot = (slot + 1) % numColours;
+            taken[(size_t) slot] = true;
+            ++used;
+            next[k] = slot;
+        }
+        assigned = std::move (next);
     }
 
-    void drawMonogram (juce::Graphics& g, juce::Rectangle<float> r, const juce::String& maker, const juce::String& name)
+    juce::Colour forMaker (const juce::String& maker)
     {
-        // light lavender, with the maker's initials
-        juce::String letters;
-        const PluginKinds::Words words (maker.isNotEmpty() ? maker : name);
-        juce::StringArray parts;
-        for (auto& w : words.list) if (! juce::CharacterFunctions::isDigit (w[0])) parts.add (w);
-        // the camelCase pieces come first in the list, then whole words: use the first two pieces
-        if (parts.size() >= 2 && (maker.isEmpty() || parts[0] != parts[parts.size() - 1]))
-            letters << parts[0].substring (0, 1) << parts[1].substring (0, 1);
-        else if (parts.size() >= 1)
-            letters << parts[0].substring (0, 1);
-        letters = letters.toUpperCase();
-        g.setColour (juce::Colour (0xffc9bdf3));
-        g.fillRoundedRectangle (r, 6.0f);
-        g.setColour (juce::Colour (0xff3a2d6e));
-        g.setFont (Theme::font (letters.length() > 1 ? 10.0f : 11.5f, 700));
-        g.drawText (letters, r, juce::Justification::centred, false);
+        auto key = maker.trim().toLowerCase();
+        if (isNeural (key))
+            return juce::Colour (lavender);
+        if (key.isEmpty())
+            return juce::Colour (0xff8a8d92);                // maker unknown: grey
+        auto it = assigned.find (key);
+        return juce::Colour (palette[it != assigned.end() ? it->second : slotOf (key)]);
     }
 }
 
@@ -258,25 +230,35 @@ public:
 
     struct Row { int group = -1, item = -1; juce::Rectangle<int> r; };
     std::vector<Row> rows;
+    std::vector<juce::Rectangle<int>> cards;       // each group's box: its header and its plugins
     juce::String emptyText;
 
     int layout (int width)
     {
         rows.clear();
-        int y = 2;
+        cards.clear();
+        // each group in its own bordered box (.bcard): the header, a line, then its plugins
+        const int x = 8, w = width - 8 - 12;            // room on the right for the scroll bar
+        int y = 6;
         for (int g = 0; g < (int) owner.groups.size(); ++g)
         {
-            y += 2;
-            rows.push_back ({ g, -1, { 6, y, width - 12, 28 } });
-            y += 28;
-            if (isOpen (g))
+            const int top = y;
+            rows.push_back ({ g, -1, { x, y, w, 30 } });
+            y += 30;
+            if (isOpen (g) && ! owner.groups[(size_t) g].items.empty())
+            {
+                y += 3;
                 for (int i = 0; i < (int) owner.groups[(size_t) g].items.size(); ++i)
                 {
                     const bool two = owner.groups[(size_t) g].items[(size_t) i].maker.isNotEmpty();
                     const int h = two ? 38 : 32;
-                    rows.push_back ({ g, i, { 6, y, width - 12, h } });
+                    rows.push_back ({ g, i, { x + 3, y, w - 6, h } });
                     y += h;
                 }
+                y += 3;
+            }
+            cards.push_back ({ x, top, w, y - top });
+            y += 8;
         }
         if (owner.groups.empty())
             y += 40;
@@ -299,6 +281,29 @@ public:
             g.drawFittedText (emptyText, getLocalBounds().withHeight (60).reduced (14, 12), juce::Justification::topLeft, 3);
             return;
         }
+        // the boxes: a lighter body with a clear border, the header on a band of its own
+        for (int c = 0; c < (int) cards.size(); ++c)
+        {
+            auto card = cards[(size_t) c];
+            if (! g.clipRegionIntersects (card)) continue;
+            auto box = card.toFloat().reduced (0.5f);
+            g.setColour (juce::Colour (0xff26282b));
+            g.fillRoundedRectangle (box, 7.0f);
+            const bool open = card.getHeight() > 30;
+            {
+                juce::Path band;
+                band.addRoundedRectangle (box.getX(), box.getY(), box.getWidth(), 30.0f - 0.5f, 7.0f, 7.0f, true, true, ! open, ! open);
+                g.setColour (juce::Colour (0xff2d3034));
+                g.fillPath (band);
+            }
+            if (open)
+            {
+                g.setColour (juce::Colour (0xff3a3d42));
+                g.fillRect (card.getX() + 1, card.getY() + 30, card.getWidth() - 2, 1);
+            }
+            g.setColour (juce::Colour (0xff42454b));
+            g.drawRoundedRectangle (box, 7.0f, 1.0f);
+        }
         for (int i = 0; i < (int) rows.size(); ++i)
         {
             auto& row = rows[(size_t) i];
@@ -307,10 +312,10 @@ public:
             if (row.item < 0)
             {
                 // .bcat: chevron, NAME, count
-                auto r = row.r.reduced (6, 0).toFloat();
+                auto r = row.r.reduced (10, 0).toFloat();
                 auto chev = juce::Rectangle<float> (10.0f, 10.0f).withCentre ({ r.getX() + 5.0f, r.getCentreY() });
                 Theme::icon (g, isOpen (row.group) ? Theme::Icons::down : Theme::Icons::chev, chev, Theme::dim, 3.0f);   // turned 90 degrees when open
-                g.setColour (Theme::dim);
+                g.setColour (Theme::soft);
                 g.setFont (Theme::font (10.5f, 700).withExtraKerningFactor (0.06f));
                 g.drawText (grp.name.toUpperCase(), r.withTrimmedLeft (16.0f), juce::Justification::centredLeft, false);
                 g.setColour (juce::Colour (0xff6f7276));
@@ -318,29 +323,23 @@ public:
                 g.drawText (juce::String ((int) grp.items.size()), r, juce::Justification::centredRight, false);
                 continue;
             }
-            // .bitem: icon box, name, maker
+            // .bitem: icon box, name, maker; a faint line between plugins
             auto& it = grp.items[(size_t) row.item];
+            if (row.item > 0)
+            {
+                g.setColour (juce::Colour (0xff303236));
+                g.fillRect (row.r.getX() + 8, row.r.getY(), row.r.getWidth() - 16, 1);
+            }
             if (i == hover)
             {
-                g.setColour (Theme::ctl);
+                g.setColour (juce::Colour (0xff34373c));
                 g.fillRoundedRectangle (row.r.toFloat(), 6.0f);
             }
             auto r = row.r.withTrimmedLeft (10).withTrimmedRight (8);
-            // the plugin's own logo (its Windows icon), else its maker's initials
-            auto box = r.removeFromLeft (26).withSizeKeepingCentre (26, 26).toFloat();
-            if (auto logo = PluginLogos::forPlugin (it.file); logo.isValid())
-            {
-                juce::Graphics::ScopedSaveState ss (g);
-                juce::Path clip;
-                clip.addRoundedRectangle (box, 6.0f);
-                g.reduceClipRegion (clip);
-                g.setColour (Theme::ctl);
-                g.fillRect (box);
-                g.setImageResamplingQuality (juce::Graphics::highResamplingQuality);
-                g.drawImage (logo, box, juce::RectanglePlacement::centred);
-            }
-            else
-                PluginLogos::drawMonogram (g, box, it.by, it.name);
+            // a plain square in the maker's colour
+            auto box = r.removeFromLeft (26).withSizeKeepingCentre (22, 22).toFloat();
+            g.setColour (PluginColours::forMaker (it.by));
+            g.fillRoundedRectangle (box, 5.0f);
             r.removeFromLeft (9);
             if (it.maker.isEmpty())
             {
@@ -537,6 +536,13 @@ void Browser::refill()
     int total = 0;
     std::set<juce::String> seen;                  // the same plugin twice (a mono and a stereo version, say): once
     std::map<juce::String, std::vector<Item>> byMakerGroups;
+    {
+        // the makers' colours, from every plugin you have (effects and instruments alike, so they match on both tabs)
+        juce::StringArray makers;
+        for (auto& d : engine.getPluginManager().knownPluginList.getTypes())
+            makers.add (PluginKinds::maker (d.manufacturerName));
+        PluginColours::assign (makers);
+    }
     for (auto& d : engine.getPluginManager().knownPluginList.getTypes())
     {
         if (d.isInstrument != instruments || d.pluginFormatName != "VST3") continue;

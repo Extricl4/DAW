@@ -315,12 +315,7 @@ void MixerStrip::commitRename()
     rename.setVisible (false);
     auto name = rename.getText().trim().substring (0, 40);
     if (track != nullptr && name.isNotEmpty() && name != track->getName())
-    {
-        view.session.mark ("Rename track");
-        track->setName (name);
-        if (Session::kindOf (*track) == TrackKind::fx)
-            view.session.edit().setAuxBusName (view.session.busOf (*track), name);
-    }
+        view.session.renameTrack (*track, name);
     refresh();
 }
 

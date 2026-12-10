@@ -112,6 +112,7 @@ target_sources(${APP_TARGET} PRIVATE
     Source/UI/Browser.cpp
     Source/UI/Bars.cpp
     Source/UI/PluginWindows.cpp
+    Source/UI/StartWindow.cpp
     Source/UI/MainComponent.cpp
     Source/UI/StressTest.cpp
     Source/UI/Bench.cpp)

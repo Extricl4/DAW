@@ -53,7 +53,7 @@ TrackHeader::TrackHeader (ViewState& v, te::AudioTrack& t) : track (&t), view (v
     name.onTextChange = [this]
     {
         auto n = name.getText().trim();
-        if (n.isNotEmpty() && n != track->getName()) { view.session.mark ("Rename track"); track->setName (n); }
+        if (n.isNotEmpty() && n != track->getName()) view.session.renameTrack (*track, n);
         name.setText (track->getName(), juce::dontSendNotification);
     };
 
@@ -280,8 +280,48 @@ void TrackHeader::paint (juce::Graphics& g)
     }
 }
 
+te::AudioTrack* TrackHeader::edgeAt (int y) const
+{
+    // the bottom edge of this row is this track's; the top edge is the bottom of the track above
+    if (y >= getHeight() - 5)
+        return track.get();
+    if (y <= 3)
+    {
+        auto list = view.session.tracks();
+        const int i = list.indexOf (track.get());
+        if (i > 0) return list[i - 1];
+    }
+    return nullptr;
+}
+
+void TrackHeader::mouseMove (const juce::MouseEvent& e)
+{
+    setMouseCursor (edgeAt (e.y) != nullptr ? juce::MouseCursor::UpDownResizeCursor : juce::MouseCursor::NormalCursor);
+}
+
+void TrackHeader::mouseDrag (const juce::MouseEvent& e)
+{
+    if (resizing.isValid())
+        if (auto* t = te::findTrackForID (view.session.edit(), resizing))
+            view.setHeight (*t, resizeStart + (e.getScreenY() - resizeDownY));    // screen position: this row itself may move
+}
+
+void TrackHeader::mouseUp (const juce::MouseEvent&)
+{
+    resizing = {};
+}
+
 void TrackHeader::mouseDown (const juce::MouseEvent& e)
 {
+    resizing = {};
+    if (! e.mods.isPopupMenu())
+        if (auto* t = edgeAt (e.y))
+        {
+            resizing = t->itemID;
+            resizeStart = view.heightOf (*t);
+            resizeDownY = e.getScreenY();
+            return;
+        }
     if (e.mods.isPopupMenu())
     {
         view.selectTrack (track.get());

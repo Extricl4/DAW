@@ -214,6 +214,83 @@ private:
                 for (int i = 0; i < juce::TopLevelWindow::getNumTopLevelWindows(); ++i)
                     window |= dynamic_cast<PluginWindow*> (juce::TopLevelWindow::getTopLevelWindow (i)) != nullptr;
                 check (! reverb && ! window, "Ctrl+Z in a plugin window undoes the song's last step (here: adding that plugin, whose window closes)");
+                ticks = 0;
+                stage = 6;
+                break;
+            }
+            case 6:
+            {
+                auto& v = mc.view;
+                auto& tc = session.transport();
+
+                // drag the line under a track in the track list: the track gets taller
+                if (auto* h = mc.headers.headers[0])
+                {
+                    const int before = v.heightOf (*track());
+                    auto src = juce::Desktop::getInstance().getMainMouseSource();
+                    const auto now = juce::Time::getCurrentTime();
+                    auto ev = [&] (juce::Point<int> p, juce::ModifierKeys m, bool dragged, juce::Point<int> from)
+                    {
+                        return juce::MouseEvent (src, p.toFloat(), m, juce::MouseInputSource::defaultPressure, 0.0f, 0.0f, 0.0f, 0.0f,
+                                                 h, h, now, from.toFloat(), now, 1, dragged);
+                    };
+                    const juce::Point<int> down (60, h->getHeight() - 2);
+                    const juce::ModifierKeys left (juce::ModifierKeys::leftButtonModifier);
+                    h->mouseDown (ev (down, left, false, down));
+                    // (screen positions: the drag reads them, as the row itself may move)
+                    auto moved = juce::MouseEvent (src, (down + juce::Point<int> (0, 30)).toFloat(), left, juce::MouseInputSource::defaultPressure,
+                                                   0.0f, 0.0f, 0.0f, 0.0f, h, h, now, down.toFloat(), now, 1, true);
+                    h->mouseDrag (moved);
+                    h->mouseUp (ev (down + juce::Point<int> (0, 30), {}, true, down));
+                    check (v.heightOf (*track()) == before + 30, "dragging the line under a track in the track list resizes it ("
+                           + juce::String (before) + " -> " + juce::String (v.heightOf (*track())) + " px)");
+                }
+
+                // the song ends after bar 300: no scrolling, seeking or playhead past it
+                const double endBeat = v.endBeat();
+                check (std::abs (endBeat - 1200.0) < 1.0e-6, "at 4/4 the song ends at beat 1200 (end of bar 300)");
+                v.scrollBeats = 1.0e6;
+                v.changed();
+                check (v.scrollBeats <= v.maxScroll() + 1.0e-9 && v.scrollBeats + mc.arrange.lanes.getWidth() / v.pxPerBeat <= endBeat + 1.0e-6,
+                       "the timeline can't be scrolled past bar 300");
+                v.scrollBeats = 0;
+                v.changed();
+                tc.setPosition (v.toTime (endBeat + 40.0));
+                mc.songEnd.timerCallback();
+                check (std::abs (v.toBeat (tc.getPosition()) - endBeat) < 1.0e-6, "the playhead can't stay past bar 300");
+
+                // numpad 0: back to where playback started; twice quickly: back to bar 1
+                mc.playFrom = v.toTime (12.0);                 // started at bar 4
+                tc.setPosition (v.toTime (40.0));
+                mc.keyPressed (juce::KeyPress (juce::KeyPress::numberPad0));
+                const double first = v.toBeat (tc.getPosition());
+                mc.keyPressed (juce::KeyPress (juce::KeyPress::numberPad0));
+                const double second = v.toBeat (tc.getPosition());
+                check (std::abs (first - 12.0) < 1.0e-6 && second < 1.0e-6, "numpad 0 goes back to where playback started, twice to bar 1 ("
+                       + juce::String (first, 2) + ", " + juce::String (second, 2) + ")");
+
+                // keys 1-3 pick the piano roll's tools when it has the keyboard, the timeline's otherwise
+                v.tool = ViewState::Tool::select;
+                mc.roll.keyPressed (juce::KeyPress ('2', {}, '2'));
+                const bool rollPencil = mc.roll.toolIndex() == 1, timelineSame = v.tool == ViewState::Tool::select;
+                mc.keyPressed (juce::KeyPress ('3', {}, '3'));
+                check (rollPencil && timelineSame && v.tool == ViewState::Tool::erase && mc.roll.toolIndex() == 1,
+                       "keys 1-3 change the tools of the area that has the keyboard (piano roll or timeline), not both");
+                mc.roll.setToolIndex (0);
+                v.tool = ViewState::Tool::select;
+                v.changed();
+
+                // renaming a track renames its recordings too
+                if (auto* c = clip())
+                {
+                    c->setName (track()->getName() + " Recording 1");
+                    session.renameTrack (*track(), "Lead guitar");
+                    check (c->getName() == "Lead guitar Recording 1" && track()->getName() == "Lead guitar",
+                           "renaming a track renames its recordings (" + c->getName() + ")");
+                    session.undo();
+                    check (track()->getName() != "Lead guitar" && c->getName().endsWith (" Recording 1") && ! c->getName().startsWith ("Lead"),
+                           "one undo puts back both names");
+                }
                 finish();
                 break;
             }

@@ -25,20 +25,22 @@ namespace
 
 void ClipView::paint (juce::Graphics& g)
 {
-    // .part: 4 px corners, a #5d6168 edge (white when selected), a 15 px name strip, the waveform or notes below
+    // .part: 4 px corners, a #5d6168 edge (white when selected), a 15 px name strip, the waveform or notes below.
+    // The body is see-through, so the grid shows under the waveform or notes.
     stale = false;
     auto r = getLocalBounds().toFloat();
     const bool sel = view.isSelected (*clip);
     const bool audio = isAudioClip (*clip);
     juce::Path shape;
     shape.addRoundedRectangle (r, 4.0f);
-    g.setColour (sel ? juce::Colour (0xff34373c) : audio ? juce::Colour (0xff2b2e32) : juce::Colour (0xff2e3135));
+    // selected: even more see-through (the white edge and the lighter name strip show it's selected)
+    g.setColour (sel ? juce::Colour (0x2e3a3d42) : audio ? juce::Colour (0x6c2b2e32) : juce::Colour (0x6c2e3135));
     g.fillPath (shape);
     {
         juce::Graphics::ScopedSaveState s (g);
         g.reduceClipRegion (shape);
         auto head = getLocalBounds().reduced (1, 0).withTrimmedTop (1).withHeight (15);
-        g.setColour (sel ? juce::Colour (0xff5b6068) : juce::Colour (0xff454950));
+        g.setColour (sel ? juce::Colour (0xe65b6068) : juce::Colour (0xd8454950));
         g.fillRect (head.withY (0).withHeight (16));
         g.setColour (Theme::text);
         g.setFont (Theme::font (10.5f, 600));
@@ -80,8 +82,9 @@ void ClipView::paintWave (juce::Graphics& g, te::WaveAudioClip& w, juce::Rectang
         g.fillRect (body.getX(), body.getCentreY(), body.getWidth(), 1);
     }
 
-    // the selected track's hits: a dotted line on each attack, to line the playing up with the grid
-    if (track != nullptr && track->itemID == view.selectedTrack && view.session.hits != nullptr
+    // the hits (each pick / pluck): a dotted line on each attack, to line the playing up with the grid. Shown on the
+    // selected track's parts and on any selected part
+    if (track != nullptr && (track->itemID == view.selectedTrack || sel) && view.session.hits != nullptr
         && std::abs (w.getSpeedRatio() - 1.0) < 1.0e-6)
         if (auto hits = view.session.hits->hitsFor (file))
             Waveform::drawHits (g, body, *hits, off, len, Theme::hit);
@@ -171,8 +174,19 @@ void Ruler::paint (juce::Graphics& g)
     auto& tc = view.session.transport();
     const int w = getWidth(), h = getHeight();
 
+    const double songEnd = view.endBeat();
+    const int endX = (int) std::floor (view.beatToX (songEnd));
+    if (endX < w)
+    {
+        g.setColour (juce::Colour (0xff1b1c1f));                // after the last bar: nothing
+        g.fillRect (juce::jmax (0, endX + 1), 0, w, h);
+        g.setColour (juce::Colour (0xff9a9ea4));
+        g.fillRect (endX, 0, 1, barsBottom);                     // the song's end
+    }
+    juce::Graphics::ScopedSaveState keepIn (g);
+    g.reduceClipRegion (0, 0, juce::jmax (0, juce::jmin (w, endX + 1)), h);
     double b = view.barStart (juce::jmax (0.0, view.xToBeat (0)));
-    const double end = view.xToBeat (w);
+    const double end = juce::jmin (view.xToBeat (w), songEnd - 1.0e-6);
     g.setFont (Theme::font (11.5f, 700));
     float lastLabel = -1.0e9f;
     for (int guard = 0; b <= end && guard < 5000; ++guard)
@@ -285,7 +299,7 @@ void Ruler::tempoClick (const juce::MouseEvent& e)
 
 void Ruler::seek (double x)
 {
-    view.session.transport().setPosition (view.toTime (juce::jmax (0.0, view.xToBeat (x))));
+    view.session.transport().setPosition (view.clampedTime (view.xToBeat (x)));
 }
 
 void Ruler::mouseMove (const juce::MouseEvent& e)
@@ -337,6 +351,8 @@ void Ruler::mouseDrag (const juce::MouseEvent& e)
         a = view.snapBeat (a); b = view.snapBeat (b);
         if (b < a) std::swap (a, b);
         if (b - a < 0.25) b = a + juce::jmax (0.25, view.effectiveGrid (a));
+        const double songEnd = view.endBeat();                  // the loop stays inside the song
+        if (b > songEnd) { a = juce::jmax (0.0, a - (b - songEnd)); b = songEnd; }
         tc.setLoopRange ({ view.toTime (a), view.toTime (b) });
         repaint();
     };
@@ -379,7 +395,7 @@ void Playhead::mouseUp (const juce::MouseEvent&)      { view.session.transport()
 void Playhead::mouseDrag (const juce::MouseEvent& e)
 {
     auto x = e.getEventRelativeTo (getParentComponent()).position.x;
-    view.session.transport().setPosition (view.toTime (juce::jmax (0.0, view.xToBeat (x))));
+    view.session.transport().setPosition (view.clampedTime (view.xToBeat (x)));
 }
 
 //==============================================================================
@@ -400,7 +416,7 @@ te::AudioTrack* Lanes::boundaryAbove (int y) const
     for (auto* t : tracks)
     {
         bottom += view.rowHeight (*t);
-        if (std::abs (y - bottom) <= 3)
+        if (std::abs (y - bottom) <= 4)
             return t;
     }
     return nullptr;
@@ -650,7 +666,7 @@ void Lanes::paint (juce::Graphics& g)
     g.fillAll (Theme::gridBg);
     auto clip = g.getClipBounds();
     double b = view.barStart (juce::jmax (0.0, view.xToBeat (clip.getX())));
-    const double end = view.xToBeat (clip.getRight());
+    const double end = juce::jmin (view.xToBeat (clip.getRight()), view.endBeat() - 1.0e-6);
     for (int guard = 0; b <= end && guard < 5000; ++guard)
     {
         auto len = view.barLength (b);
@@ -977,6 +993,17 @@ void Lanes::paintLiveTakes (juce::Graphics& g)
 
 void Lanes::paintOverChildren (juce::Graphics& g)
 {
+    {
+        // after the last bar: nothing (no grid, no lanes, no clips)
+        const int endX = (int) std::floor (view.beatToX (view.endBeat()));
+        if (endX < getWidth())
+        {
+            g.setColour (juce::Colour (0xff1b1c1f));
+            g.fillRect (juce::jmax (0, endX + 1), 0, getWidth(), getHeight());
+            g.setColour (Theme::barLine);
+            g.fillRect (endX, 0, 1, getHeight());
+        }
+    }
     paintLiveTakes (g);
     auto& tc = view.session.transport();
     if (tc.looping)
@@ -1244,6 +1271,12 @@ void Lanes::mouseDrag (const juce::MouseEvent& e)
         else
             deltaBeats = view.snapBeat (s0 + (beat - downBeat)) - s0;
         if (s0 + deltaBeats < 0) { deltaBeats = -s0; mark = -1.0; }
+        {
+            double lastEnd = e0;                                     // nothing goes past the song's end
+            for (auto* c : view.selectedClipList()) lastEnd = juce::jmax (lastEnd, view.toBeat (c->getEditTimeRange().getEnd()));
+            const double room = view.endBeat() - lastEnd;
+            if (deltaBeats > room) { deltaBeats = juce::jmax (juce::jmin (0.0, deltaBeats), room); mark = -1.0; }
+        }
         setMark (snapMark, mark);
         auto tracks = view.session.tracks();
         int from = tracks.indexOf (dynamic_cast<te::AudioTrack*> (grabbed->getTrack()));
@@ -1275,6 +1308,7 @@ void Lanes::mouseDrag (const juce::MouseEvent& e)
             double hi = 1.0e9;
             if (auto* w = dynamic_cast<te::WaveAudioClip*> (grabbed.get()))
                 hi = view.toBeat (w->getPosition().getStartOfSource() + w->getSourceLength());   // or past its end
+            hi = juce::jmin (hi, juce::jmax (e0, view.endBeat()));                                  // or the song's end
             double used;
             const auto want = cutBeat (grabbed.get(), e.x, used);
             deltaBeats = juce::jlimit (juce::jmin (e0, s0 + minLen), juce::jmax (e0, hi), want) - e0;
@@ -1608,9 +1642,10 @@ void ArrangeView::resized()
 void ArrangeView::updateScrollBars()
 {
     if (lanes.getWidth() <= 0) return;
+    view.lanesWidth = lanes.getWidth();
+    view.clampScroll();
     auto visibleBeats = lanes.getWidth() / view.pxPerBeat;
-    auto songBeats = view.toBeat (te::toPosition (view.session.edit().getLength()));
-    auto total = juce::jmax (songBeats + 64.0, view.scrollBeats + visibleBeats);
+    auto total = juce::jmax (view.endBeat(), view.scrollBeats + visibleBeats);
     hbar.setRangeLimits (0.0, total, juce::dontSendNotification);
     hbar.setCurrentRange (view.scrollBeats, visibleBeats, juce::dontSendNotification);
 
@@ -1670,7 +1705,7 @@ void ArrangeView::mouseMagnify (const juce::MouseEvent& e, float scale)
 
 void ArrangeView::zoomToFit()
 {
-    auto songBeats = juce::jmax (16.0, view.toBeat (te::toPosition (view.session.edit().getLength())));
+    auto songBeats = juce::jlimit (16.0, view.endBeat(), view.toBeat (te::toPosition (view.session.edit().getLength())));
     view.pxPerBeat = juce::jlimit (ViewState::minZoom, ViewState::maxZoom, (lanes.getWidth() - 30) / songBeats);
     view.scrollBeats = 0;
     view.changed();
@@ -1692,9 +1727,13 @@ void ArrangeView::onFrame()
 
     if (view.follow && tc.isPlaying() && lanes.getWidth() > 0 && (x > lanes.getWidth() * 0.92 || x < 0))
     {
-        view.scrollBeats = juce::jmax (0.0, beat - lanes.getWidth() / view.pxPerBeat * 0.08);   // page along
-        view.changed();
-        return;
+        const auto want = juce::jlimit (0.0, view.maxScroll(), beat - lanes.getWidth() / view.pxPerBeat * 0.08);   // page along
+        if (std::abs (want - view.scrollBeats) > 1.0e-9)                          // (near the end there's nowhere to go)
+        {
+            view.scrollBeats = want;
+            view.changed();
+            return;
+        }
     }
 
     auto px = std::round (x);
