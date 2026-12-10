@@ -1,0 +1,355 @@
+// Developer checks: run "MyDAW --selftest" to exercise the engine side without the UI
+// (tracks, import, split, crop, move, undo, plugins, tempo, save/reopen, render). Prints PASS/FAIL lines.
+#include "Session.h"
+#include "HitFinder.h"
+
+namespace
+{
+    int fails = 0;
+    juce::String report;            // also written to MyDAW-selftest.txt in the temp folder: a Windows app has no console
+
+    void say (const juce::String& line)
+    {
+        std::cout << line << std::endl;
+        report << line << "\n";
+    }
+
+    void check (bool ok, const juce::String& what)
+    {
+        if (! ok) ++fails;
+        say ((ok ? "PASS  " : "FAIL  ") + what);
+    }
+
+    juce::File writeTestWav (const juce::File& f, double seconds)
+    {
+        juce::WavAudioFormat wav;
+        f.deleteFile();
+        std::unique_ptr<juce::OutputStream> out (f.createOutputStream());
+        std::unique_ptr<juce::AudioFormatWriter> w (wav.createWriterFor (out.get(), 48000.0, 1, 24, {}, 0));
+        if (w == nullptr) return {};
+        out.release();
+        juce::AudioBuffer<float> b (1, (int) (seconds * 48000));
+        for (int i = 0; i < b.getNumSamples(); ++i)
+            b.setSample (0, i, 0.5f * std::sin (juce::MathConstants<float>::twoPi * 220.0f * i / 48000.0f));
+        w->writeFromAudioSampleBuffer (b, 0, b.getNumSamples());
+        return f;
+    }
+
+    juce::File writeTestMidi (const juce::File& f)
+    {
+        juce::MidiMessageSequence seq;
+        for (int i = 0; i < 4; ++i)
+        {
+            seq.addEvent (juce::MidiMessage::noteOn (1, 60 + i * 2, (juce::uint8) 100), i * 960.0);
+            seq.addEvent (juce::MidiMessage::noteOff (1, 60 + i * 2), i * 960.0 + 480.0);
+        }
+        juce::MidiFile mf;
+        mf.setTicksPerQuarterNote (960);
+        mf.addTrack (seq);
+        f.deleteFile();
+        juce::FileOutputStream out (f);
+        mf.writeTo (out);
+        return f;
+    }
+}
+
+int runSelfTest (te::Engine& engine, juce::PropertiesFile& props)
+{
+    using namespace std::chrono;
+    auto tmp = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("mydaw_selftest");
+    tmp.deleteRecursively();
+    tmp.createDirectory();
+
+    auto keepLast = props.getValue ("lastProject");
+    Session s (engine, props);
+    auto t0 = steady_clock::now();
+    s.newProject();
+    say ("new project: " + juce::String ((juce::int64) duration_cast<milliseconds> (steady_clock::now() - t0).count()) + " ms");
+
+    check (s.tracks().size() == 1 && Session::kindOf (*s.tracks()[0]) == TrackKind::audio, "a new project has one audio track");
+    auto* audio = s.tracks()[0];
+    auto* inst = s.addTrack (TrackKind::instrument);
+    check (inst != nullptr && Session::kindOf (*inst) == TrackKind::instrument && inst->getName() == "Instrument 1", "add an instrument track");
+
+    // ---- import audio: copied into the project, right length
+    auto wav = writeTestWav (tmp.getChildFile ("tone.wav"), 2.0);
+    s.mark ("import");
+    auto* clip = dynamic_cast<te::WaveAudioClip*> (s.importFile (wav, *audio, {}));
+    check (clip != nullptr && std::abs (clip->getPosition().getLength().inSeconds() - 2.0) < 0.01, "import a 2 s WAV");
+    check (clip != nullptr && clip->getOriginalFile().isAChildOf (s.getFile().getParentDirectory()), "imported audio is copied into the project folder");
+
+    // ---- import MIDI: 4 notes on beats 0..3
+    auto mid = writeTestMidi (tmp.getChildFile ("notes.mid"));
+    auto* mclip = dynamic_cast<te::MidiClip*> (s.importFile (mid, *inst, {}));
+    check (mclip != nullptr && mclip->getSequence().getNumNotes() == 4, "import a MIDI file (4 notes)");
+    if (mclip != nullptr)
+    {
+        auto* n = mclip->getSequence().getNote (1);
+        check (std::abs (n->getStartBeat().inBeats() - 1.0) < 1e-6 && std::abs (n->getLengthBeats().inBeats() - 0.5) < 1e-6 && n->getNoteNumber() == 62,
+               "MIDI note timing and pitch kept");
+        check (std::abs (mclip->getLengthInBeats().inBeats() - 4.0) < 1e-6, "MIDI clip is rounded up to whole bars");
+    }
+
+    // ---- split, crop, move, undo
+    s.mark ("split");
+    auto made = s.splitAt ({ clip }, te::TimePosition::fromSeconds (1.0));
+    auto clips = audio->getClips();
+    check (made.size() == 1 && clips.size() == 2, "split one clip into two");
+    auto* right = dynamic_cast<te::WaveAudioClip*> (made.getFirst());
+    if (right != nullptr)
+    {
+        check (std::abs (right->getPosition().getOffset().inSeconds() - 1.0) < 0.001, "the right half starts 1 s into the file");
+        s.mark ("crop");
+        right->setStart (te::TimePosition::fromSeconds (1.5), true, false);
+        check (std::abs (right->getPosition().getStart().inSeconds() - 1.5) < 0.001 && std::abs (right->getPosition().getOffset().inSeconds() - 1.5) < 0.001
+               && std::abs (right->getPosition().getEnd().inSeconds() - 2.0) < 0.001, "crop the start: audio stays where it was");
+        s.mark ("move");
+        right->setStart (te::TimePosition::fromSeconds (4.0), false, true);
+        check (std::abs (right->getPosition().getStart().inSeconds() - 4.0) < 0.001 && std::abs (right->getPosition().getLength().inSeconds() - 0.5) < 0.001,
+               "move keeps the length");
+        s.undo();
+        check (std::abs (right->getPosition().getStart().inSeconds() - 1.5) < 0.001, "undo the move");
+        s.redo();
+    }
+
+    // ---- plugins: built-in effect on audio, built-in synth on the instrument track
+    s.mark ("plugins");
+    auto rev = s.addBuiltIn (*audio, "reverb");
+    check (rev != nullptr && Session::userPlugins (*audio).size() == 1, "add an effect");
+    check (audio->pluginList.indexOf (rev.get()) < audio->pluginList.indexOf (audio->getVolumePlugin()), "effects sit before the track's volume");
+    auto syn = s.addBuiltIn (*inst, "4osc");
+    check (syn != nullptr && s.instrumentOf (*inst) == syn.get(), "add an instrument");
+    auto syn2 = s.addBuiltIn (*inst, "4osc");
+    check (Session::userPlugins (*inst).size() == 1 && s.instrumentOf (*inst) == syn2.get(), "a new instrument replaces the old one");
+
+    // ---- tempo / signature
+    s.setBpm (140.0);
+    s.setTimeSig ("7/8");
+    check (std::abs (s.bpm() - 140.0) < 1e-9 && s.timeSig() == "7/8", "tempo and time signature");
+    s.setTimeSig ("4/4");
+
+    // ---- tracks: duplicate and delete
+    auto* dup = s.duplicateTrack (*audio);
+    check (dup != nullptr && s.tracks().size() == 3 && dup->getClips().size() == 2, "duplicate a track with its clips");
+    s.deleteTrack (*dup);
+    check (s.tracks().size() == 2, "delete a track");
+
+    // ---- save and reopen
+    check (s.save(), "save");
+    auto file = s.getFile();
+    t0 = steady_clock::now();
+    check (s.open (file), "reopen");
+    say ("open project: " + juce::String ((juce::int64) duration_cast<milliseconds> (steady_clock::now() - t0).count()) + " ms");
+    auto tr = s.tracks();
+    check (tr.size() == 2 && Session::kindOf (*tr[1]) == TrackKind::instrument, "tracks and their kinds survive save/open");
+    check (tr.size() == 2 && tr[0]->getClips().size() == 2 && tr[1]->getClips().size() == 1, "clips survive save/open");
+    if (tr.size() == 2)
+    {
+        auto* mc = dynamic_cast<te::MidiClip*> (tr[1]->getClips().getFirst());
+        check (mc != nullptr && mc->getSequence().getNumNotes() == 4, "notes survive save/open");
+        check (Session::userPlugins (*tr[0]).size() == 1 && s.instrumentOf (*tr[1]) != nullptr, "plugins survive save/open");
+    }
+    check (std::abs (s.bpm() - 140.0) < 1e-9, "tempo survives save/open");
+
+    // ---- FX track and send
+    {
+        auto* fx = s.addTrack (TrackKind::fx);
+        check (fx != nullptr && Session::kindOf (*fx) == TrackKind::fx && s.busOf (*fx) >= 0, "add an FX track with its own bus");
+        auto* send = fx != nullptr ? s.addSend (*s.tracks()[0], *fx) : nullptr;
+        check (send != nullptr && s.sendTo (*s.tracks()[0], s.busOf (*fx)) == send && std::abs (send->getGainDb() + 6.0f) < 0.1f, "add a send at -6 dB");
+        check (Session::automationParams (*s.tracks()[0]).size() == 3, "automation: volume, pan and the send");
+        check (Session::userPlugins (*fx).isEmpty() && Session::userPlugins (*s.tracks()[0]).size() == 1, "sends and returns are not listed as plugins");
+    }
+
+    // ---- automation: points on the volume
+    {
+        auto* vol = Session::automationParams (*s.tracks()[0])[0];
+        auto& c = vol->getCurve();
+        c.addPoint (te::TimePosition::fromSeconds (0.0), 0.2f, 0.0f);
+        c.addPoint (te::TimePosition::fromSeconds (2.0), 0.8f, 0.0f);
+        check (c.getNumPoints() == 2 && std::abs (c.getValueAt (te::TimePosition::fromSeconds (1.0)) - 0.5f) < 0.01f, "volume automation: straight line between points");
+        c.removePoint (1);
+        check (c.getNumPoints() == 1, "remove an automation point");
+        c.clear();
+    }
+
+    // ---- copy / paste
+    {
+        auto before = s.tracks()[0]->getClips().size();
+        s.copyClips ({ s.tracks()[0]->getClips().getFirst() });
+        auto made = s.paste (te::TimePosition::fromSeconds (6.0), s.tracks()[0]);
+        check (made.size() == 1 && s.tracks()[0]->getClips().size() == before + 1
+               && std::abs (made[0]->getPosition().getStart().inSeconds() - 6.0) < 0.01, "copy and paste a clip at the playhead");
+        made[0]->removeFromParent();
+    }
+
+    // ---- tempo changes along the song
+    {
+        s.setTempoMark (32.0, 150.0, 7, 8);
+        auto marks = s.tempoMarks();
+        check (marks.size() == 2 && std::abs (marks[1].beat - 32.0) < 1e-6 && std::abs (marks[1].bpm - 150.0) < 1e-6 && marks[1].num == 7 && marks[1].den == 8,
+               "add a tempo + signature change at bar 9");
+        s.removeTempoMark (32.0);
+        check (s.tempoMarks().size() == 1, "remove it again");
+    }
+
+    // ---- export: one mixed FLAC, and one WAV per track
+    {
+        Session::ExportOptions o;
+        o.file = tmp.getChildFile ("mix");
+        o.format = "FLAC";
+        o.bitDepth = 24;
+        auto files = s.exportAudio (o);
+        check (files.size() == 1 && juce::File (files[0]).getSize() > 1000, "export a FLAC mix");
+        o.format = "WAV";
+        o.perTrack = true;
+        o.file = tmp.getChildFile ("stems");
+        files = s.exportAudio (o);
+        check (files.size() == 2, "export one WAV per track (" + juce::String (files.size()) + ")");
+    }
+
+    // ---- render the song to a file and make sure there is sound in it
+    auto out = tmp.getChildFile ("render.wav");
+    auto ok = te::Renderer::renderToFile (s.edit(), out, false);
+    float peak = 0;
+    if (auto reader = std::unique_ptr<juce::AudioFormatReader> (juce::WavAudioFormat().createReaderFor (out.createInputStream().release(), true)))
+    {
+        juce::AudioBuffer<float> b ((int) reader->numChannels, (int) reader->lengthInSamples);
+        reader->read (&b, 0, (int) reader->lengthInSamples, 0, true, true);
+        peak = b.getMagnitude (0, b.getNumSamples());
+    }
+    check (ok && out.existsAsFile() && peak > 0.05f, "render to WAV has sound (peak " + juce::String (peak, 2) + ")");
+
+    // hits: guitar-like plucks at known times (overlapping, some quiet, some 83 ms apart), a slow swell
+    // that must NOT count, and a little noise underneath
+    {
+        const double sr = 48000.0;
+        const double times[] = { 0.5, 0.75, 1.0, 1.125, 1.25, 1.5, 2.0, 2.0833, 2.1667, 2.25, 3.0 };
+        const float amps[]   = { 0.8f, 0.5f, 0.9f, 0.3f, 0.6f, 0.7f, 0.9f, 0.4f, 0.4f, 0.8f, 0.6f };
+        juce::AudioBuffer<float> b (1, (int) (4.2 * sr));
+        juce::Random rnd (7);
+        for (int i = 0; i < b.getNumSamples(); ++i) b.setSample (0, i, (rnd.nextFloat() - 0.5f) * 0.002f);
+        for (int n = 0; n < 11; ++n)
+        {
+            const float f0 = 82.4f * (1.0f + (float) (n % 5) * 0.25f);
+            for (int i = 0; i < (int) (0.9 * sr); ++i)
+            {
+                auto idx = (int) (times[n] * sr) + i;
+                if (idx >= b.getNumSamples()) break;
+                const float t = (float) (i / sr);
+                float v = 0.0f;
+                for (int h = 1; h <= 6; ++h) v += std::sin (juce::MathConstants<float>::twoPi * f0 * (float) h * t) / (float) h;
+                if (t < 0.004f) v += (rnd.nextFloat() - 0.5f) * 2.0f;                    // the pick
+                b.addSample (0, idx, amps[n] * 0.4f * v * std::exp (-t / 0.25f));
+            }
+        }
+        for (int i = 0; i < (int) (0.5 * sr); ++i)                                         // a swell, not a hit
+        {
+            const float t = (float) (i / sr);
+            b.addSample (0, (int) (3.4 * sr) + i, 0.3f * (t / 0.5f) * std::sin (juce::MathConstants<float>::twoPi * 196.0f * t));
+        }
+
+        juce::MemoryBlock mb;
+        {
+            juce::WavAudioFormat wav;
+            auto* stream = new juce::MemoryOutputStream (mb, false);
+            std::unique_ptr<juce::AudioFormatWriter> w (wav.createWriterFor (stream, sr, 1, 24, {}, 0));
+            if (w != nullptr) w->writeFromAudioSampleBuffer (b, 0, b.getNumSamples());
+            else delete stream;
+        }
+        juce::WavAudioFormat wav;
+        std::unique_ptr<juce::AudioFormatReader> reader (wav.createReaderFor (new juce::MemoryInputStream (mb, false), true));
+        HitFinder::Hits found;
+        if (reader != nullptr) found = HitFinder::findHits (*reader);
+        int matched = 0;
+        double worst = 0.0;
+        for (auto t : times)
+        {
+            double best = 1.0;
+            for (auto h : found) best = std::min (best, std::abs (h - t));
+            if (best < 0.003) ++matched;
+            worst = std::max (worst, best);
+        }
+        { juce::String l ("hits found:"); for (auto h : found) l << " " << juce::String (h, 4); say (l); }
+        check (matched == 11, "hits: all 11 plucks found (" + juce::String (matched) + "), worst " + juce::String (worst * 1000.0, 2) + " ms off");
+        check (found.size() == 11, "hits: nothing else counted as a hit (" + juce::String ((int) found.size()) + " found)");
+    }
+
+    {
+        juce::String l ("plugin formats:");
+        for (int i = 0; i < engine.getPluginManager().pluginFormatManager.getNumFormats(); ++i)
+            l << " " << engine.getPluginManager().pluginFormatManager.getFormat (i)->getName();
+        auto& dm = engine.getDeviceManager().deviceManager;
+        l << "\naudio device types:";
+        for (auto* t : dm.getAvailableDeviceTypes()) l << " " << t->getTypeName();
+        say (l);
+    }
+
+    s.getFile().getParentDirectory().deleteRecursively();
+    tmp.deleteRecursively();
+    props.setValue ("lastProject", keepLast);
+    say (fails == 0 ? "ALL PASSED" : juce::String (fails) + " FAILED");
+    juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("MyDAW-selftest.txt").replaceWithText (report);
+    return fails == 0 ? 0 : 1;
+}
+
+// "MyDAW --demo": a small project with real audio and MIDI, for trying the UI.
+void makeDemoProject (Session& s)
+{
+    auto dir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("mydaw_demo_audio");
+    dir.createDirectory();
+    auto write = [&] (const juce::String& name, int kind)
+    {
+        auto f = dir.getChildFile (name + ".wav");
+        juce::WavAudioFormat wav;
+        f.deleteFile();
+        std::unique_ptr<juce::OutputStream> out (f.createOutputStream());
+        std::unique_ptr<juce::AudioFormatWriter> w (wav.createWriterFor (out.get(), 44100.0, 1, 16, {}, 0));
+        out.release();
+        const double sr = 44100, beat = 0.5;
+        juce::AudioBuffer<float> b (1, (int) (16.0 * sr));
+        juce::Random rnd (kind + 7);
+        for (int i = 0; i < b.getNumSamples(); ++i)
+        {
+            double t = i / sr, ph = std::fmod (t, beat);
+            float v = 0;
+            if (kind == 0)       // drums: kick on beats, hats between
+                v = (float) (std::exp (-ph * 25.0) * std::sin (2 * juce::MathConstants<double>::pi * 60.0 * ph) * 0.9
+                             + std::exp (-std::fmod (t + beat * 0.5, beat) * 60.0) * (rnd.nextFloat() - 0.5f) * 0.4);
+            else if (kind == 1)  // guitar: chugs on 8ths, a ringing chord every bar
+            {
+                double e8 = std::fmod (t, beat * 0.5), bar = std::fmod (t, beat * 4);
+                v = (float) ((std::exp (-e8 * 18.0) * 0.45 + std::exp (-bar * 1.5) * 0.5) * std::sin (2 * juce::MathConstants<double>::pi * 110.0 * t) * (0.8 + 0.2 * rnd.nextFloat()));
+            }
+            else                 // bass
+                v = (float) (std::exp (-std::fmod (t, beat * 0.5) * 6.0) * 0.7 * std::sin (2 * juce::MathConstants<double>::pi * 55.0 * t));
+            b.setSample (0, i, v);
+        }
+        w->writeFromAudioSampleBuffer (b, 0, b.getNumSamples());
+        return f;
+    };
+
+    auto* gtr = s.tracks()[0];
+    gtr->setName ("Guitar");
+    s.importFile (write ("Guitar", 1), *gtr, {});
+    s.addBuiltIn (*gtr, "reverb");
+    s.importFile (write ("Bass DI", 2), *s.addTrack (TrackKind::audio, -1, "Bass DI"), {});
+    s.importFile (write ("Drums", 0), *s.addTrack (TrackKind::audio, -1, "Drums"), {});
+    auto* keys = s.addTrack (TrackKind::instrument, -1, "Synth");
+    s.addBuiltIn (*keys, "4osc");
+    if (auto* clip = s.createMidiClip (*keys, { {}, te::TimePosition::fromSeconds (8.0) }))
+    {
+        const int chord[4][3] = { { 57, 60, 64 }, { 53, 57, 60 }, { 55, 59, 62 }, { 52, 55, 59 } };
+        for (int bar = 0; bar < 4; ++bar)
+            for (int n = 0; n < 3; ++n)
+                clip->getSequence().addNote (chord[bar][n], te::BeatPosition::fromBeats (bar * 4.0), te::BeatDuration::fromBeats (3.5), 90 + n * 10, 0, nullptr);
+    }
+    if (auto* fx = s.addTrack (TrackKind::fx, -1, "Reverb"))
+    {
+        s.addBuiltIn (*fx, "reverb");
+        s.addSend (*gtr, *fx);
+        s.addSend (*keys, *fx);
+    }
+    s.edit().getUndoManager().clearUndoHistory();
+    s.save();
+}

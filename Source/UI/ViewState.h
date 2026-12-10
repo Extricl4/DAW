@@ -1,0 +1,199 @@
+#pragma once
+#include <map>
+#include <set>
+#include "Theme.h"
+#include "../Core/Session.h"
+
+// What the user is looking at and working with: zoom, scroll, track heights, tool, grid, selection.
+// Shared by the arrangement, track headers, ruler and piano roll so they always line up.
+struct ViewState : public juce::ChangeBroadcaster
+{
+    enum class Tool { select, draw, erase, split };
+
+    explicit ViewState (Session& s) : session (s) {}
+    Session& session;
+
+    Tool tool = Tool::select;
+    bool snap = true;
+    double grid = 0.25;                 // in beats (quarter notes); 0 = whole bars
+    double pxPerBeat = 30.0;            // horizontal zoom
+    double scrollBeats = 0.0;           // beat at the left edge of the arrangement
+    int scrollY = 0;                    // pixels scrolled down in the track list
+    int baseHeight = 64;                // vertical zoom: height of tracks that were not resized on their own
+    std::map<te::EditItemID, int> heights;
+    te::EditItemID selectedTrack;
+    std::set<te::EditItemID> selectedClips;
+    te::EditItemID pianoClip;           // the MIDI clip open in the piano roll
+    bool follow = true;                 // page along with the playhead
+    std::set<te::EditItemID> autoShown;             // tracks showing an automation lane
+    std::map<te::EditItemID, juce::String> autoParam;  // which setting each lane shows (parameter ID)
+    static constexpr int autoH = 56;
+
+    static constexpr int minHeight = 28, maxHeight = 320;
+    static constexpr double minZoom = 1.5, maxZoom = 900.0;
+
+    void changed()                      { sendChangeMessage(); }
+
+    te::TempoSequence& tempo() const    { return session.edit().tempoSequence; }
+    double toBeat (te::TimePosition t) const   { return tempo().toBeats (t).inBeats(); }
+    te::TimePosition toTime (double beat) const { return tempo().toTime (te::BeatPosition::fromBeats (juce::jmax (0.0, beat))); }
+
+    double beatToX (double beat) const  { return (beat - scrollBeats) * pxPerBeat; }
+    double xToBeat (double x) const     { return x / pxPerBeat + scrollBeats; }
+
+    double barLength (double beat) const
+    {
+        auto& sig = tempo().getTimeSigAt (te::BeatPosition::fromBeats (beat));
+        return sig.numerator * 4.0 / juce::jmax (1, sig.denominator.get());
+    }
+
+    double barStart (double beat) const
+    {
+        auto bb = tempo().toBarsAndBeats (toTime (beat));
+        return tempo().toBeats (te::tempo::BarsAndBeats { bb.bars, {} }).inBeats();
+    }
+
+    // Grid step that stays readable at the current zoom.
+    double effectiveGrid (double beat) const
+    {
+        if (grid <= 0.0) return barLength (beat);
+        double g = grid;
+        while (g * pxPerBeat < 6.0 && g < barLength (beat)) g *= 2.0;
+        return g;
+    }
+
+    double snapBeat (double beat, bool force = false) const
+    {
+        if (! snap && ! force) return juce::jmax (0.0, beat);
+        if (grid <= 0.0)
+        {
+            auto s = barStart (beat), len = barLength (beat);
+            return (beat - s) < len * 0.5 ? s : s + len;
+        }
+        auto g = effectiveGrid (beat);
+        auto bs = barStart (beat);
+        return juce::jmax (0.0, bs + std::round ((beat - bs) / g) * g);
+    }
+
+    int heightOf (const te::Track& t) const
+    {
+        auto it = heights.find (t.itemID);
+        return it != heights.end() ? it->second : baseHeight;
+    }
+
+    void setHeight (const te::Track& t, int h)
+    {
+        heights[t.itemID] = juce::jlimit (minHeight, maxHeight, h);
+        changed();
+    }
+
+    // Vertical zoom for all tracks; tracks resized on their own scale along with it.
+    void scaleHeights (double factor)
+    {
+        baseHeight = juce::jlimit (minHeight, maxHeight, (int) std::round (baseHeight * factor));
+        for (auto& [id, h] : heights)
+            h = juce::jlimit (minHeight, maxHeight, (int) std::round (h * factor));
+        changed();
+    }
+
+    bool showsAuto (const te::Track& t) const   { return autoShown.count (t.itemID) > 0; }
+    int rowHeight (const te::Track& t) const    { return heightOf (t) + (showsAuto (t) ? autoH : 0); }   // track plus its automation lane
+
+    int trackTop (int index) const
+    {
+        auto tracks = session.tracks();
+        int y = -scrollY;
+        for (int i = 0; i < index && i < tracks.size(); ++i)
+            y += rowHeight (*tracks[i]);
+        return y;
+    }
+
+    int totalHeight() const
+    {
+        int h = 0;
+        for (auto* t : session.tracks())
+            h += rowHeight (*t);
+        return h;
+    }
+
+    int trackIndexAt (int y) const
+    {
+        auto tracks = session.tracks();
+        int top = -scrollY;
+        for (int i = 0; i < tracks.size(); ++i)
+        {
+            auto h = rowHeight (*tracks[i]);
+            if (y >= top && y < top + h) return i;
+            top += h;
+        }
+        return -1;
+    }
+
+    te::AutomatableParameter* autoParamOf (te::AudioTrack& t) const
+    {
+        auto params = Session::automationParams (t);
+        auto it = autoParam.find (t.itemID);
+        if (it != autoParam.end())
+            for (auto* p : params)
+                if (p->paramID == it->second) return p;
+        return params.getFirst();
+    }
+
+    // ---- automation shapes, per lane: what the engine plays between two points
+    enum class Shape { straight, smooth, steps };
+    std::map<te::EditItemID, Shape> autoShape;      // for lanes that have no points yet
+    static float curveFor (Shape s)                 { return s == Shape::steps ? 1.0f : s == Shape::smooth ? 0.35f : 0.0f; }
+    static juce::String shapeName (Shape s)         { return s == Shape::steps ? "Steps" : s == Shape::smooth ? "Smooth" : "Straight"; }
+    Shape shapeOf (te::AudioTrack& t) const
+    {
+        if (auto* p = autoParamOf (t); p != nullptr && p->getCurve().getNumPoints() > 0)
+        {
+            auto c = p->getCurve().getPointCurve (0);
+            return c >= 0.99f ? Shape::steps : (c != 0.0f ? Shape::smooth : Shape::straight);
+        }
+        auto it = autoShape.find (t.itemID);
+        return it != autoShape.end() ? it->second : Shape::straight;
+    }
+    void setShape (te::AudioTrack& t, Shape s)
+    {
+        autoShape[t.itemID] = s;
+        if (auto* p = autoParamOf (t))
+        {
+            auto& c = p->getCurve();
+            for (int i = 0; i < c.getNumPoints(); ++i)
+                c.setCurveValue (i, curveFor (s));
+        }
+        changed();
+    }
+
+    te::AudioTrack* selected() const
+    {
+        return dynamic_cast<te::AudioTrack*> (te::findTrackForID (session.edit(), selectedTrack));
+    }
+
+    void selectTrack (te::AudioTrack* t)
+    {
+        selectedTrack = t != nullptr ? t->itemID : te::EditItemID();
+        session.routeLiveMidiTo (t);
+        changed();
+    }
+
+    bool isSelected (const te::Clip& c) const { return selectedClips.count (c.itemID) > 0; }
+
+    juce::Array<te::Clip*> selectedClipList() const
+    {
+        juce::Array<te::Clip*> list;
+        for (auto id : selectedClips)
+            if (auto* c = te::findClipForID (session.edit(), id))
+                list.add (c);
+        return list;
+    }
+
+    void zoomAround (double factor, double anchorX)
+    {
+        auto anchorBeat = xToBeat (anchorX);
+        pxPerBeat = juce::jlimit (minZoom, maxZoom, pxPerBeat * factor);
+        scrollBeats = juce::jmax (0.0, anchorBeat - anchorX / pxPerBeat);
+        changed();
+    }
+};

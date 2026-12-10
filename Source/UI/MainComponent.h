@@ -1,0 +1,97 @@
+#pragma once
+#include "Arrangement.h"
+#include "TrackHeaders.h"
+#include "Mixer.h"
+#include "PianoRoll.h"
+#include "AudioEditor.h"
+#include "Browser.h"
+#include "Bars.h"
+
+class StressTest;
+
+class MainComponent : public juce::Component,
+                      public juce::DragAndDropContainer,
+                      private juce::ChangeListener,
+                      private juce::FocusChangeListener,
+                      private juce::Timer
+{
+public:
+    MainComponent (Session&, juce::PropertiesFile&);
+    ~MainComponent() override;
+
+    void paint (juce::Graphics&) override;
+    void resized() override;
+    bool keyPressed (const juce::KeyPress&) override;
+    void mouseDown (const juce::MouseEvent&) override;
+    void mouseDrag (const juce::MouseEvent&) override;
+    void mouseMove (const juce::MouseEvent&) override;
+
+    // Unsaved changes? Asks Save / Don't save / Cancel (without blocking), then runs `then` unless cancelled.
+    void whenSafeToDiscard (std::function<void()> then);
+    std::function<void (const juce::String&)> setTitle;
+
+private:
+    friend class StressTest;
+    Session& session;
+    juce::PropertiesFile& settings;
+    ViewState view { session };
+    Theme::LookAndFeel laf;
+    juce::TooltipWindow tooltips { this, 600 };
+
+    TopBar top { view };
+    BottomBar bottom { view };
+    ArrangeView arrange { view };
+    TrackHeaders headers { view };
+    Browser browser { session.engine };
+    MixerPanel mixer { view };
+    ChainPanel chain { view };
+    PianoRoll roll { view };
+    AudioEditor editor { view };
+
+    bool showBrowser = true, showBottom = true, askingToDiscard = false, wasRecording = false;
+    int dropoutsAtRecordStart = -1;
+    int bottomTab = 0, bottomH = 300, splitStart = 0;
+    juce::Rectangle<int> splitter;
+    juce::Component::SafePointer<juce::DialogWindow> settingsWindow;
+    std::unique_ptr<juce::DocumentWindow> rollWindow;     // the piano roll when it is popped out
+
+    void editChanged();
+    void releaseEdit();                           // before the old project is deleted: every panel lets go of it
+    void checkEditors();                          // the piano roll / audio editor follow their clip through undo, or close
+    void setBottomTab (int);
+    void timerCallback() override;
+    void changeListenerCallback (juce::ChangeBroadcaster*) override;
+    void globalFocusChanged (juce::Component*) override;
+public:
+    void reclaimKeyboard();                       // nothing has the keyboard (a box closed, the window came back): take it
+private:
+    juce::Component* bottomPanel (int tab);
+
+    // actions
+    void togglePlay();
+    void toggleRecord();
+    void addPluginByKey (const juce::String& key, te::AudioTrack* target);
+    void deleteSelectedClips();
+    void duplicateSelectedClips();
+    void copyClips (bool cut);
+    void pasteClips();
+    void splitAtPlayhead();
+    void selectAllClips();
+    void nudge (int direction, bool byBar);        // arrow keys: selected clips by the grid, else the playhead
+    void quantizeSelected();
+    void openClip (te::Clip&);
+    void toggleRollWindow();
+    te::AudioTrack* newTrack (TrackKind);
+    void fileMenu();
+    void openSettings (int tab = 0);
+    void deviceMenu();                            // the bottom bar's device readout was clicked
+    void retryAudioDevice();
+    void showAudioProblem();
+    void openProject();
+    void chooseProjectToOpen();
+    void saveProjectAs();
+    void trackMenu (te::AudioTrack*);
+    te::AudioTrack* trackById (te::EditItemID) const;
+    te::Clip* clipById (te::EditItemID) const;
+    void clipMenu (te::Clip&);
+};

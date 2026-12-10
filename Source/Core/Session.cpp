@@ -1,0 +1,810 @@
+#include "Session.h"
+#include "HitFinder.h"
+
+static const juce::Identifier kindProp ("mydawKind");
+
+static std::atomic<Session*> currentSession { nullptr };
+
+Session::Session (te::Engine& e, juce::PropertiesFile& s) : engine (e), settings (s), hits (std::make_unique<HitFinder> (e))
+{
+    currentSession = this;
+    startTimer (60 * 1000);
+}
+
+Session::~Session()
+{
+    stopTimer();
+    if (currentSession == this) currentSession = nullptr;
+    closeEdit();
+}
+
+void Session::closeEdit()
+{
+    if (editPtr == nullptr)
+        return;
+    if (onEditAboutToChange) onEditAboutToChange();       // the UI lets go of clips, tracks and plugins first
+    transport().stop (false, true);
+    editPtr.reset();                                       // plugin windows of the old project close with it
+
+    // A new project that was never saved and has nothing recorded or imported in it: don't leave an empty
+    // "Untitled" folder behind every time.
+    auto dir = file.getParentDirectory();
+    if (fresh && dir.getParentDirectory() == projectsFolder() && dir.getFileName().startsWith ("Untitled"))
+    {
+        bool onlyProjectFiles = true;
+        for (auto& f : dir.findChildFiles (juce::File::findFiles, true))
+            if (! f.hasFileExtension (te::editFileSuffix)) { onlyProjectFiles = false; break; }
+        if (onlyProjectFiles)
+            dir.deleteRecursively();
+    }
+    fresh = false;
+}
+
+void Session::emergencySave() noexcept
+{
+    auto* s = currentSession.load();
+    if (s == nullptr || s->editPtr == nullptr || s->file == juce::File())
+        return;
+    // the project data only (no flushState: that would ask the plugins, and one of them may be what crashed)
+    if (auto xml = s->editPtr->state.createXml())
+        xml->writeTo (s->autosaveFile());
+}
+
+juce::File Session::projectsFolder()
+{
+    auto f = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile (APP_NAME).getChildFile ("Projects");
+    f.createDirectory();
+    return f;
+}
+
+juce::File Session::lastProject() const
+{
+    return juce::File (settings.getValue ("lastProject"));
+}
+
+void Session::adopt (std::unique_ptr<te::Edit> newEdit, const juce::File& f)
+{
+    closeEdit();
+    editPtr = std::move (newEdit);
+    file = f;
+    editPtr->playInStopEnabled = true;        // meters and live input keep running while stopped
+    editPtr->setCountInMode ((te::Edit::CountIn) settings.getIntValue ("countIn", 0));
+    editPtr->getAutomationRecordManager().setReadingAutomation (true);
+    editPtr->getTransport().ensureContextAllocated();
+
+    auto recent = juce::StringArray::fromLines (settings.getValue ("recent"));
+    recent.removeString (f.getFullPathName());
+    recent.insert (0, f.getFullPathName());
+    recent.removeEmptyStrings();
+    while (recent.size() > 10) recent.remove (10);
+    settings.setValue ("recent", recent.joinIntoString ("\n"));
+
+    settings.setValue ("lastProject", file.getFullPathName());
+    settings.saveIfNeeded();
+
+    if (onEditChanged) onEditChanged();
+    sendChangeMessage();
+}
+
+void Session::newProject()
+{
+    auto dir = projectsFolder().getNonexistentChildFile ("Untitled", {}, false);
+    dir.createDirectory();
+    auto f = dir.getChildFile (dir.getFileName() + te::editFileSuffix);
+
+    auto e = te::createEmptyEdit (engine, f);
+    e->tempoSequence.getTempo (0)->setBpm (120.0);
+    e->tempoSequence.getTimeSig (0)->setStringTimeSig ("4/4");
+    if (auto mv = e->getMasterVolumePlugin()) mv->setVolumeDb (0.0f);     // master at 0 dB
+    e->clickTrackEmphasiseBars = true;                                      // the metronome accents beat 1
+    adopt (std::move (e), f);
+    for (auto* t : tracks())                 // the engine's empty project comes with default tracks: start clean
+        editPtr->deleteTrack (t);
+    addTrack (TrackKind::audio);
+    editPtr->getUndoManager().clearUndoHistory();
+    te::EditFileOperations (*editPtr).save (false, true, false);
+    fresh = true;
+}
+
+// A quick look at the start of the file: a damaged or foreign file is refused instead of half-loaded.
+static bool looksLikeProject (const juce::File& f, juce::String& why)
+{
+    juce::FileInputStream in (f);
+    if (! in.openedOk())
+    {
+        why = "The file can't be read.";
+        return false;
+    }
+    juce::HeapBlock<char> head (8193, true);
+    auto n = in.read (head.get(), 8192);
+    if (n <= 0 || ! juce::String::fromUTF8 (head.get(), (int) n).contains ("<EDIT"))
+    {
+        why = "It isn't a project file, or it is damaged.";
+        return false;
+    }
+    return true;
+}
+
+bool Session::open (const juce::File& f)
+{
+    lastError = {};
+    if (! f.existsAsFile())
+    {
+        lastError = "The file isn't there any more.";
+        return false;
+    }
+
+    if (! looksLikeProject (f, lastError))
+        return false;
+
+    auto e = te::loadEditFromFile (engine, f);
+    if (e == nullptr)
+    {
+        lastError = "It is damaged and couldn't be read.";
+        return false;
+    }
+
+    adopt (std::move (e), f);
+    return true;
+}
+
+bool Session::save()
+{
+    if (editPtr == nullptr || ! te::EditFileOperations (*editPtr).save (true, true, false))
+        return false;
+    fresh = false;
+    autosaveFile().deleteFile();             // the backup is only needed while there are unsaved changes
+    return true;
+}
+
+bool Session::saveAs (const juce::File& newFile)
+{
+    if (editPtr == nullptr || ! te::EditFileOperations (*editPtr).saveAs (newFile, true))
+        return false;
+    fresh = false;
+
+    file = newFile;
+    settings.setValue ("lastProject", file.getFullPathName());
+    sendChangeMessage();
+    return true;
+}
+
+void Session::timerCallback()
+{
+    // A backup next to the project, written without touching the "unsaved changes" state.
+    if (settings.getBoolValue ("autosave", true) && editPtr != nullptr && ! editPtr->isRendering()
+        && editPtr->hasChangedSinceSaved() && file != juce::File())
+        te::EditFileOperations (*editPtr).writeToFile (file.withFileExtension ("autosave" + juce::String (te::editFileSuffix)), false);
+}
+
+//==============================================================================
+TrackKind Session::kindOf (const te::AudioTrack& t)
+{
+    auto k = t.state.getProperty (kindProp).toString();
+    return k == "inst" ? TrackKind::instrument : k == "fx" ? TrackKind::fx : TrackKind::audio;
+}
+
+te::AudioTrack* Session::addTrack (TrackKind kind, int insertIndex, juce::String name)
+{
+    auto all = tracks();
+    te::Track* preceding = nullptr;
+
+    if (insertIndex < 0 || insertIndex >= all.size())
+        preceding = te::getTopLevelTracks (*editPtr).getLast();
+    else if (insertIndex > 0)
+        preceding = all[insertIndex - 1];
+
+    auto t = editPtr->insertNewAudioTrack (te::TrackInsertPoint (nullptr, preceding), nullptr);
+    if (t == nullptr)
+        return nullptr;
+
+    if (name.isEmpty())
+    {
+        int n = 1;
+        for (auto* x : all)
+            if (kindOf (*x) == kind)
+                ++n;
+        name = (kind == TrackKind::instrument ? "Instrument " : kind == TrackKind::fx ? "FX " : "Audio ") + juce::String (n);
+    }
+
+    t->setName (name);
+    t->state.setProperty (kindProp, kind == TrackKind::instrument ? "inst" : kind == TrackKind::fx ? "fx" : "audio", &editPtr->getUndoManager());
+
+    if (kind == TrackKind::fx)
+    {
+        // an FX track takes its sound from its own bus; tracks send to it
+        std::set<int> used;
+        for (auto* f : fxTracks()) if (f != t.get()) used.insert (busOf (*f));
+        int bus = 0;
+        while (used.count (bus) && bus < 31) ++bus;
+        if (auto ret = editPtr->getPluginCache().createNewPlugin (te::AuxReturnPlugin::xmlTypeName, {}))
+        {
+            if (auto* ar = dynamic_cast<te::AuxReturnPlugin*> (ret.get()))
+                ar->busNumber = bus;
+            t->pluginList.insertPlugin (ret, 0, nullptr);
+        }
+        editPtr->setAuxBusName (bus, name);
+        return t.get();
+    }
+
+    if (kind == TrackKind::audio)
+    {
+        // Give the new track the first input that isn't used by another track yet (or input 1).
+        auto ins = instances (TrackKind::audio);
+        int pick = ins.isEmpty() ? -1 : 0;
+        for (int i = 0; i < ins.size(); ++i)
+            if (te::getTargetTracks (*ins[i]).isEmpty()) { pick = i; break; }
+        if (pick >= 0)
+            setInput (*t, pick);
+    }
+
+    return t.get();
+}
+
+void Session::deleteTrack (te::AudioTrack& t)
+{
+    if (transport().isRecording())
+        transport().stop (false, false);          // finish the take first: never pull a track out from under a recording
+    for (auto* inst : editPtr->getAllInputDevices())
+        if (te::isOnTargetTrack (*inst, t, 0))
+            [[maybe_unused]] auto r = inst->removeTarget (t.itemID, &editPtr->getUndoManager());
+
+    editPtr->deleteTrack (&t);
+}
+
+te::AudioTrack* Session::duplicateTrack (te::AudioTrack& t)
+{
+    auto copy = editPtr->copyTrack (&t, te::TrackInsertPoint (nullptr, &t));
+    if (auto* at = dynamic_cast<te::AudioTrack*> (copy.get()))
+    {
+        at->setName (t.getName() + " copy");
+        return at;
+    }
+    return nullptr;
+}
+
+//==============================================================================
+bool Session::canImport (const juce::File& f) const
+{
+    if (f.hasFileExtension ("mid;midi"))
+        return true;
+    return engine.getAudioFileFormatManager().readFormatManager.findFormatForFileExtension (f.getFileExtension()) != nullptr;
+}
+
+static juce::File copyIntoProject (const juce::File& src, const juce::File& projectFile)
+{
+    // Imported audio is copied next to the project so the project still works if the original moves.
+    auto dir = projectFile.getParentDirectory().getChildFile ("Audio");
+    if (src.isAChildOf (projectFile.getParentDirectory()))
+        return src;
+    dir.createDirectory();
+    auto dest = dir.getChildFile (src.getFileName());
+    if (dest.existsAsFile() && dest.getSize() == src.getSize())
+        return dest;
+    dest = dest.getNonexistentSibling();
+    return src.copyFileTo (dest) ? dest : src;
+}
+
+te::Clip* Session::importFile (const juce::File& f, te::AudioTrack& track, te::TimePosition at)
+{
+    if (f.hasFileExtension ("mid;midi"))
+    {
+        juce::FileInputStream in (f);
+        juce::MidiFile mf;
+        if (! in.openedOk() || ! mf.readFrom (in) || mf.getTimeFormat() <= 0)
+            return nullptr;
+
+        const double tpq = mf.getTimeFormat();
+        struct N { int pitch, vel; double start, len; };
+        std::vector<N> notes;
+        double endBeat = 0;
+
+        for (int i = 0; i < mf.getNumTracks(); ++i)
+        {
+            juce::MidiMessageSequence seq (*mf.getTrack (i));
+            seq.updateMatchedPairs();
+            for (auto* ev : seq)
+                if (ev->message.isNoteOn() && ev->noteOffObject != nullptr)
+                {
+                    auto s = ev->message.getTimeStamp() / tpq;
+                    auto l = juce::jmax (1.0 / 64.0, ev->noteOffObject->message.getTimeStamp() / tpq - s);
+                    notes.push_back ({ ev->message.getNoteNumber(), ev->message.getVelocity(), s, l });
+                    endBeat = juce::jmax (endBeat, s + l);
+                }
+        }
+
+        auto& ts = editPtr->tempoSequence;
+        auto startBeat = ts.toBeats (at);
+        auto beatsPerBar = (double) ts.getTimeSigAt (at).numerator * 4.0 / (double) ts.getTimeSigAt (at).denominator;
+        auto lenBeats = juce::jmax (beatsPerBar, std::ceil (endBeat / beatsPerBar) * beatsPerBar);
+        auto clip = createMidiClip (track, { at, ts.toTime (startBeat + te::BeatDuration::fromBeats (lenBeats)) });
+        if (clip == nullptr)
+            return nullptr;
+
+        clip->setName (f.getFileNameWithoutExtension());
+        auto& list = clip->getSequence();
+        for (auto& n : notes)
+            list.addNote (n.pitch, te::BeatPosition::fromBeats (n.start), te::BeatDuration::fromBeats (n.len), n.vel, 0, nullptr);
+        return clip;
+    }
+
+    auto src = copyIntoProject (f, file);
+    te::AudioFile af (engine, src);
+    if (! af.isValid())
+        return nullptr;
+
+    auto len = te::TimeDuration::fromSeconds (af.getLength());
+    auto clip = track.insertWaveClip (f.getFileNameWithoutExtension(), src, { { at, at + len }, {} }, false);
+    return clip.get();
+}
+
+te::MidiClip* Session::createMidiClip (te::AudioTrack& track, te::TimeRange range)
+{
+    auto clip = track.insertMIDIClip (range, nullptr);
+    if (clip != nullptr)
+        clip->setName (track.getName());
+    return clip.get();
+}
+
+juce::Array<te::Clip*> Session::splitAt (const juce::Array<te::Clip*>& clips, te::TimePosition t)
+{
+    juce::Array<te::Clip*> made;
+    for (auto* c : clips)
+    {
+        auto r = c->getEditTimeRange();
+        if (t > r.getStart() && t < r.getEnd())
+            if (auto* ct = c->getClipTrack())
+                if (auto* right = ct->splitClip (*c, t))
+                    made.add (right);
+    }
+    return made;
+}
+
+//==============================================================================
+juce::Array<te::InputDeviceInstance*> Session::instances (TrackKind kind) const
+{
+    juce::Array<te::InputDeviceInstance*> list;
+    for (auto* inst : editPtr->getAllInputDevices())
+    {
+        auto type = inst->getInputDevice().getDeviceType();
+        if (kind == TrackKind::audio ? type == te::InputDevice::waveDevice
+                                     : (type == te::InputDevice::physicalMidiDevice || type == te::InputDevice::virtualMidiDevice))
+            list.add (inst);
+    }
+    return list;
+}
+
+juce::StringArray Session::inputNames (TrackKind kind) const
+{
+    juce::StringArray names;
+    for (auto* inst : instances (kind))
+        names.add (inst->getInputDevice().getAlias());
+    return names;
+}
+
+te::InputDeviceInstance* Session::instanceOn (te::AudioTrack& t) const
+{
+    for (auto* inst : instances (kindOf (t)))
+        if (te::isOnTargetTrack (*inst, t, 0))
+            return inst;
+    return nullptr;
+}
+
+int Session::inputIndex (te::AudioTrack& t) const
+{
+    return instances (kindOf (t)).indexOf (instanceOn (t));
+}
+
+void Session::setInput (te::AudioTrack& t, int index)
+{
+    auto list = instances (kindOf (t));
+    const bool wasArmed = isArmed (t);
+
+    for (auto* inst : list)
+        if (te::isOnTargetTrack (*inst, t, 0))
+            [[maybe_unused]] auto r = inst->removeTarget (t.itemID, &editPtr->getUndoManager());
+
+    if (auto* inst = list[index])
+    {
+        [[maybe_unused]] auto r = inst->setTarget (t.itemID, false, &editPtr->getUndoManager(), 0);
+        inst->setRecordingEnabled (t.itemID, wasArmed);
+    }
+    editPtr->restartPlayback();
+}
+
+te::InputDevice* Session::armedInput (te::AudioTrack& t) const
+{
+    if (auto* inst = instanceOn (t); inst != nullptr && inst->isRecordingEnabled (t.itemID))
+        return &inst->getInputDevice();
+    return nullptr;
+}
+
+bool Session::isArmed (te::AudioTrack& t) const
+{
+    if (auto* inst = instanceOn (t))
+        return inst->isRecordingEnabled (t.itemID);
+    return false;
+}
+
+void Session::setArmed (te::AudioTrack& t, bool arm)
+{
+    auto* inst = instanceOn (t);
+    if (inst == nullptr && arm)
+    {
+        setInput (t, 0);
+        inst = instanceOn (t);
+    }
+    if (inst != nullptr)
+        inst->setRecordingEnabled (t.itemID, arm);
+    sendChangeMessage();
+}
+
+bool Session::isMonitoring (te::AudioTrack& t) const
+{
+    if (auto* inst = instanceOn (t))
+        return inst->getInputDevice().getMonitorMode() == te::InputDevice::MonitorMode::on;
+    return false;
+}
+
+void Session::setMonitoring (te::AudioTrack& t, bool on)
+{
+    auto* inst = instanceOn (t);
+    if (inst == nullptr && on)
+    {
+        setInput (t, 0);
+        inst = instanceOn (t);
+    }
+    if (inst != nullptr)
+        inst->getInputDevice().setMonitorMode (on ? te::InputDevice::MonitorMode::on : te::InputDevice::MonitorMode::off);
+    sendChangeMessage();
+}
+
+void Session::routeLiveMidiTo (te::AudioTrack* target)
+{
+    for (auto* inst : instances (TrackKind::instrument))
+    {
+        for (auto id : inst->getTargets())
+            if (target == nullptr || id != target->itemID)
+            {
+                auto* t = dynamic_cast<te::AudioTrack*> (te::findTrackForID (*editPtr, id));
+                if (t == nullptr || ! isArmed (*t))      // armed tracks keep their input for recording
+                    [[maybe_unused]] auto r = inst->removeTarget (id, nullptr);
+            }
+
+        if (target != nullptr && kindOf (*target) == TrackKind::instrument && ! te::isOnTargetTrack (*inst, *target, 0))
+            [[maybe_unused]] auto r = inst->setTarget (target->itemID, false, nullptr, 0);
+    }
+}
+
+//==============================================================================
+juce::Array<te::Plugin*> Session::userPlugins (te::AudioTrack& t)
+{
+    juce::Array<te::Plugin*> list;
+    for (auto* p : t.pluginList.getPlugins())
+        if (p != t.getVolumePlugin() && p != t.getLevelMeterPlugin()
+            && dynamic_cast<te::AuxSendPlugin*> (p) == nullptr && dynamic_cast<te::AuxReturnPlugin*> (p) == nullptr)
+            list.add (p);
+    return list;
+}
+
+te::Plugin* Session::instrumentOf (te::AudioTrack& t) const
+{
+    for (auto* p : userPlugins (t))
+        if (p->isSynth())
+            return p;
+    return nullptr;
+}
+
+te::Plugin::Ptr Session::insert (te::AudioTrack& t, te::Plugin::Ptr p, int index)
+{
+    if (p == nullptr)
+        return {};
+
+    if (p->isSynth())
+    {
+        if (auto* old = instrumentOf (t))          // one instrument per track: it replaces the old one
+            old->deleteFromParent();
+        index = 0;
+        t.state.setProperty (kindProp, "inst", &editPtr->getUndoManager());
+    }
+    else
+    {
+        auto users = userPlugins (t);
+        if (index < 0 || index > users.size())
+            index = users.size();
+        // the index counts only the track's own plugins; volume and meter stay last
+        index = users.isEmpty() ? t.pluginList.indexOf (t.getVolumePlugin())
+                                : (index < users.size() ? t.pluginList.indexOf (users[index]) : t.pluginList.indexOf (users.getLast()) + 1);
+        if (index < 0) index = 0;
+    }
+
+    t.pluginList.insertPlugin (p, index, nullptr);
+    return p;
+}
+
+te::Plugin::Ptr Session::addPlugin (te::AudioTrack& t, const juce::PluginDescription& d, int index)
+{
+    return insert (t, editPtr->getPluginCache().createNewPlugin (te::ExternalPlugin::xmlTypeName, d), index);
+}
+
+te::Plugin::Ptr Session::addBuiltIn (te::AudioTrack& t, const juce::String& xmlType, int index)
+{
+    return insert (t, editPtr->getPluginCache().createNewPlugin (xmlType, {}), index);
+}
+
+//==============================================================================
+double Session::bpm() const                     { return editPtr->tempoSequence.getTempo (0)->getBpm(); }
+void Session::setBpm (double b)                 { editPtr->tempoSequence.getTempo (0)->setBpm (juce::jlimit (20.0, 300.0, b)); }
+juce::String Session::timeSig() const           { return editPtr->tempoSequence.getTimeSig (0)->getStringTimeSig(); }
+void Session::setTimeSig (const juce::String& s) { editPtr->tempoSequence.getTimeSig (0)->setStringTimeSig (s); }
+
+//==============================================================================
+juce::Array<te::AudioTrack*> Session::fxTracks() const
+{
+    juce::Array<te::AudioTrack*> list;
+    for (auto* t : tracks())
+        if (kindOf (*t) == TrackKind::fx) list.add (t);
+    return list;
+}
+
+int Session::busOf (te::AudioTrack& fx) const
+{
+    for (auto* p : fx.pluginList.getPlugins())
+        if (auto* ar = dynamic_cast<te::AuxReturnPlugin*> (p))
+            return ar->busNumber;
+    return -1;
+}
+
+te::AuxSendPlugin* Session::sendTo (te::AudioTrack& src, int bus) const
+{
+    for (auto* p : src.pluginList.getPlugins())
+        if (auto* as = dynamic_cast<te::AuxSendPlugin*> (p); as != nullptr && as->getBusNumber() == bus)
+            return as;
+    return nullptr;
+}
+
+te::AuxSendPlugin* Session::addSend (te::AudioTrack& src, te::AudioTrack& fx)
+{
+    auto bus = busOf (fx);
+    if (bus < 0 || &src == &fx) return nullptr;
+    if (auto* existing = sendTo (src, bus)) return existing;
+    auto p = editPtr->getPluginCache().createNewPlugin (te::AuxSendPlugin::xmlTypeName, {});
+    auto* as = dynamic_cast<te::AuxSendPlugin*> (p.get());
+    if (as == nullptr) return nullptr;
+    as->busNumber = bus;
+    as->setGainDb (-6.0f);
+    // after the track's volume: the send follows the fader
+    {
+        auto idx = src.pluginList.indexOf (src.getVolumePlugin());
+        src.pluginList.insertPlugin (p, idx < 0 ? src.pluginList.size() : idx + 1, nullptr);
+    }
+    return as;
+}
+
+void Session::removeSend (te::AudioTrack& src, int bus)
+{
+    if (auto* as = sendTo (src, bus))
+        as->deleteFromParent();
+}
+
+//==============================================================================
+void Session::copyClips (const juce::Array<te::Clip*>& list)
+{
+    clipboard.clear();
+    if (list.isEmpty()) return;
+    auto all = tracks();
+    int firstTrack = INT_MAX;
+    double firstBeat = 1e18;
+    for (auto* c : list)
+    {
+        firstTrack = juce::jmin (firstTrack, all.indexOf (dynamic_cast<te::AudioTrack*> (c->getTrack())));
+        firstBeat = juce::jmin (firstBeat, c->getStartBeat().inBeats());
+    }
+    firstTrack = juce::jmax (0, firstTrack);
+    for (auto* c : list)
+    {
+        c->flushStateToValueTree();
+        auto v = c->state.createCopy();
+        // the audio file by its full path, so a paste into another project still finds it
+        if (auto* w = dynamic_cast<te::WaveAudioClip*> (c))
+            if (auto f = w->getOriginalFile(); f.existsAsFile())
+                v.setProperty (te::IDs::source, te::SourceFileReference::findPathFromFile (*editPtr, f, false), nullptr);
+        clipboard.push_back ({ v, juce::jmax (0, all.indexOf (dynamic_cast<te::AudioTrack*> (c->getTrack())) - firstTrack),
+                               c->getStartBeat().inBeats() - firstBeat, dynamic_cast<te::WaveAudioClip*> (c) != nullptr });
+    }
+}
+
+juce::Array<te::Clip*> Session::paste (te::TimePosition at, te::AudioTrack* firstTrack)
+{
+    juce::Array<te::Clip*> made;
+    auto all = tracks();
+    auto base = juce::jmax (0, all.indexOf (firstTrack));
+    auto& ts = editPtr->tempoSequence;
+    auto atBeat = ts.toBeats (at).inBeats();
+
+    for (auto& cc : clipboard)
+    {
+        // the clip keeps its place relative to the others; it lands on the first track below that fits its kind
+        int idx = base + cc.trackOffset;
+        auto wanted = cc.audio ? TrackKind::audio : TrackKind::instrument;
+        while (idx < all.size() && kindOf (*all[idx]) != wanted) ++idx;
+        auto* t = idx < all.size() ? all[idx] : addTrack (wanted);
+        all = tracks();
+        if (t == nullptr) continue;
+
+        auto v = cc.state.createCopy();
+        te::EditItemID::remapIDs (v, nullptr, *editPtr);
+        if (auto* c = t->insertClipWithState (v))
+        {
+            auto len = c->getEditTimeRange().getLength();
+            auto start = ts.toTime (te::BeatPosition::fromBeats (atBeat + cc.beatOffset));
+            c->setPosition ({ { start, start + len }, c->getPosition().getOffset() });
+            made.add (c);
+        }
+    }
+    return made;
+}
+
+//==============================================================================
+std::vector<Session::TempoMark> Session::tempoMarks() const
+{
+    std::map<double, TempoMark> marks;
+    auto& ts = editPtr->tempoSequence;
+    for (int i = 0; i < ts.getNumTempos(); ++i)
+    {
+        auto* t = ts.getTempo (i);
+        auto b = t->getStartBeat().inBeats();
+        auto& sig = ts.getTimeSigAt (t->getStartBeat());
+        marks[b] = { b, t->getBpm(), sig.numerator, sig.denominator, i == 0 };
+    }
+    for (int i = 0; i < ts.getNumTimeSigs(); ++i)
+    {
+        auto* sg = ts.getTimeSig (i);
+        auto b = sg->getStartBeat().inBeats();
+        if (marks.count (b)) { marks[b].num = sg->numerator; marks[b].den = sg->denominator; }
+        else marks[b] = { b, ts.getTempoAt (sg->getStartBeat()).getBpm(), sg->numerator, sg->denominator, i == 0 };
+    }
+    std::vector<TempoMark> list;
+    for (auto& [b, m] : marks) list.push_back (m);
+    return list;
+}
+
+void Session::setTempoMark (double beat, double bpm, int num, int den)
+{
+    auto& ts = editPtr->tempoSequence;
+    auto* um = &editPtr->getUndoManager();
+    auto bp = te::BeatPosition::fromBeats (beat);
+    bpm = juce::jlimit (20.0, 300.0, bpm);
+
+    te::TempoSetting* tempo = nullptr;
+    for (int i = 0; i < ts.getNumTempos(); ++i)
+        if (std::abs (ts.getTempo (i)->getStartBeat().inBeats() - beat) < 1e-6) tempo = ts.getTempo (i);
+    if (tempo == nullptr) tempo = ts.insertTempo (bp, bpm, 0.0f).get();
+    if (tempo != nullptr) tempo->setBpm (bpm);
+
+    te::TimeSigSetting* sig = nullptr;
+    for (int i = 0; i < ts.getNumTimeSigs(); ++i)
+        if (std::abs (ts.getTimeSig (i)->getStartBeat().inBeats() - beat) < 1e-6) sig = ts.getTimeSig (i);
+    auto& current = ts.getTimeSigAt (bp);
+    if (sig == nullptr && (current.numerator != num || current.denominator != den))
+        sig = ts.insertTimeSig (bp).get();
+    if (sig != nullptr)
+        sig->setStringTimeSig (juce::String (num) + "/" + juce::String (den));
+}
+
+void Session::removeTempoMark (double beat)
+{
+    auto& ts = editPtr->tempoSequence;
+    auto* um = &editPtr->getUndoManager();
+    for (int i = ts.getNumTempos(); --i > 0;)
+        if (std::abs (ts.getTempo (i)->getStartBeat().inBeats() - beat) < 1e-6) ts.removeTempo (i, false);
+    for (int i = ts.getNumTimeSigs(); --i > 0;)
+        if (std::abs (ts.getTimeSig (i)->getStartBeat().inBeats() - beat) < 1e-6) ts.removeTimeSig (i);
+    juce::ignoreUnused (um);
+}
+
+//==============================================================================
+static const char* exportExtension (const juce::String& format)   { return format == "FLAC" ? "flac" : format == "OGG" ? "ogg" : "wav"; }
+
+juce::Array<juce::File> Session::exportTargets (const ExportOptions& o) const
+{
+    juce::Array<juce::File> list;
+    auto base = o.file.withFileExtension (exportExtension (o.format));
+    if (! o.perTrack)
+    {
+        list.add (base);
+        return list;
+    }
+    for (auto* t : tracks())
+        if (kindOf (*t) != TrackKind::fx && ! t->getClips().isEmpty())
+            list.add (base.getSiblingFile (base.getFileNameWithoutExtension() + " - " + juce::File::createLegalFileName (t->getName()))
+                          .withFileExtension (base.getFileExtension()));
+    return list;
+}
+
+juce::StringArray Session::exportAudio (const ExportOptions& o)
+{
+    juce::StringArray written;
+    auto& fm = engine.getAudioFileFormatManager().writeFormatManager;
+    auto ext = exportExtension (o.format);
+    auto* fmt = fm.findFormatForFileExtension (ext);
+    if (fmt == nullptr) return written;
+    for (auto& f : exportTargets (o))
+        f.deleteFile();                       // already agreed to in the export window (the engine would stop and ask mid-export)
+
+    auto& tc = transport();
+    tc.stop (false, true);
+
+    te::Renderer::Parameters p (*editPtr);
+    p.audioFormat = fmt;
+    p.bitDepth = o.format == "OGG" ? 16 : o.bitDepth;
+    p.sampleRateForAudio = o.sampleRate;
+    p.time = o.loopOnly ? tc.getLoopRange() : te::TimeRange (te::TimePosition(), editPtr->getLength());
+    p.endAllowance = te::TimeDuration::fromSeconds (o.tailSeconds);
+    p.shouldNormalise = o.normalise;
+    p.normaliseToLevelDb = -0.1f;
+    p.usePlugins = true;
+    p.useMasterPlugins = true;
+    p.canRenderInMono = false;
+    p.checkNodesForAudio = false;
+    p.quality = o.format == "OGG" ? 8 : 0;
+
+    auto base = o.file.withFileExtension (ext);
+    auto all = te::getAllTracks (*editPtr);
+    if (! o.perTrack)
+    {
+        for (auto* t : tracks()) p.tracksToDo.setBit (all.indexOf (t));      // everything: the mix
+        p.destFile = base;
+        if (te::Renderer::renderToFile ("Export", p).existsAsFile())
+            written.add (base.getFullPathName());
+        return written;
+    }
+
+    for (auto* t : tracks())
+    {
+        if (kindOf (*t) == TrackKind::fx || t->getClips().isEmpty()) continue;
+        auto f = base.getSiblingFile (base.getFileNameWithoutExtension() + " - " + juce::File::createLegalFileName (t->getName())).withFileExtension (ext);
+        p.destFile = f;
+        p.tracksToDo.clear();
+        p.tracksToDo.setBit (all.indexOf (t));
+        if (te::Renderer::renderToFile ("Export " + t->getName(), p).existsAsFile())
+            written.add (f.getFullPathName());
+    }
+    return written;
+}
+
+bool Session::openRecovered (const juce::File& projectFile)
+{
+    auto backup = projectFile.withFileExtension ("autosave" + juce::String (te::editFileSuffix));
+    if (! backup.existsAsFile() || ! looksLikeProject (backup, lastError)) return false;
+    auto e = te::loadEditFromFile (engine, backup);
+    if (e == nullptr) return false;
+    // keep the last saved version next to it, then the recovered one becomes the project
+    projectFile.copyFileTo (projectFile.withFileExtension ("before-recovery" + juce::String (te::editFileSuffix)));
+    adopt (std::move (e), projectFile);
+    te::EditFileOperations (*editPtr).saveAs (projectFile, true);
+    return true;
+}
+
+juce::Array<te::AutomatableParameter*> Session::automationParams (te::AudioTrack& t)
+{
+    juce::Array<te::AutomatableParameter*> list;
+    if (auto* vp = t.getVolumePlugin())
+    {
+        list.add (vp->volParam.get());
+        list.add (vp->panParam.get());
+    }
+    for (auto* p : t.pluginList.getPlugins())
+        if (auto* as = dynamic_cast<te::AuxSendPlugin*> (p))
+            if (auto params = as->getAutomatableParameters(); ! params.isEmpty())
+                list.add (params[0]);
+    return list;
+}
+
+juce::String Session::paramName (te::AutomatableParameter& p) const
+{
+    if (auto* as = dynamic_cast<te::AuxSendPlugin*> (p.getPlugin()))
+        return "Send to " + editPtr->getAuxBusName (as->getBusNumber());
+    auto n = p.getParameterName();
+    return n.containsIgnoreCase ("volume") ? juce::String ("Volume") : n.containsIgnoreCase ("pan") ? juce::String ("Pan") : n;
+}

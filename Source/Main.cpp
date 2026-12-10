@@ -1,0 +1,260 @@
+#include "UI/MainComponent.h"
+#include "UI/PluginWindows.h"
+#include "UI/Dialogs.h"
+#include "Core/AudioSetup.h"
+
+int runSelfTest (te::Engine&, juce::PropertiesFile&);
+void startStressTest (MainComponent&, Session&, const juce::String& commandLine);
+void makeDemoProject (Session&);
+
+namespace
+{
+    juce::File crashLogFile, runningFlag;
+
+    // If MyDAW crashes: a short report of where, then the project as it is in memory goes to its backup
+    // file, which is offered the next time MyDAW starts.
+    void onCrash (void*)
+    {
+        static std::atomic<bool> once { false };
+        if (once.exchange (true))
+            return;
+        juce::String report;
+        report << APP_NAME << " crashed " << juce::Time::getCurrentTime().toString (true, true, true, true) << "\n\n"
+               << juce::SystemStats::getStackBacktrace();
+        crashLogFile.replaceWithText (report);
+        Session::emergencySave();
+    }
+}
+
+class MainWindow : public juce::DocumentWindow
+{
+public:
+    MainWindow (Session& s, juce::PropertiesFile& p)
+        : juce::DocumentWindow (APP_NAME, Theme::bg, juce::DocumentWindow::allButtons), props (p)
+    {
+        setUsingNativeTitleBar (true);
+        auto* mc = new MainComponent (s, p);
+        mc->setTitle = [this] (const juce::String& t) { if (getName() != t) setName (t); };
+        setContentOwned (mc, false);
+        main = mc;
+        setResizable (true, false);
+        setResizeLimits (900, 560, 10000, 10000);
+        auto saved = props.getValue ("window");
+        if (saved.isEmpty() || ! restoreWindowStateFromString (saved))
+        {
+            centreWithSize (1440, 900);
+            setFullScreen (true);              // start maximised the first time
+        }
+        setVisible (true);
+        mc->grabKeyboardFocus();
+    }
+
+    ~MainWindow() override
+    {
+        props.setValue ("window", getWindowStateAsString());
+    }
+
+    void closeButtonPressed() override       { juce::JUCEApplication::getInstance()->systemRequestedQuit(); }
+    // keys that reach the window itself (nothing inside has the keyboard) still work as shortcuts
+    bool keyPressed (const juce::KeyPress& k) override
+    {
+        if (main != nullptr && main->keyPressed (k)) { main->reclaimKeyboard(); return true; }
+        return juce::DocumentWindow::keyPressed (k);
+    }
+    void activeWindowStatusChanged() override
+    {
+        juce::DocumentWindow::activeWindowStatusChanged();
+        if (isActiveWindow() && main != nullptr)
+            main->reclaimKeyboard();
+    }
+    MainComponent* main = nullptr;
+
+private:
+    juce::PropertiesFile& props;
+};
+
+// Engine choices that matter for sound and stability.
+class AppEngineBehaviour : public te::EngineBehaviour
+{
+public:
+    bool canScanPluginsOutOfProcess() override             { return true; }     // a crashing plugin can't take the app down during a scan
+    ClipDefaults getClipDefaults() override
+    {
+        ClipDefaults d;
+        d.resamplingQuality = te::ResamplingQuality::sincBest;                     // best quality when a file's rate differs from the project's
+        return d;
+    }
+    bool autoInitialiseDeviceManager() override            { return true; }
+
+    // safe start: plugins stay in the project (their settings are kept) but aren't loaded
+    bool loadPlugins = true;
+    bool shouldLoadPlugin (te::ExternalPlugin& p) override  { return loadPlugins && p.edit.shouldLoadPlugins(); }
+};
+
+class App : public juce::JUCEApplication
+{
+public:
+    const juce::String getApplicationName() override       { return APP_NAME; }
+    const juce::String getApplicationVersion() override    { return "0.1.0"; }
+    bool moreThanOneInstanceAllowed() override             { return false; }
+
+    void initialise (const juce::String& commandLine) override
+    {
+        if (te::PluginManager::startChildProcessPluginScan (commandLine))
+            return;                                                // this copy of the app was started only to scan plugins
+
+        juce::PropertiesFile::Options o;
+        o.applicationName = APP_NAME;
+        o.filenameSuffix = "settings";
+        o.folderName = APP_NAME;
+        o.osxLibrarySubFolder = "Application Support";
+        props = std::make_unique<juce::PropertiesFile> (o);
+
+        auto settingsDir = props->getFile().getParentDirectory();
+        settingsDir.createDirectory();
+        crashLogFile = settingsDir.getChildFile ("CrashLog.txt");
+        runningFlag = settingsDir.getChildFile ("Starting.txt");
+        juce::SystemStats::setApplicationCrashHandler (onCrash);
+        juce::LookAndFeel::setDefaultLookAndFeel (&startupLook);
+
+        auto ui = std::make_unique<AppUIBehaviour>();
+        auto* uiPtr = ui.get();
+        auto eb = std::make_unique<AppEngineBehaviour>();
+        auto* behaviour = eb.get();
+        engine = std::make_unique<te::Engine> (APP_NAME, std::move (ui), std::move (eb));
+        te::setDefaultPanLaw (te::PanLaw3dBCenter);                // constant power: a sound keeps its loudness when panned
+
+        // Inputs as single channels (Input 1, Input 2...) at 24-bit (or 32-bit float) - kept that way after device changes.
+        audio = std::make_unique<AudioSetup> (*engine, *props);
+        AudioSetup::applyInputPrefs (*engine, *props);
+
+        if (commandLine.contains ("--selftest"))
+        {
+            setApplicationReturnValue (runSelfTest (*engine, *props));
+            quit();
+            return;
+        }
+
+        // Your audio interface: picks its ASIO driver on the first run, reopens it if something else had it.
+        audio->openPreferred();
+
+        session = std::make_unique<Session> (*engine, *props);
+        session->audio = audio.get();
+        uiPtr->currentEdit = [this] { return session != nullptr ? &session->edit() : nullptr; };
+
+        // Open whatever was given on the command line, else the last project, else a new one.
+        auto arg = commandLine.unquoted().trim();
+        juce::File toOpen = juce::File::isAbsolutePath (arg) ? juce::File (arg) : juce::File();
+        if (! toOpen.existsAsFile()) toOpen = session->lastProject();
+        if (! props->getBoolValue ("openLast", true) && ! juce::File::isAbsolutePath (arg)) toOpen = juce::File();
+
+        // a crash report from last time
+        if (crashLogFile.existsAsFile() && crashLogFile.getLastModificationTime().toMilliseconds() > props->getValue ("crashSeen").getLargeIntValue())
+        {
+            props->setValue ("crashSeen", juce::String (crashLogFile.getLastModificationTime().toMilliseconds()));
+            props->saveIfNeeded();
+            session->startupNote << APP_NAME << " crashed last time. A report of where it happened was saved here:\n"
+                                 << crashLogFile.getFullPathName() << "\n\n";
+        }
+
+        if (commandLine.contains ("--demo"))
+        {
+            session->newProject();
+            makeDemoProject (*session);
+        }
+        else if (commandLine.contains ("--stress"))
+        {
+            session->newProject();
+        }
+        else
+        {
+            // Safe start: last time MyDAW closed while opening this project (a plugin, most likely).
+            bool openIt = toOpen.existsAsFile();
+            if (openIt && runningFlag.existsAsFile() && juce::File (runningFlag.loadFileAsString().trim()) == toOpen)
+            {
+                auto r = juce::AlertWindow::showYesNoCancelBox (juce::MessageBoxIconType::WarningIcon, APP_NAME + juce::String (" didn't start properly last time"),
+                            "It closed while opening \"" + toOpen.getFileNameWithoutExtension() + "\". A plugin in that project is the most likely cause.\n\n"
+                            "Open without plugins: the project opens with its plugins switched off (their settings are kept), "
+                            "so you can remove the one that causes trouble.",
+                            "Open without plugins", "Open normally", "New project", nullptr, nullptr);
+                if (r == 1) { behaviour->loadPlugins = false; session->pluginsOff = true; }
+                if (r == 0) openIt = false;
+            }
+            runningFlag.replaceWithText (openIt ? toOpen.getFullPathName() : juce::String());
+
+            // after a crash the backup is newer than the project: offer it
+            auto backup = toOpen.withFileExtension ("autosave" + juce::String (te::editFileSuffix));
+            bool opened = false;
+            if (openIt && backup.existsAsFile() && backup.getLastModificationTime() > toOpen.getLastModificationTime())
+                if (juce::AlertWindow::showOkCancelBox (juce::MessageBoxIconType::QuestionIcon, "Recover unsaved changes?",
+                        "\"" + toOpen.getFileNameWithoutExtension() + "\" was not closed properly. Open the copy with the latest changes?\n\n"
+                        "(The last saved version is kept next to it as \"before-recovery\".)", "Recover", "Open last saved", nullptr, nullptr))
+                    opened = session->openRecovered (toOpen);
+            if (! opened && openIt)
+            {
+                opened = session->open (toOpen);
+                if (! opened)
+                    session->startupNote << "\"" << toOpen.getFileNameWithoutExtension() << "\" couldn't be opened: " << session->lastError
+                                         << "\nThe file was left as it is. A new project was started instead.\n\n";
+            }
+            if (! opened)
+                session->newProject();
+            if (session->pluginsOff)
+                session->startupNote << "Plugins are switched off for this session. Remove the one that causes trouble, save, then restart "
+                                     << APP_NAME << " to load the rest.\n\n";
+        }
+
+        window = std::make_unique<MainWindow> (*session, *props);
+
+        if (commandLine.contains ("--crashtest"))          // for testing the crash report and the backup
+            juce::Timer::callAfterDelay (2500, [] { volatile int* p = nullptr; *p = 1; });
+
+        if (commandLine.contains ("--stress") && window->main != nullptr)
+            startStressTest (*window->main, *session, commandLine);
+
+        // it started: a later crash isn't a start-up problem (that's handled by the backup instead)
+        juce::Timer::callAfterDelay (15000, [] { runningFlag.deleteFile(); });
+    }
+
+    void shutdown() override
+    {
+        runningFlag.deleteFile();
+        if (session != nullptr) session->autosaveFile().deleteFile();   // closed properly: the backup isn't needed
+        window.reset();
+        session.reset();
+        audio.reset();
+        engine.reset();
+        if (props != nullptr) props->saveIfNeeded();
+        props.reset();
+        juce::LookAndFeel::setDefaultLookAndFeel (nullptr);
+    }
+
+    void systemRequestedQuit() override
+    {
+        if (window != nullptr && window->main != nullptr)
+            window->main->whenSafeToDiscard ([] { quit(); });
+        else
+            quit();
+    }
+
+    void anotherInstanceStarted (const juce::String&) override {}
+
+    // An error that would otherwise close the app (usually from a plugin): note it, back up the project, carry on.
+    void unhandledException (const std::exception* e, const juce::String& sourceFile, int line) override
+    {
+        juce::String what = e != nullptr ? juce::String (e->what()) : juce::String ("unknown error");
+        crashLogFile.appendText (juce::Time::getCurrentTime().toString (true, true) + "  recovered from: " + what
+                                 + " (" + juce::File (sourceFile).getFileName() + ":" + juce::String (line) + ")\n");
+        Session::emergencySave();
+    }
+
+private:
+    Theme::LookAndFeel startupLook;                // for the questions asked before the window opens
+    std::unique_ptr<juce::PropertiesFile> props;
+    std::unique_ptr<te::Engine> engine;
+    std::unique_ptr<AudioSetup> audio;
+    std::unique_ptr<Session> session;
+    std::unique_ptr<MainWindow> window;
+};
+
+START_JUCE_APPLICATION (App)

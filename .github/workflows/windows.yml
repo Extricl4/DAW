@@ -1,0 +1,96 @@
+# Builds MyDAW.exe on a Windows machine at GitHub (Visual Studio 2022, ASIO on), tests it there,
+# and publishes it as a Release you can download from the repository's Releases page.
+name: Windows build
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write          # to publish the Release
+
+concurrency:
+  group: windows-build
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    env:
+      SCCACHE_GHA_ENABLED: "true"     # remembers compiled files between builds, so rebuilds are much faster
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Visual Studio compiler
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Compiler cache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Configure (downloads the engine, JUCE and the ASIO SDK)
+        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Self-test
+        shell: pwsh
+        run: |
+          $exe = "build\MyDAW_artefacts\Release\MyDAW.exe"
+          $p = Start-Process -FilePath $exe -ArgumentList "--selftest" -PassThru
+          if (-not $p.WaitForExit(600000)) { Stop-Process -Id $p.Id -Force; throw "self-test timed out" }
+          Get-Content "$env:TEMP\MyDAW-selftest.txt" -ErrorAction SilentlyContinue
+          if ($p.ExitCode -ne 0) { throw "self-test failed (exit code $($p.ExitCode))" }
+
+      - name: Stress test (random edits with the whole app running)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $exe = "build\MyDAW_artefacts\Release\MyDAW.exe"
+          $p = Start-Process -FilePath $exe -ArgumentList "--stress=1500","--mouse","--seed=1" -PassThru
+          $ok = $p.WaitForExit(900000)
+          if (-not $ok) { Stop-Process -Id $p.Id -Force }
+          $crash = "$env:APPDATA\MyDAW\CrashLog.txt"
+          if (Test-Path $crash) { Get-Content $crash }
+          if (-not $ok) { throw "stress test timed out" }
+          if ($p.ExitCode -ne 0) { throw "stress test failed (exit code $($p.ExitCode))" }
+          "stress test passed"
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist, symbols | Out-Null
+          Copy-Item build\MyDAW_artefacts\Release\MyDAW.exe dist\
+          Copy-Item README.md dist\
+          Compress-Archive -Path dist\* -DestinationPath MyDAW-windows.zip -Force
+          if (Test-Path build\MyDAW_artefacts\Release\MyDAW.pdb) {
+            Copy-Item build\MyDAW_artefacts\Release\MyDAW.pdb symbols\
+            Compress-Archive -Path symbols\* -DestinationPath MyDAW-debug-symbols.zip -Force
+          }
+          Get-ChildItem *.zip | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MyDAW-windows
+          path: dist/
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: MyDAW build ${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          files: |
+            MyDAW-windows.zip
+            MyDAW-debug-symbols.zip
+          body: |
+            Download **MyDAW-windows.zip**, unzip it anywhere and run **MyDAW.exe**. Nothing to install.
+            Windows may say it protected your PC (the app isn't signed): click **More info**, then **Run anyway**.
+
+            Only if it crashes and you want the crash report to name the exact code: unzip
+            MyDAW-debug-symbols.zip next to MyDAW.exe.

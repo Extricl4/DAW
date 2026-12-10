@@ -1,0 +1,88 @@
+#pragma once
+#include "ViewState.h"
+#include "Widgets.h"
+
+// Note editor for one MIDI clip: draw, select, move, resize, erase, velocity, hear notes as you edit.
+class PianoRoll : public juce::Component,
+                  private juce::ValueTree::Listener,
+                  private juce::AsyncUpdater,
+                  private juce::ChangeListener
+{
+public:
+    explicit PianoRoll (ViewState&);
+    ~PianoRoll() override;
+
+    void setClip (te::MidiClip*);
+    te::MidiClip* getClip() const                       { return clip.get(); }
+    void editChanged()                                  { setClip (nullptr); }
+
+    void paint (juce::Graphics&) override;
+    void resized() override;
+    void mouseDown (const juce::MouseEvent&) override;
+    void mouseDrag (const juce::MouseEvent&) override;
+    void mouseUp (const juce::MouseEvent&) override;
+    void mouseMove (const juce::MouseEvent&) override;
+    void mouseDoubleClick (const juce::MouseEvent&) override;
+    void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
+    bool keyPressed (const juce::KeyPress&) override;
+    bool deleteSelected();
+    void quantize();                                    // selected notes (or all) to the grid
+    std::function<void()> onPopOut;                     // open in its own window / put back
+    std::function<bool (const juce::KeyPress&)> onOtherKey;   // play/stop etc. still work while the roll has the keyboard
+
+private:
+    friend class StressTest;
+    enum class Tool { select, draw, erase };
+    enum class Mode { none, move, resize, box, erase, velocity, draw };
+
+    ViewState& view;
+    te::MidiClip::Ptr clip;
+    juce::ValueTree watched;
+    juce::VBlankAttachment vblank;
+    double headBeat = -1;
+    bool needsFit = false;
+
+    Tool tool = Tool::select;
+    bool hear = true;
+    SquareButton selTool { {}, SquareButton::Glyph::pointer }, drawTool { {}, SquareButton::Glyph::pencil }, eraseTool { {}, SquareButton::Glyph::eraser },
+                 hearBtn { {}, SquareButton::Glyph::speaker, Theme::blue }, popBtn { {}, SquareButton::Glyph::popout };
+
+    double zoom = 60.0, scroll = 0.0;        // px per beat, first beat shown
+    int topNote = 84;                        // highest note at the top edge
+    static constexpr int rowH = 14, keyW = 56, barH = 34, velH = 64, rulerH = 18;
+
+    juce::Array<juce::ValueTree> selected;       // notes are remembered by their state, which survives undo
+    Mode mode = Mode::none;
+    juce::ValueTree grabbed;
+    juce::Point<int> downPos;
+    double downBeat = 0, grabStart = 0, grabLen = 0, lastLen = 0.25;
+    int grabPitch = 0, dPitch = 0;
+    double dBeat = 0, dLen = 0;
+    bool dragged = false;
+    juce::Rectangle<int> band;
+    int lastHeard = -1;
+
+    juce::Rectangle<int> gridArea() const;
+    juce::Rectangle<int> velArea() const;
+    double contentStart() const;               // edit beat where the clip's note beat 0 sits
+    double xToBeat (int x) const               { return (x - gridArea().getX()) / zoom + scroll; }
+    int beatToX (double b) const               { return gridArea().getX() + (int) std::round ((b - scroll) * zoom); }
+    int noteToY (int n) const                  { return gridArea().getY() + (topNote - n) * rowH; }
+    int yToNote (int y) const                  { return topNote - (int) std::floor ((y - gridArea().getY()) / (double) rowH); }
+    double snap (double b) const               { return view.snap ? std::round (b / step()) * step() : b; }
+    double step() const                        { return view.grid > 0 ? view.grid : view.barLength (0); }
+    juce::Rectangle<int> noteRect (te::MidiNote&) const;
+    te::MidiNote* find (const juce::ValueTree&) const;
+    bool isSel (const te::MidiNote& n) const   { return selected.contains (n.state); }
+    juce::Array<te::MidiNote*> selectedNotes() const;
+    te::MidiNote* noteAt (juce::Point<int>, bool& onEdge) const;
+    void play (int note, int vel = 100);
+    void fit();
+    juce::UndoManager* um()                    { return &view.session.edit().getUndoManager(); }
+
+    void handleAsyncUpdate() override          { repaint(); }
+    void changeListenerCallback (juce::ChangeBroadcaster*) override { repaint(); }
+    void valueTreePropertyChanged (juce::ValueTree&, const juce::Identifier&) override { triggerAsyncUpdate(); }
+    void valueTreeChildAdded (juce::ValueTree&, juce::ValueTree&) override        { triggerAsyncUpdate(); }
+    void valueTreeChildRemoved (juce::ValueTree&, juce::ValueTree&, int) override  { triggerAsyncUpdate(); }
+};

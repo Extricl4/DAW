@@ -1,0 +1,141 @@
+#pragma once
+#include <JuceHeader.h>
+
+namespace te = tracktion;
+
+class AudioSetup;
+class HitFinder;
+enum class TrackKind { audio, instrument, fx };
+
+// Everything about the open project: loading/saving, tracks, clips, inputs, plugins, tempo.
+// The UI talks to the engine through this class so the rules live in one place.
+class Session : public juce::ChangeBroadcaster,
+                private juce::Timer
+{
+public:
+    Session (te::Engine&, juce::PropertiesFile& appSettings);
+    ~Session() override;
+
+    te::Engine& engine;
+    juce::PropertiesFile& settings;
+    AudioSetup* audio = nullptr;                    // which audio device is in use (set by the app)
+    std::unique_ptr<HitFinder> hits;                // where the hits (attacks) are in audio files
+
+    te::Edit& edit() const                          { return *editPtr; }
+    te::TransportControl& transport() const         { return editPtr->getTransport(); }
+    juce::File getFile() const                      { return file; }
+    juce::String getTitle() const                   { return file.getFileNameWithoutExtension(); }
+
+    // ---- projects (each project lives in its own folder; recordings are written next to it)
+    static juce::File projectsFolder();
+    void newProject();
+    bool open (const juce::File&);
+    bool save();
+    bool saveAs (const juce::File& newFile);
+    bool hasUnsavedChanges() const                  { return editPtr != nullptr && editPtr->hasChangedSinceSaved(); }
+    juce::File lastProject() const;
+
+    // ---- undo: call mark() before each user action so it becomes one undo step
+    void mark (const juce::String& what)            { editPtr->getUndoManager().beginNewTransaction (what); }
+    void undo()                                     { editPtr->getUndoManager().undo(); }
+    void redo()                                     { editPtr->getUndoManager().redo(); }
+
+    // ---- tracks
+    juce::Array<te::AudioTrack*> tracks() const     { return te::getAudioTracks (*editPtr); }
+    static TrackKind kindOf (const te::AudioTrack&);
+    te::AudioTrack* addTrack (TrackKind, int insertIndex = -1, juce::String name = {});
+    void deleteTrack (te::AudioTrack&);
+    te::AudioTrack* duplicateTrack (te::AudioTrack&);
+
+    // ---- clips
+    bool canImport (const juce::File&) const;
+    te::Clip* importFile (const juce::File&, te::AudioTrack&, te::TimePosition at);
+    te::MidiClip* createMidiClip (te::AudioTrack&, te::TimeRange);
+    juce::Array<te::Clip*> splitAt (const juce::Array<te::Clip*>&, te::TimePosition);
+
+    // ---- recording inputs and monitoring
+    juce::StringArray inputNames (TrackKind) const;
+    int inputIndex (te::AudioTrack&) const;          // -1 = none
+    void setInput (te::AudioTrack&, int index);
+    bool isArmed (te::AudioTrack&) const;
+    te::InputDevice* armedInput (te::AudioTrack&) const;   // the input it records from, when armed
+    void setArmed (te::AudioTrack&, bool);
+    bool isMonitoring (te::AudioTrack&) const;
+    void setMonitoring (te::AudioTrack&, bool);
+    void routeLiveMidiTo (te::AudioTrack*);          // the MIDI keyboard plays the selected instrument track
+
+    // ---- plugins (the track's own volume and meter plugins are hidden)
+    static juce::Array<te::Plugin*> userPlugins (te::AudioTrack&);
+    te::Plugin::Ptr addPlugin (te::AudioTrack&, const juce::PluginDescription&, int index = -1);
+    te::Plugin::Ptr addBuiltIn (te::AudioTrack&, const juce::String& xmlType, int index = -1);
+    te::Plugin* instrumentOf (te::AudioTrack&) const;
+
+    // ---- tempo / signature at the start of the song
+    double bpm() const;
+    void setBpm (double);
+    juce::String timeSig() const;
+    void setTimeSig (const juce::String&);
+
+    // ---- FX tracks and sends (each FX track listens on its own bus)
+    juce::Array<te::AudioTrack*> fxTracks() const;
+    int busOf (te::AudioTrack& fx) const;
+    te::AuxSendPlugin* sendTo (te::AudioTrack& source, int bus) const;
+    te::AuxSendPlugin* addSend (te::AudioTrack& source, te::AudioTrack& fx);
+    void removeSend (te::AudioTrack& source, int bus);
+
+    // ---- automation: volume, pan and sends
+    static juce::Array<te::AutomatableParameter*> automationParams (te::AudioTrack&);
+    juce::String paramName (te::AutomatableParameter&) const;
+
+    // ---- copy / paste of clips (kept as copies, so cut works too)
+    void copyClips (const juce::Array<te::Clip*>&);
+    bool hasClipboard() const                       { return ! clipboard.empty(); }
+    juce::Array<te::Clip*> paste (te::TimePosition at, te::AudioTrack* firstTrack);
+
+    // ---- tempo / time signature changes along the song
+    struct TempoMark { double beat; double bpm; int num, den; bool first; };
+    std::vector<TempoMark> tempoMarks() const;
+    void setTempoMark (double beat, double bpm, int num, int den);      // adds or changes the change at that beat
+    void removeTempoMark (double beat);
+
+    // ---- export
+    struct ExportOptions
+    {
+        juce::File file;                 // for one file per track this is the base name; each track adds " - <track>"
+        juce::String format = "WAV";     // WAV, FLAC or OGG
+        int bitDepth = 24;
+        double sampleRate = 48000.0;
+        bool loopOnly = false, perTrack = false, normalise = false;
+        double tailSeconds = 2.0;
+    };
+    juce::StringArray exportAudio (const ExportOptions&);              // returns the files written (replaces files of the same name)
+    juce::Array<juce::File> exportTargets (const ExportOptions&) const; // the files an export would write
+
+    // ---- crash recovery
+    juce::File autosaveFile() const                 { return file.withFileExtension ("autosave" + juce::String (te::editFileSuffix)); }
+    bool openRecovered (const juce::File& projectFile);                 // opens the autosave copy in place of the project
+
+    std::function<void()> onEditChanged;             // a different project was loaded
+    std::function<void()> onEditAboutToChange;       // the current project is about to be deleted: let go of it
+    juce::String lastError;                          // why the last open() failed
+    juce::String startupNote;                        // something to tell you once the window is up
+    bool pluginsOff = false;                         // safe start: VST3 plugins aren't loaded this session
+
+    // After a crash: write what's in memory to the backup file. Only touches the project data, never plugins.
+    static void emergencySave() noexcept;
+
+private:
+    std::unique_ptr<te::Edit> editPtr;
+    juce::File file;
+    bool fresh = false;                              // a new project you haven't saved yet
+    void closeEdit();
+
+    void adopt (std::unique_ptr<te::Edit>, const juce::File&);
+    te::Plugin::Ptr insert (te::AudioTrack&, te::Plugin::Ptr, int index);
+    te::InputDeviceInstance* instanceOn (te::AudioTrack&) const;
+    juce::Array<te::InputDeviceInstance*> instances (TrackKind) const;
+    void timerCallback() override;                   // autosave to a backup file
+
+    struct ClipCopy { juce::ValueTree state; int trackOffset; double beatOffset; bool audio; };
+    std::vector<ClipCopy> clipboard;
+};
