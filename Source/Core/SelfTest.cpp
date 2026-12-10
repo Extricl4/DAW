@@ -2,6 +2,8 @@
 // (tracks, import, split, crop, move, undo, plugins, tempo, save/reopen, render). Prints PASS/FAIL lines.
 #include "Session.h"
 #include "MonoPlugin.h"
+#include "Headroom.h"
+#include "../UI/Browser.h"
 #include "HitFinder.h"
 #include "WavePeaks.h"
 
@@ -22,7 +24,7 @@ namespace
         say ((ok ? "PASS  " : "FAIL  ") + what);
     }
 
-    juce::File writeTestWav (const juce::File& f, double seconds)
+    juce::File writeTestWav (const juce::File& f, double seconds, float peak = 0.5f)
     {
         juce::WavAudioFormat wav;
         f.deleteFile();
@@ -32,7 +34,7 @@ namespace
         out.release();
         juce::AudioBuffer<float> b (1, (int) (seconds * 48000));
         for (int i = 0; i < b.getNumSamples(); ++i)
-            b.setSample (0, i, 0.5f * std::sin (juce::MathConstants<float>::twoPi * 220.0f * i / 48000.0f));
+            b.setSample (0, i, peak * std::sin (juce::MathConstants<float>::twoPi * 220.0f * i / 48000.0f));
         w->writeFromAudioSampleBuffer (b, 0, b.getNumSamples());
         return f;
     }
@@ -101,10 +103,17 @@ int runSelfTest (te::Engine& engine, juce::PropertiesFile& props)
             if (auto p = s.edit().getPluginCache().createNewPlugin (MonoPlugin::xmlTypeName, {}))
             {
                 juce::AudioBuffer<float> b (2, 64);
-                b.clear();
-                juce::FloatVectorOperations::fill (b.getWritePointer (0), 1.0f, 64);
-                p->applyToBuffer (te::PluginRenderContext (&b, juce::AudioChannelSet::stereo(), 0, 64, nullptr, 0.0, {}, true, false, false, false));
-                check (std::abs (b.getSample (0, 10) - 0.5f) < 1e-6f && std::abs (b.getSample (1, 10) - 0.5f) < 1e-6f, "mono sums left and right");
+                auto run = [&] (float left, float right)
+                {
+                    b.clear();
+                    juce::FloatVectorOperations::fill (b.getWritePointer (0), left, 64);
+                    juce::FloatVectorOperations::fill (b.getWritePointer (1), right, 64);
+                    p->applyToBuffer (te::PluginRenderContext (&b, juce::AudioChannelSet::stereo(), 0, 64, nullptr, 0.0, {}, true, false, false, false));
+                };
+                run (1.0f, 0.0f);
+                check (std::abs (b.getSample (0, 10) - 1.0f) < 1e-6f && std::abs (b.getSample (1, 10) - 1.0f) < 1e-6f, "mono: a single input stays at full level");
+                run (1.0f, 0.5f);
+                check (std::abs (b.getSample (0, 10) - 0.75f) < 1e-6f && std::abs (b.getSample (1, 10) - 0.75f) < 1e-6f, "mono: a stereo plugin's left and right become one channel");
             }
             else
                 check (false, "the mono plugin type is registered");
@@ -345,6 +354,161 @@ int runSelfTest (te::Engine& engine, juce::PropertiesFile& props)
         check (WavePeaks::save (p, "file|1|2", pf) && WavePeaks::load (back, "file|1|2", pf) && back.fine == p.fine
                && back.coarse == p.coarse && back.length == p.length && back.sampleRate == p.sampleRate, "waveform: saved and read back the same");
         check (! WavePeaks::load (back, "file|1|3", pf), "waveform: a file that changed isn't drawn from its old save");
+    }
+
+    // ---- the browser's groups, for plugins people really have
+    {
+        struct Case { const char* name; const char* maker; const char* category; bool inst; const char* group; };
+        const Case cases[] = {
+            { "Archetype Gojira", "Neural DSP", "Fx|Distortion", false, "Amp & cab" },
+            { "Archetype Nolly X", "Neural DSP", "Fx", false, "Amp & cab" },
+            { "AmpliTube 5", "IK Multimedia", "Fx", false, "Amp & cab" },
+            { "TONEX", "IK Multimedia", "Fx|Distortion", false, "Amp & cab" },
+            { "FabFilter Pro-Q 3", "FabFilter", "Fx|EQ", false, "EQ & filter" },
+            { "FabFilter Pro-C 2", "FabFilter", "Fx", false, "Dynamics" },
+            { "FabFilter Pro-L 2", "FabFilter", "Fx", false, "Dynamics" },
+            { "Linear Phase EQ", "Acme", "Fx", false, "EQ & filter" },
+            { "ValhallaVintageVerb", "Valhalla DSP, LLC", "Fx|Reverb", false, "Reverb" },
+            { "ValhallaDelay", "Valhalla DSP, LLC", "Fx", false, "Delay" },
+            { "ValhallaSpaceModulator", "Valhalla DSP, LLC", "Fx", false, "Modulation" },
+            { "ValhallaSupermassive", "Valhalla DSP, LLC", "Fx", false, "Reverb" },
+            { "EchoBoy", "Soundtoys", "Fx", false, "Delay" },
+            { "Decapitator", "Soundtoys", "Fx", false, "Drive" },
+            { "MicroShift", "Soundtoys", "Fx", false, "Stereo" },
+            { "Little AlterBoy", "Soundtoys", "Fx", false, "Pitch" },
+            { "Sample Delay", "Acme", "Fx", false, "Delay" },
+            { "Unique Tool", "Acme", "Fx", false, "Other" },
+            { "Ozone 11 Maximizer", "iZotope", "Fx", false, "Mastering" },
+            { "Youlean Loudness Meter 2", "Youlean", "Fx|Analyzer", false, "Meters & tools" },
+            { "TSE 808", "TSE Audio", "Fx", false, "Drive" },
+            { "IRIS", "Obsidian", "Fx|EQ", false, "EQ & filter" },
+            { "Vulcan", "Obsidian", "Fx", false, "Amp & cab" },
+            { "Sanguis", "Obsidian", "Fx", false, "Pitch" },
+            { "Odin II", "Solemn Tones", "Instrument", true, "Guitar & bass" },
+            { "Superior Drummer 3", "Toontrack", "Instrument|Drum", true, "Drums" },
+            { "Serum", "Xfer Records", "Instrument|Synth", true, "Synths" },
+            { "Keyscape", "Spectrasonics", "Instrument", true, "Keys & piano" },
+            { "Kontakt 7", "Native Instruments", "Instrument|Sampler", true, "Samplers" },
+            { "Phase Plant", "Kilohearts", "Instrument", true, "Synths" },
+        };
+        juce::StringArray wrong;
+        for (auto& c : cases)
+            if (auto got = PluginKinds::of (c.name, c.maker, c.category, c.inst).group; got != c.group)
+                wrong.add (juce::String (c.name) + " -> " + got + " (should be " + c.group + ")");
+        check (wrong.isEmpty(), "browser groups: " + juce::String ((int) std::size (cases)) + " real plugins in the right group" + (wrong.isEmpty() ? juce::String() : ": " + wrong.joinIntoString ("; ")));
+        check (PluginKinds::name ("FabFilter Pro-Q 3", "FabFilter") == "Pro-Q 3" && PluginKinds::maker ("Valhalla DSP, LLC") == "Valhalla DSP"
+               && PluginKinds::name ("ValhallaDelay", "Valhalla DSP, LLC") == "ValhallaDelay" && PluginKinds::name ("TSE 808", "TSE Audio") == "TSE 808", "browser: names without the maker in front, makers without LLC");
+    }
+
+    // ---- the metronome's own sounds are in place (a click, and a higher note on beat 1)
+    {
+        juce::File acc (engine.getPropertyStorage().getProperty (te::SettingID::clickTrackSampleBig).toString()),
+                   clk (engine.getPropertyStorage().getProperty (te::SettingID::clickTrackSampleSmall).toString());
+        check (acc.getFileName() == "accent-2.wav" && clk.getFileName() == "click-2.wav" && acc.getSize() > 1000 && clk.getSize() > 1000,
+               "metronome: the click and the accent sounds are set");
+    }
+
+    // ---- what you hear: mono, the faders' +12 dB, solo, and projects from before the +12 dB faders
+    {
+        s.getFile().getParentDirectory().deleteRecursively();
+        s.newProject();
+        auto tone = writeTestWav (tmp.getChildFile ("mono-tone.wav"), 1.0, 0.1f);      // one channel, peak 0.1 (room for +12 dB)
+        auto* a = s.addTrack (TrackKind::audio);
+        if (a != nullptr) s.importFile (tone, *a, {});
+        struct Levels { float l = 0, r = 0, diff = 0; };     // diff: the biggest difference between left and right
+        auto render = [&] (const juce::String& name)
+        {
+            Levels lv;
+            auto f = tmp.getChildFile (name + ".wav");
+            if (te::Renderer::renderToFile (s.edit(), f, false))
+                if (auto reader = std::unique_ptr<juce::AudioFormatReader> (juce::WavAudioFormat().createReaderFor (f.createInputStream().release(), true)))
+                {
+                    juce::AudioBuffer<float> b ((int) reader->numChannels, (int) reader->lengthInSamples);
+                    reader->read (&b, 0, (int) reader->lengthInSamples, 0, true, true);
+                    lv.l = b.getMagnitude (0, 0, b.getNumSamples());
+                    lv.r = b.getNumChannels() > 1 ? b.getMagnitude (1, 0, b.getNumSamples()) : 0.0f;
+                    if (b.getNumChannels() > 1)
+                        for (int i = 0; i < b.getNumSamples(); ++i)
+                            lv.diff = juce::jmax (lv.diff, std::abs (b.getSample (0, i) - b.getSample (1, i)));
+                }
+            return lv;
+        };
+        auto near = [] (float x, float want) { return std::abs (x - want) < want * 0.02f; };
+        if (a != nullptr)
+        {
+            check (! s.isStereo (*a) && std::abs (s.volumeDb (a)) < 0.01f && std::abs (Headroom::posFromDb (0.0f) - 0.75f) < 1e-6f,
+                   "a new track: mono, at 0 dB (three quarters up the fader)");
+            auto mono = render ("mono");
+            say ("mono track, mono file: left " + juce::String (mono.l, 3) + ", right " + juce::String (mono.r, 3));
+            check (near (mono.l, mono.r) && near (mono.l, 0.1f), "mono: the one input plays on both sides, at full level");
+            s.setStereo (*a, true);
+            auto st = render ("stereo");
+            say ("stereo track, mono file: left " + juce::String (st.l, 3) + ", right " + juce::String (st.r, 3));
+            check (near (st.l, mono.l) && near (st.r, mono.r), "stereo: a mono file sounds the same");
+
+            // a stereo plugin (the built-in reverb) on a mono track: still one channel, like Cubase; on a stereo track: wide
+            if (auto rev = s.addBuiltIn (*a, "reverb"))
+            {
+                auto wide = render ("reverb-stereo");
+                s.setStereo (*a, false);
+                auto& pl = a->pluginList;
+                int monoAt = -1;
+                for (int i = 0; i < pl.size(); ++i) if (dynamic_cast<MonoPlugin*> (pl[i])) monoAt = i;
+                auto narrow = render ("reverb-mono");
+                say ("reverb: stereo track left/right differ by " + juce::String (wide.diff, 4) + ", mono track by " + juce::String (narrow.diff, 6));
+                check (pl.indexOf (rev.get()) < monoAt && wide.diff > 0.001f && narrow.diff < 1.0e-6f && narrow.l > 0.05f,
+                       "mono is mono all the way: a stereo plugin on a mono track plays one channel");
+                rev->deleteFromParent();
+            }
+            s.setStereo (*a, false);
+
+            s.setVolumeDb (a, 12.0f);
+            auto loud = render ("loud");
+            check (std::abs (s.volumeDb (a) - 12.0f) < 0.01f && near (loud.l, mono.l * juce::Decibels::decibelsToGain (12.0f)), "the fader goes to +12 dB, and it plays 12 dB louder");
+            s.setVolumeDb (a, -100.0f);
+            check (render ("silent").l < 1.0e-5f, "the bottom of the fader is silent");
+            s.setVolumeDb (a, 0.0f);
+
+            // solo: the soloed track sounds exactly the same, effects it sends to included
+            if (auto* fx = s.addTrack (TrackKind::fx))
+            {
+                s.addBuiltIn (*fx, "reverb");
+                s.addSend (*a, *fx);
+                auto* other = s.addTrack (TrackKind::audio);
+                if (other != nullptr) s.importFile (tone, *other, {});
+                if (other != nullptr) other->setMute (true);
+                auto open = render ("unsoloed");
+                a->setSolo (true);
+                auto solo = render ("soloed");
+                a->setSolo (false);
+                say ("solo: " + juce::String (solo.l, 3) + " / " + juce::String (solo.r, 3) + ", without: " + juce::String (open.l, 3) + " / " + juce::String (open.r, 3));
+                check (open.l > mono.l * 1.01f && near (solo.l, open.l) && near (solo.r, open.r), "solo keeps the sound the same (its reverb send too)");
+            }
+
+            // a project saved before the +12 dB faders: its volumes and their automation play the same
+            if (auto* vp = a->getVolumePlugin())
+            {
+                for (auto* p : a->pluginList.getPlugins())
+                    if (dynamic_cast<HeadroomPlugin*> (p) != nullptr) { p->deleteFromParent(); break; }
+                vp->setVolumeDb (-3.0f);                                          // an old project: -3 dB
+                vp->volParam->getCurve().addPoint (te::TimePosition::fromSeconds (0.5), te::decibelsToVolumeFaderPosition (-10.0f), 0.0f);
+                s.save();
+                const auto f = s.getFile();
+                s.open (f);
+                auto* back = s.tracks().isEmpty() ? nullptr : s.tracks()[0];
+                bool stage = false;
+                if (back != nullptr)
+                    for (auto* p : back->pluginList.getPlugins())
+                        if (dynamic_cast<HeadroomPlugin*> (p) != nullptr) stage = true;
+                auto* bv = back != nullptr ? back->getVolumePlugin() : nullptr;
+                const float pointDb = bv != nullptr && bv->volParam->getCurve().getNumPoints() > 0
+                                        ? Headroom::shownFromEngine (te::volumeFaderPositionToDB (bv->volParam->getCurve().getPointValue (0))) : 0.0f;
+
+                const float setting = bv != nullptr ? Headroom::shownFromEngine (te::volumeFaderPositionToDB (bv->volParam->getCurrentExplicitValue())) : 0.0f;
+                check (stage && std::abs (setting + 3.0f) < 0.02f && std::abs (pointDb + 10.0f) < 0.05f,
+                       "an older project keeps its volumes (-3 dB) and its automation (-10 dB)");
+            }
+        }
     }
 
     {

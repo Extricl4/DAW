@@ -8,11 +8,7 @@ namespace
 {
     struct Column { float lo = 0, hi = 0; bool valid = false, clipped = false; };
 
-    float shaped (float v, bool fuller)
-    {
-        const float a = juce::jmin (1.0f, std::abs (v));
-        return std::copysign (fuller ? std::pow (a, 0.72f) : a, v);
-    }
+    float shaped (float v, bool fuller)               { return Waveform::shapedLevel (v, fuller); }
 }
 
 bool draw (juce::Graphics& g, juce::Rectangle<int> area, WavePeaks& wp, const juce::File& file,

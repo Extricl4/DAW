@@ -177,6 +177,14 @@ namespace Theme
         void fillTextEditorBackground (juce::Graphics&, int w, int h, juce::TextEditor&) override;
 
         void drawAlertBox (juce::Graphics&, juce::AlertWindow&, const juce::Rectangle<int>& textArea, juce::TextLayout&) override;
+        // message boxes: see-through outside their round corners, and no square shadow behind them
+        juce::AlertWindow* createAlertWindow (const juce::String& title, const juce::String& message, const juce::String& b1, const juce::String& b2,
+                                              const juce::String& b3, juce::MessageBoxIconType icon, int numButtons, juce::Component* associated) override
+        {
+            auto* w = juce::LookAndFeel_V4::createAlertWindow (title, message, b1, b2, b3, icon, numButtons, associated);
+            if (w != nullptr) { w->setOpaque (false); w->setDropShadowEnabled (false); }
+            return w;
+        }
         juce::Font getAlertWindowTitleFont() override   { return font (15.0f, 600); }
         juce::Font getAlertWindowMessageFont() override { return font (12.5f); }
         juce::Font getAlertWindowFont() override        { return font (12.5f); }

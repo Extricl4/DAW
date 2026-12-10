@@ -4,7 +4,8 @@
 #include <unordered_map>
 #include <unordered_set>
 
-// Note editor for one MIDI clip: draw, select, move, resize, erase, velocity, hear notes as you edit.
+// Note editor for one MIDI clip: draw, select, move, resize, erase, hear notes as you edit (through the track's
+// instrument). In its own window it is bigger, with a Velocity tab that opens the velocity lane.
 class PianoRoll : public juce::Component,
                   private juce::ValueTree::Listener,
                   private juce::AsyncUpdater,
@@ -31,13 +32,14 @@ public:
     void quantize();                                    // selected notes (or all) to the grid
     std::function<void()> onPopOut;                     // open in its own window / put back
     void setBig (bool);                                 // in its own window: bigger rows and keys (.roll.big)
+    void fitToView()                                    { if (clip != nullptr) { needsFit = true; resized(); repaint(); } }
     std::function<bool (const juce::KeyPress&)> onOtherKey;   // play/stop etc. still work while the roll has the keyboard
 
 private:
     friend class StressTest;
     friend class Bench;
     enum class Tool { select, draw, erase };
-    enum class Mode { none, move, resize, box, erase, velocity, draw };
+    enum class Mode { none, move, resize, box, erase, velocity, draw, keys, laneSize };
 
     ViewState& view;
     te::MidiClip::Ptr clip;
@@ -53,6 +55,12 @@ private:
                        { DButton::Kind::ibGrp, {}, Theme::Icons::eraser } };
     DButton snapBtn { DButton::Kind::ibGrp, {}, Theme::Icons::snap }, hearBtn { DButton::Kind::ib, {}, Theme::Icons::monitor },
             quantizeBtn { DButton::Kind::btn, "Quantize" }, popBtn { DButton::Kind::ibGrp, {}, Theme::Icons::popout };
+    DButton velTab { DButton::Kind::ftab, "Velocity" };        // its own window: shows / hides the velocity lane
+    DButton namesBtn { DButton::Kind::btn, "Note names" };      // names on the notes / on the keys (a menu)
+    bool namesOnNotes = true, namesOnKeys = true;
+    bool showVel = true;
+    int laneH = 130;                           // the velocity lane's height in its own window (drag its top edge)
+    static constexpr int tabsH = 34;           // the tab bar along the bottom of its own window
     juce::ComboBox gridBox, lenBox;
     juce::Rectangle<int> toolGrp, snapGrp, lenLabel;
     int sepX = 0;
@@ -61,7 +69,7 @@ private:
     double zoom = 60.0, scroll = 0.0;        // px per beat, first beat shown
     int topNote = 84;                        // highest note at the top edge
     static constexpr int barH = 36;          // the toolbar (.cbar)
-    int rowH = 16, keyW = 72, velH = 64, rulerH = 22;
+    int rowH = 16, keyW = 72, velH = 0, rulerH = 22;    // velH: the velocity lane (only in its own window)
 
     juce::Array<juce::ValueTree> selected;       // notes are remembered by their state, which survives undo
     Mode mode = Mode::none;
@@ -75,7 +83,10 @@ private:
     int lastHeard = -1;
 
     juce::Rectangle<int> gridArea() const;
+    juce::Rectangle<int> velRow() const;          // the whole velocity lane, its label column included
     juce::Rectangle<int> velArea() const;
+    int bottomH() const                        { return big ? tabsH : 0; }
+    void layoutVelocity();
     double contentStart() const;               // edit beat where the clip's note beat 0 sits
     double xToBeat (int x) const               { return (x - gridArea().getX()) / zoom + scroll; }
     int beatToX (double b) const               { return gridArea().getX() + (int) std::round ((b - scroll) * zoom); }
@@ -102,7 +113,12 @@ private:
     int keyAt (juce::Point<int>) const;        // the key under the mouse (black keys are shorter, like a real one)
     void paintKeys (juce::Graphics&);
     te::MidiNote* noteAt (juce::Point<int>, bool& onEdge) const;
-    void play (int note, int vel = 100);
+    // hearing notes: through the track's instrument, held while the mouse is down (or briefly, for key presses)
+    void play (int note, int vel = 100, bool hold = true);
+    void stopNotes();
+    te::AudioTrack::Ptr soundingTrack;
+    struct Releaser : juce::Timer { std::function<void()> fn; void timerCallback() override { stopTimer(); if (fn) fn(); } } releaser;
+    int velocityAtKey (int x) const            { return juce::jlimit (30, 127, 30 + (int) std::round (97.0 * juce::jlimit (0, keyW, x) / juce::jmax (1, keyW))); }
     void fit();
     juce::UndoManager* um()                    { return &view.session.edit().getUndoManager(); }
 

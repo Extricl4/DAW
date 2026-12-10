@@ -1,5 +1,6 @@
 #pragma once
 #include "Theme.h"
+#include "../Core/Headroom.h"
 
 // The design's buttons, one class for all of them: which one it is decides its size, colours and states.
 //   tbtn   File / Settings           ib     icon button (30 px)        ibGrp  icon button inside a .grp box
@@ -119,7 +120,7 @@ namespace Fmt
         auto s = juce::String (std::abs (v), decimals);
         return (v > 0 && s.getDoubleValue() != 0.0 ? "+" : v < 0 && s.getDoubleValue() != 0.0 ? juce::String::fromUTF8 ("\xe2\x88\x92") : juce::String()) + s;
     }
-    inline juce::String db (double v, int decimals)  { return v <= -59.995 ? juce::String::fromUTF8 ("\xe2\x88\x92\xe2\x88\x9e") : signedNum (v, decimals); }
+    inline juce::String db (double v, int decimals)  { return v <= -99.5 ? juce::String::fromUTF8 ("\xe2\x88\x92\xe2\x88\x9e") : signedNum (v, decimals); }
     inline juce::String pan (double p)               { auto n = juce::roundToInt (p * 100); return n == 0 ? juce::String ("C") : (n < 0 ? "L" : "R") + juce::String (std::abs (n)); }
 }
 
@@ -336,7 +337,8 @@ struct LevelWatcher
         return moved;
     }
 
-    static float toPos (float dB)                { return dB <= -60.0f ? 0.0f : juce::jlimit (0.0f, 1.0f, (dB + 60.0f) / 66.0f); }
+    // the same scale as the faders next to it (0 dB three quarters of the way up)
+    static float toPos (float dB)                { return dB <= -60.0f ? 0.0f : Headroom::posFromDb (dB); }
 
     // vertical meter; two bars side by side
     void draw (juce::Graphics& g, juce::Rectangle<float> r, bool vertical = true) const
@@ -409,13 +411,21 @@ private:
 // Fader / pan helpers shared by the track headers and the mixer.
 namespace Faders
 {
+    // the value is in dB (-100 = silent, up to +12); the travel follows a desk's fader scale (Headroom.h)
+    inline void setVolumeRange (juce::Slider& s)
+    {
+        s.setNormalisableRange ({ (double) Headroom::silent, (double) Headroom::topDb,
+                                  [] (double, double, double p) { return (double) Headroom::dbFromPos ((float) p); },
+                                  [] (double, double, double v) { return (double) Headroom::posFromDb ((float) v); },
+                                  [] (double, double, double v) { return v <= -99.0 ? -100.0 : juce::jlimit (-100.0, 12.0, std::round (v * 100.0) / 100.0); } });
+        s.setDoubleClickReturnValue (true, 0.0);
+        s.textFromValueFunction = [] (double v) { return v <= -99.0 ? juce::String ("-inf dB") : juce::String (v, 1) + " dB"; };
+    }
     inline void setupVolume (juce::Slider& s, bool vertical)
     {
         s.setSliderStyle (vertical ? juce::Slider::LinearVertical : juce::Slider::LinearHorizontal);
         s.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
-        s.setRange (-60.0, 6.0, 0.01);                     // straight dB, like the design's faders
-        s.setDoubleClickReturnValue (true, 0.0);
-        s.textFromValueFunction = [] (double v) { return v <= -59.99 ? juce::String ("-inf dB") : juce::String (v, 1) + " dB"; };
+        setVolumeRange (s);
     }
     inline void setupPan (juce::Slider& s, bool rotary)
     {
@@ -426,5 +436,5 @@ namespace Faders
         s.getProperties().set ("bipolar", true);
         s.textFromValueFunction = [] (double v) { auto p = juce::roundToInt (v * 100); return p == 0 ? juce::String ("C") : (p < 0 ? "L" : "R") + juce::String (std::abs (p)); };
     }
-    inline juce::String dbText (float db) { return db <= -59.99f ? juce::String ("-inf") : (db > 0.0f ? "+" : "") + juce::String (db, 1); }
+    inline juce::String dbText (float db) { return db <= -99.0f ? juce::String ("-inf") : (db > 0.0f ? "+" : "") + juce::String (db, 1); }
 }

@@ -18,6 +18,7 @@ public:
     std::function<void (const juce::MouseEvent&, te::AudioTrack&)> onMenu;
     std::function<void (te::AudioTrack&, float db, juce::Point<int> where)> onVolumeTip;   // dragging the volume: the dB bubble
     std::function<void()> onVolumeTipEnd;
+    std::function<void (te::AudioTrack&)> onOpenChain;
 
 private:
     ViewState& view;
@@ -25,7 +26,8 @@ private:
     DButton mute { DButton::Kind::sq, "M", nullptr, DButton::Tone::m }, solo { DButton::Kind::sq, "S", nullptr, DButton::Tone::s },
             autoBtn { DButton::Kind::sq, {}, Theme::Icons::autoLine, DButton::Tone::au },
             arm { DButton::Kind::sq, {}, nullptr, DButton::Tone::arm }, mon { DButton::Kind::sq, {}, Theme::Icons::monitor, DButton::Tone::mon },
-            channels { DButton::Kind::sq, {}, nullptr, DButton::Tone::ch };
+            channels { DButton::Kind::sq, {}, nullptr, DButton::Tone::ch },
+            chainBtn { DButton::Kind::sq, {}, Theme::Icons::setPlugins };      // opens the track's chain
     juce::Label name;
     WellSlider vol, pan { true };
     // automation row
@@ -66,6 +68,7 @@ public:
     juce::Component* lanes = nullptr;                                    // used as the anchor for wheel zoom
     std::function<void (const juce::MouseEvent&, te::AudioTrack*)> onMenu;   // nullptr = empty area
     std::function<void (const juce::String&, te::AudioTrack*)> onPluginDropped;
+    std::function<void (te::AudioTrack&)> onOpenChain;                       // a track's chain button
     void renameTrack (te::AudioTrack&);
 
 private:

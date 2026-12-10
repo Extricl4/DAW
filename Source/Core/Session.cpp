@@ -2,6 +2,7 @@
 #include <map>
 #include <set>
 #include "MonoPlugin.h"
+#include "Headroom.h"
 #include "HitFinder.h"
 #include "WavePeaks.h"
 
@@ -112,7 +113,12 @@ void Session::adopt (std::unique_ptr<te::Edit> newEdit, const juce::File& f)
             t->state.setProperty (stereoProp, stereoFiles, nullptr);
         }
         applyMonoPlugin (*t);
+        ensureHeadroom (t, true);
+        if (kindOf (*t) == TrackKind::fx)
+            t->setSoloIsolate (true);                     // solo never mutes the effects a soloed track sends to
     }
+    ensureHeadroom (nullptr, true);
+    editPtr->clickTrackEmphasiseBars = true;              // the metronome accents beat 1
     applyInputs();
     editPtr->getUndoManager().clearUndoHistory();        // nothing to undo in a project that just opened
 
@@ -258,8 +264,11 @@ te::AudioTrack* Session::addTrack (TrackKind kind, int insertIndex, juce::String
     t->setName (name);
     t->state.setProperty (kindProp, kind == TrackKind::instrument ? "inst" : kind == TrackKind::fx ? "fx" : "audio", &editPtr->getUndoManager());
 
+    ensureHeadroom (t.get(), false);                      // the fader reaches +12 dB; a new track starts at 0 dB
+
     if (kind == TrackKind::fx)
     {
+        t->setSoloIsolate (true);                         // solo never mutes the effects a soloed track sends to
         // an FX track takes its sound from its own bus; tracks send to it
         std::set<int> used;
         for (auto* f : fxTracks()) if (f != t.get()) used.insert (busOf (*f));
@@ -505,13 +514,14 @@ void Session::applyMonoPlugin (te::AudioTrack& t)
     const bool want = ! isStereo (t) && kindOf (t) != TrackKind::fx;
     if (want && mono == nullptr)
     {
-        // first in the chain (after the instrument): the effects get one channel in, and a stereo effect
-        // (a reverb, a delay) can still spread it out
+        // after the track's plugins, just before its volume and pan (and the faders' headroom stage): a mono
+        // track is mono all the way, like in Cubase, and its pan places that one channel
         if (auto p = editPtr->getPluginCache().createNewPlugin (MonoPlugin::xmlTypeName, {}))
         {
-            auto* inst = instrumentOf (t);
-            const int at = inst != nullptr ? t.pluginList.indexOf (inst) + 1 : 0;
-            t.pluginList.insertPlugin (p, juce::jmax (0, at), nullptr);
+            int at = t.pluginList.indexOf (t.getVolumePlugin());
+            for (auto* x : t.pluginList.getPlugins())
+                if (dynamic_cast<HeadroomPlugin*> (x) != nullptr) at = t.pluginList.indexOf (x);
+            t.pluginList.insertPlugin (p, at < 0 ? t.pluginList.size() : at, nullptr);
         }
     }
     else if (! want && mono != nullptr)
@@ -674,6 +684,90 @@ void Session::applyInputs()
     }
 }
 
+//==============================================================================
+static te::VolumeAndPanPlugin* volumeOf (te::Edit& e, te::AudioTrack* t)
+{
+    return t != nullptr ? t->getVolumePlugin() : e.getMasterVolumePlugin().get();
+}
+
+float Session::volumeDb (te::AudioTrack* t) const
+{
+    auto* vp = volumeOf (*editPtr, t);
+    return vp != nullptr ? Headroom::shownFromEngine (vp->getVolumeDb()) : 0.0f;
+}
+
+void Session::setVolumeDb (te::AudioTrack* t, float shown)
+{
+    if (auto* vp = volumeOf (*editPtr, t))
+        vp->setVolumeDb (Headroom::engineFromShown (juce::jlimit (Headroom::silent, Headroom::topDb, shown)));
+}
+
+bool Session::isVolume (const te::AutomatableParameter& p)
+{
+    auto* vp = dynamic_cast<te::VolumeAndPanPlugin*> (p.getPlugin());
+    return vp != nullptr && vp->volParam.get() == &p;
+}
+
+float Session::laneFromValue (const te::AutomatableParameter& p, float v)
+{
+    if (isVolume (p))
+        return Headroom::posFromDb (Headroom::shownFromEngine (te::volumeFaderPositionToDB (v)));
+    auto r = p.getValueRange();
+    return juce::jlimit (0.0f, 1.0f, (v - r.getStart()) / juce::jmax (1.0e-6f, r.getLength()));
+}
+
+float Session::valueFromLane (const te::AutomatableParameter& p, float n)
+{
+    n = juce::jlimit (0.0f, 1.0f, n);
+    if (isVolume (p))
+        return juce::jlimit (0.0f, 1.0f, te::decibelsToVolumeFaderPosition (Headroom::engineFromShown (Headroom::dbFromPos (n))));
+    auto r = p.getValueRange();
+    return r.getStart() + n * r.getLength();
+}
+
+juce::String Session::valueText (te::AutomatableParameter& p, float v)
+{
+    if (isVolume (p))
+    {
+        auto db = Headroom::shownFromEngine (te::volumeFaderPositionToDB (v));
+        return db <= -99.0f ? juce::String ("-inf dB") : (db > 0.005f ? "+" : "") + juce::String (db, 1) + " dB";
+    }
+    return p.valueToString (v);
+}
+
+void Session::ensureHeadroom (te::AudioTrack* t, bool olderProject)
+{
+    auto& list = t != nullptr ? t->pluginList : editPtr->getMasterPluginList();
+    for (auto* p : list.getPlugins())
+        if (dynamic_cast<HeadroomPlugin*> (p) != nullptr)
+            return;
+    auto* vp = volumeOf (*editPtr, t);
+    auto p = editPtr->getPluginCache().createNewPlugin (HeadroomPlugin::xmlTypeName, {});
+    if (p == nullptr || vp == nullptr)
+        return;
+    // tracks: just before the volume (after the effects, before the sends); the master: after its plugins
+    const int at = t != nullptr ? list.indexOf (vp) : list.size();
+    list.insertPlugin (p, at < 0 ? list.size() : at, nullptr);
+
+    // the engine's volume goes 6 dB down, so the fader shows (and plays) what it did before
+    if (olderProject)
+    {
+        // the curve is taken off while the setting moves (the engine moves a lone automation point with it)
+        auto& curve = vp->volParam->getCurve();
+        auto lower = [] (float pos) { return te::decibelsToVolumeFaderPosition (juce::jmax (Headroom::silent, te::volumeFaderPositionToDB (pos) - Headroom::boostDb)); };
+        struct Pt { te::TimePosition t; float v, c; };
+        std::vector<Pt> points;
+        for (int i = 0; i < curve.getNumPoints(); ++i)
+            points.push_back ({ curve.getPointTime (i), lower (curve.getPointValue (i)), curve.getPointCurve (i) });
+        curve.clear();
+        vp->setVolumeDb (juce::jmax (Headroom::silent, te::volumeFaderPositionToDB (vp->volParam->getCurrentExplicitValue()) - Headroom::boostDb));
+        for (auto& p : points)
+            curve.addPoint (p.t, p.v, p.c);
+    }
+    else
+        vp->setVolumeDb (Headroom::engineFromShown (0.0f));     // a new track starts at 0 dB
+}
+
 void Session::valueTreePropertyChanged (juce::ValueTree& v, const juce::Identifier& id)
 {
     // undo / redo of mono / stereo or an input: put the tracks back on their inputs
@@ -787,6 +881,7 @@ juce::Array<te::Plugin*> Session::userPlugins (te::AudioTrack& t)
     juce::Array<te::Plugin*> list;
     for (auto* p : t.pluginList.getPlugins())
         if (p != t.getVolumePlugin() && p != t.getLevelMeterPlugin() && dynamic_cast<MonoPlugin*> (p) == nullptr
+            && dynamic_cast<HeadroomPlugin*> (p) == nullptr
             && dynamic_cast<te::AuxSendPlugin*> (p) == nullptr && dynamic_cast<te::AuxReturnPlugin*> (p) == nullptr)
             list.add (p);
     return list;
@@ -818,7 +913,12 @@ te::Plugin::Ptr Session::insert (te::AudioTrack& t, te::Plugin::Ptr p, int index
         if (index < 0 || index > users.size())
             index = users.size();
         // the index counts only the track's own plugins; volume and meter stay last
-        index = users.isEmpty() ? t.pluginList.indexOf (t.getVolumePlugin())
+        // effects go before the track's own hidden stages (mono, headroom) and its volume
+        int before = t.pluginList.indexOf (t.getVolumePlugin());
+        for (auto* x : t.pluginList.getPlugins())
+            if (dynamic_cast<HeadroomPlugin*> (x) != nullptr || dynamic_cast<MonoPlugin*> (x) != nullptr)
+                before = juce::jmin (before < 0 ? 1 << 30 : before, t.pluginList.indexOf (x));
+        index = users.isEmpty() ? before
                                 : (index < users.size() ? t.pluginList.indexOf (users[index]) : t.pluginList.indexOf (users.getLast()) + 1);
         if (index < 0) index = 0;
     }
@@ -838,10 +938,14 @@ te::Plugin::Ptr Session::addMasterPlugin (const juce::PluginDescription& d, int 
     if (p == nullptr) return {};
     auto& list = editPtr->getMasterPluginList();
     juce::Array<te::Plugin*> mine;
+    int end = list.size();
     for (auto* x : list.getPlugins())
-        if (dynamic_cast<te::VolumeAndPanPlugin*> (x) == nullptr && dynamic_cast<te::LevelMeterPlugin*> (x) == nullptr)
+    {
+        if (dynamic_cast<HeadroomPlugin*> (x) != nullptr) end = list.indexOf (x);
+        else if (dynamic_cast<te::VolumeAndPanPlugin*> (x) == nullptr && dynamic_cast<te::LevelMeterPlugin*> (x) == nullptr)
             mine.add (x);
-    int at = index < 0 || index >= mine.size() ? (mine.isEmpty() ? list.size() : list.indexOf (mine.getLast()) + 1) : list.indexOf (mine[index]);
+    }
+    int at = index < 0 || index >= mine.size() ? (mine.isEmpty() ? end : list.indexOf (mine.getLast()) + 1) : list.indexOf (mine[index]);
     list.insertPlugin (p, juce::jmax (0, at), nullptr);
     return p;
 }

@@ -432,7 +432,7 @@ juce::Rectangle<int> LookAndFeel::getTooltipBounds (const juce::String& tip, juc
     s.append (tip, font (11.5f), soft);
     juce::TextLayout tl;
     tl.createLayoutWithBalancedLineLengths (s, 320.0f);
-    const int w = (int) tl.getWidth() + 16, h = (int) tl.getHeight() + 10;
+    const int w = (int) std::ceil (tl.getWidth()) + 18, h = (int) std::ceil (tl.getHeight()) + 10;   // whole pixels up, so no word drops to a hidden line
     return juce::Rectangle<int> (pos.x > parent.getCentreX() ? pos.x - (w + 12) : pos.x + 12,
                                  pos.y > parent.getCentreY() ? pos.y - (h + 6) : pos.y + 18, w, h).constrainedWithin (parent);
 }
@@ -447,8 +447,8 @@ void LookAndFeel::drawTooltip (juce::Graphics& g, const juce::String& tip, int w
     juce::AttributedString s;
     s.append (tip, font (11.5f), soft);
     juce::TextLayout tl;
-    tl.createLayoutWithBalancedLineLengths (s, (float) w - 16.0f);
-    tl.draw (g, r.reduced (8.0f, 5.0f));
+    tl.createLayoutWithBalancedLineLengths (s, (float) w - 14.0f);
+    tl.draw (g, r.reduced (8.0f, 5.0f).withWidth ((float) w - 14.0f));
 }
 
 void LookAndFeel::drawProgressBar (juce::Graphics& g, juce::ProgressBar&, int w, int h, double progress, const juce::String&)

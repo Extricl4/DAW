@@ -25,6 +25,4 @@ namespace Dialogs
     juce::ChangeBroadcaster& pluginScanEvents();     // while a scan runs, and when it ends
     void stopPluginScan (te::Engine&);               // at quit
 
-    // Asks GitHub for the newest "build-N" release (-1 if it couldn't be reached).
-    void checkForUpdate (std::function<void (int newestBuild, juce::String url)>);
 }

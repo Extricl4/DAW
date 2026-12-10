@@ -83,16 +83,19 @@ juce_add_gui_app(${APP_TARGET}
     MICROPHONE_PERMISSION_ENABLED TRUE)
 juce_generate_juce_header(${APP_TARGET})
 
-# the design's fonts (Inter and Roboto Mono, both SIL Open Font License) and the Obsidian gem
+# the design's fonts (Inter and Roboto Mono, both SIL Open Font License), the Obsidian gem and the metronome
+# (its sounds are made by Resources/make-metronome-sounds.py)
 juce_add_binary_data(AppAssets SOURCES
     Resources/inter-400.ttf Resources/inter-500.ttf Resources/inter-600.ttf Resources/inter-700.ttf
     Resources/roboto-mono-400.ttf Resources/roboto-mono-500.ttf Resources/roboto-mono-600.ttf
-    Resources/obsidian-icon.png)
+    Resources/obsidian-icon.png
+    Resources/metronome-click.wav Resources/metronome-accent.wav)
 
 target_sources(${APP_TARGET} PRIVATE
     Source/Main.cpp
     Source/Core/Session.cpp
     Source/Core/AudioSetup.cpp
+    Source/Core/Updater.cpp
     Source/Core/HitFinder.cpp
     Source/Core/WavePeaks.cpp
     Source/UI/Waveform.cpp

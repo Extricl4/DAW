@@ -69,6 +69,27 @@ jobs:
           Get-Content "$env:TEMP\ObsidianDAW-scantest.txt" -ErrorAction SilentlyContinue
           if ($p.ExitCode -ne 0) { throw "plugin scan test failed (exit code $($p.ExitCode))" }
 
+      - name: Update test (a new version takes the running program's place)
+        shell: pwsh
+        run: |
+          $d = Join-Path $env:RUNNER_TEMP "updtest"; $src = Join-Path $env:RUNNER_TEMP "updsrc"
+          New-Item -ItemType Directory -Force $d, $src | Out-Null
+          Copy-Item "build\ObsidianDAW_artefacts\Release\Obsidian DAW.exe" $d
+          Copy-Item "build\ObsidianDAW_artefacts\Release\Obsidian DAW.exe" $src
+          Set-Content (Join-Path $src "UPDATE-MARKER.txt") "new"
+          $zip = Join-Path $env:RUNNER_TEMP "update.zip"
+          Compress-Archive -Path "$src\*" -DestinationPath $zip -Force
+          $exe = Join-Path $d "Obsidian DAW.exe"
+          $p = Start-Process -FilePath $exe -ArgumentList "--updatetest=$zip" -WorkingDirectory $d -PassThru
+          if (-not $p.WaitForExit(120000)) { Stop-Process -Id $p.Id -Force; throw "update test timed out" }
+          Get-Content "$env:TEMP\ObsidianDAW-updatetest.txt" -ErrorAction SilentlyContinue
+          Get-ChildItem $d | Format-Table Name, Length
+          if ($p.ExitCode -ne 0) { throw "update test failed (exit code $($p.ExitCode))" }
+          $p = Start-Process -FilePath $exe -ArgumentList "--updatetest=check" -WorkingDirectory $d -PassThru
+          if (-not $p.WaitForExit(120000)) { Stop-Process -Id $p.Id -Force; throw "update clean-up test timed out" }
+          Get-Content "$env:TEMP\ObsidianDAW-updatetest.txt" -ErrorAction SilentlyContinue
+          if ($p.ExitCode -ne 0) { throw "update clean-up test failed (exit code $($p.ExitCode))" }
+
       - name: UI test (dragging, cropping and splitting clips in the real window)
         shell: pwsh
         run: |

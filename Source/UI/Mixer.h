@@ -80,6 +80,7 @@ class ChainPanel : public juce::Component,
                    private juce::AsyncUpdater
 {
 public:
+    void showSelectedTrack()                        { master = false; lastSelected = {}; changeListenerCallback (nullptr); }   // not the master
     explicit ChainPanel (ViewState&);
     ~ChainPanel() override;
     void editChanged();

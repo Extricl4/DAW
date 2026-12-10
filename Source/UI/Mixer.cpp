@@ -1,4 +1,5 @@
 #include "Mixer.h"
+#include "../Core/Headroom.h"
 #include "Browser.h"
 
 // the controls panel's bar (.cbar): 36 px, a little lighter, a dark line under it
@@ -30,7 +31,7 @@ MixerStrip::MixerStrip (ViewState& v, te::AudioTrack* t) : track (t), view (v)
     pan.slider.onDragStart = [this] { view.session.mark ("Pan"); };
     fader.onValueChange = [this]
     {
-        if (auto* vp = vol()) vp->setVolumeDb ((float) fader.getValue());
+        if (vol() != nullptr) view.session.setVolumeDb (track.get(), (float) fader.getValue());
         fader.setTooltip ("Volume " + Fmt::db (fader.getValue(), 1) + " dB");
         repaint (readout);
     };
@@ -108,7 +109,7 @@ void MixerStrip::refresh()
 {
     if (auto* vp = vol())
     {
-        if (! fader.isMouseButtonDown())       fader.setValue (vp->getVolumeDb(), juce::dontSendNotification);
+        if (! fader.isMouseButtonDown())       fader.setValue (view.session.volumeDb (track.get()), juce::dontSendNotification);
         if (! pan.slider.isMouseButtonDown())  pan.slider.setValue (vp->getPan(), juce::dontSendNotification);
     }
     fader.setTooltip ("Volume " + Fmt::db (fader.getValue(), 1) + " dB");
@@ -162,8 +163,9 @@ void MixerStrip::tick()
     // automation moves the fader and the pan while it plays
     if (auto* vp = vol())
     {
-        if (! fader.isMouseButtonDown() && std::abs (fader.getValue() - vp->getVolumeDb()) > 0.005)
-            fader.setValue (vp->getVolumeDb(), juce::sendNotificationSync);
+        const auto shown = view.session.volumeDb (track.get());
+        if (! fader.isMouseButtonDown() && std::abs (fader.getValue() - shown) > 0.005)
+            fader.setValue (shown, juce::sendNotificationSync);
         if (! pan.slider.isMouseButtonDown() && std::abs (pan.slider.getValue() - vp->getPan()) > 0.005)
             pan.slider.setValue (vp->getPan(), juce::sendNotificationSync);
     }
@@ -238,10 +240,10 @@ void MixerStrip::paint (juce::Graphics& g)
     g.setColour (Theme::cline);
     g.drawRoundedRectangle (fbox.toFloat().reduced (0.5f), 3.0f, 1.0f);
 
-    // .ticks: 6, 0, -6, -12, -24, -48 dB, where the fader's middle sits for each
-    for (auto db : { 6, 0, -6, -12, -24, -48 })
+    // .ticks: +12, +6, 0, -6, -12, -24, -48 dB, where the fader's middle sits for each
+    for (auto db : { 12, 6, 0, -6, -12, -24, -48 })
     {
-        const double fromBottom = std::floor (6.5 + (db + 60) / 66.0 * 137.0 + 0.5) - 0.5;
+        const double fromBottom = std::floor (6.5 + Headroom::posFromDb ((float) db) * 137.0 + 0.5) - 0.5;
         const float y = (float) ticksArea.getBottom() - (float) fromBottom - 1.0f;
         g.setColour (db == 0 ? juce::Colour (0xffa7abb1) : juce::Colour (0xff55585e));
         g.fillRect (juce::Rectangle<float> ((float) ticksArea.getX(), y, db == 0 ? 8.0f : 5.0f, 1.0f));
@@ -913,7 +915,8 @@ juce::Array<te::Plugin*> ChainPanel::effects() const
     if (master)
     {
         for (auto* p : view.session.edit().getMasterPluginList().getPlugins())
-            if (dynamic_cast<te::VolumeAndPanPlugin*> (p) == nullptr && dynamic_cast<te::LevelMeterPlugin*> (p) == nullptr)
+            if (dynamic_cast<te::VolumeAndPanPlugin*> (p) == nullptr && dynamic_cast<te::LevelMeterPlugin*> (p) == nullptr
+                && dynamic_cast<HeadroomPlugin*> (p) == nullptr)
                 out.add (p);
         return out;
     }

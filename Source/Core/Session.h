@@ -81,6 +81,15 @@ public:
     void routeLiveMidiTo (te::AudioTrack*);          // the MIDI keyboard plays the selected instrument track (Settings > MIDI)
     void refreshLiveMidi();                          // that setting changed
 
+    // ---- volume as the faders show it: -100 (silent) to +12 dB (see Headroom.h). nullptr: the master.
+    float volumeDb (te::AudioTrack*) const;
+    void setVolumeDb (te::AudioTrack*, float shownDb);
+    // automation: a parameter's value <-> its height in a lane (0 bottom, 1 top), and as text
+    static bool isVolume (const te::AutomatableParameter&);
+    static float laneFromValue (const te::AutomatableParameter&, float value);
+    static float valueFromLane (const te::AutomatableParameter&, float height);
+    static juce::String valueText (te::AutomatableParameter&, float value);
+
     // ---- plugins (the track's own volume and meter plugins are hidden)
     static juce::Array<te::Plugin*> userPlugins (te::AudioTrack&);
     te::Plugin::Ptr addPlugin (te::AudioTrack&, const juce::PluginDescription&, int index = -1);
@@ -156,6 +165,7 @@ private:
     te::InputDeviceInstance* instanceOn (te::AudioTrack&) const;
     bool applyingInputs = false;
     void applyMonoPlugin (te::AudioTrack&);
+    void ensureHeadroom (te::AudioTrack*, bool olderProject);    // nullptr: the master
     void valueTreePropertyChanged (juce::ValueTree&, const juce::Identifier&) override;   // undo of mono / stereo or an input
     int numInputChannels() const;
     juce::String channelName (int) const;

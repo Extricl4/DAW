@@ -137,10 +137,75 @@ private:
     te::Clip* anyClip()                    { auto c = allClips(); return c.isEmpty() ? nullptr : c[rng.nextInt (c.size())]; }
     te::TimePosition anyTime()             { return te::TimePosition::fromSeconds (rng.nextDouble() * 20.0); }
 
+    // First of all: notes played in the piano roll sound through the track's instrument (its meter must move while
+    // a note is held, and fall back when it's let go).
+    int guideStage = 0, guideTicks = 0;
+    float guideOn = -100.0f, guideOff = -100.0f;
+    bool guideFailed = false;
+    LevelWatcher guideMeter;
+    te::AudioTrack::Ptr guideTrack;
+    float rawLevel()
+    {
+        float l = -100.0f;
+        if (guideMeter.measurer != nullptr)
+            for (int ch = 0; ch < 2; ++ch) l = juce::jmax (l, guideMeter.client.getAndClearAudioLevel (ch).dB);
+        return l;
+    }
+    bool checkingGuideNotes()
+    {
+        switch (guideStage)
+        {
+            case 0:
+            {
+                auto* t = session.addTrack (TrackKind::instrument);
+                if (t == nullptr) { guideStage = 4; return false; }
+                session.addBuiltIn (*t, "4osc");
+                auto* c = session.createMidiClip (*t, { te::TimePosition(), te::TimePosition::fromSeconds (4.0) });
+                mc.roll.setClip (c);
+                guideTrack = t;
+                if (auto* lm = t->getLevelMeterPlugin()) guideMeter.attach (*lm);
+                guideStage = 1;
+                guideTicks = 0;
+                return true;
+            }
+            case 1:
+                rawLevel();
+                if (++guideTicks < 60) return true;                 // the engine picks up the new track
+                mc.roll.play (60, 110, true);
+                guideStage = 2; guideTicks = 0;
+                return true;
+            case 2:
+                guideOn = juce::jmax (guideOn, rawLevel());
+                if (++guideTicks < 80) return true;                 // held for a moment
+                mc.roll.stopNotes();
+                guideStage = 3; guideTicks = 0;
+                return true;
+            case 3:
+            {
+                const float l = rawLevel();
+                if (guideTicks > 200) guideOff = juce::jmax (guideOff, l);
+                if (++guideTicks < 260) return true;               // let it ring out, then listen
+                guideFailed = ! (guideOn > -40.0f && guideOff < guideOn - 30.0f);
+                std::cout << (guideFailed ? "FAILED" : "PASS") << "  piano roll notes sound through the instrument (held "
+                          << juce::String (guideOn, 1) << " dB, after letting go " << juce::String (guideOff, 1) << " dB)" << std::endl;
+                guideMeter.detach();
+                mc.roll.setClip (nullptr);
+                if (guideTrack != nullptr) session.deleteTrack (*guideTrack);
+                guideTrack = nullptr;
+                session.edit().getUndoManager().clearUndoHistory();
+                guideStage = 4;
+                return false;
+            }
+            default: return false;
+        }
+    }
+
     void timerCallback() override
     {
         // a render is running (exporting from the dialog): the app is waiting for it, and so does the test
         if (AppUIBehaviour::rendering)
+            return;
+        if (checkingGuideNotes())
             return;
         // a dialog or progress window is up: you couldn't touch the project either
         if (juce::ModalComponentManager::getInstance()->getNumModalComponents() > 0)
@@ -255,15 +320,16 @@ private:
         for (auto& [k, v] : counts) std::cout << "  " << k << ": " << v << "\n";
         if (stalePictures > 0) std::cout << "FAILED: " << stalePictures << " times a clip showed an out-of-date picture\n";
         if (monoMismatches > 0) std::cout << "FAILED: " << monoMismatches << " times a track's mono setting and its mono plugin disagreed\n";
+        if (guideFailed) std::cout << "FAILED: notes played in the piano roll made no sound\n";
         std::cout << std::flush;
         audio.reset();
-        juce::JUCEApplication::getInstance()->setApplicationReturnValue (stalePictures + monoMismatches > 0 ? 1 : 0);
+        juce::JUCEApplication::getInstance()->setApplicationReturnValue (stalePictures + monoMismatches + (guideFailed ? 1 : 0) > 0 ? 1 : 0);
         juce::MessageManager::callAsync ([this] { delete this; });     // before the app (and the engine) close
         juce::JUCEApplication::quit();
        #if JUCE_LINUX
         // JUCE's Linux message loop can miss a quit that arrives while a nested loop has just run (it then waits
         // for an event that never comes). Only a test run ends this way, so it ends itself if that happens.
-        const int code = stalePictures + monoMismatches > 0 ? 1 : 0;
+        const int code = stalePictures + monoMismatches + (guideFailed ? 1 : 0) > 0 ? 1 : 0;
         std::thread ([code]
         {
             std::this_thread::sleep_for (std::chrono::seconds (20));
@@ -645,7 +711,14 @@ private:
                 for (auto* c : allClips()) if (dynamic_cast<te::MidiClip*> (c) != nullptr) midi.add (c);
                 if (! midi.isEmpty()) mc.openClip (*midi[rng.nextInt (midi.size())]);
             }
-            if (mc.rollWindow == nullptr && (! mc.showBottom || mc.bottomTab != 2)) { mc.showBottom = true; mc.setBottomTab (2); mc.resized(); }
+            if (mc.popRoll != nullptr && rng.nextBool())
+            {
+                // the popped-out piano roll, in its own window
+                mc.popRoll->tool = (PianoRoll::Tool) rng.nextInt (3);
+                mouse (*mc.popRoll);
+                return "mouse: popped-out piano roll";
+            }
+            if (! mc.showBottom || mc.bottomTab != 2) { mc.showBottom = true; mc.setBottomTab (2); mc.resized(); }
             mc.roll.tool = (PianoRoll::Tool) rng.nextInt (3);
             mouse (mc.roll);
             return "mouse: piano roll";

@@ -1,63 +1,252 @@
 #include "Browser.h"
 #include "Dialogs.h"
+#include <map>
+#include <set>
 
 namespace PluginKinds
 {
     const juce::StringArray& effectGroups()
     {
-        static juce::StringArray g { "Amp & cab", "Drive", "Dynamics", "EQ & filter", "Delay", "Reverb", "Modulation", "Pitch", "Stereo", "Utility" };
+        static juce::StringArray g { "Amp & cab", "Drive", "Dynamics", "EQ & filter", "Delay", "Reverb", "Modulation", "Pitch",
+                                     "Stereo", "Mastering", "Meters & tools", "Other" };
         return g;
     }
     const juce::StringArray& instrumentGroups()
     {
-        static juce::StringArray g { "Keys & samplers", "Synths", "Drums", "Guitar" };
+        static juce::StringArray g { "Guitar & bass", "Drums", "Keys & piano", "Samplers", "Synths", "Other" };
         return g;
     }
 
-    static bool any (const juce::String& s, std::initializer_list<const char*> words)
+    // A plugin's name as words: split at spaces, punctuation and camelCase ("ValhallaVintageVerb" -> valhalla vintage verb)
+    struct Words
     {
-        for (auto* w : words)
-            if (s.contains (w)) return true;
-        return false;
-    }
+        juce::StringArray list;                    // the words, camelCase split too ("MicroShift": micro, shift, and microshift)
+        juce::String joined;                       // all of it in lower case, for names like "pro-q" or "phase plant"
+        explicit Words (const juce::String& s)
+        {
+            joined = s.toLowerCase();
+            juce::String w, whole;
+            auto flush = [&] { if (w.isNotEmpty()) list.addIfNotAlreadyThere (w.toLowerCase()); w.clear(); };
+            auto flushWhole = [&] { if (whole.isNotEmpty()) list.addIfNotAlreadyThere (whole.toLowerCase()); whole.clear(); };
+            for (int i = 0; i < s.length(); ++i)
+            {
+                auto c = s[i];
+                if (! juce::CharacterFunctions::isLetterOrDigit (c)) { flush(); flushWhole(); continue; }
+                if (w.isNotEmpty() && juce::CharacterFunctions::isUpperCase (c) && juce::CharacterFunctions::isLowerCase (w.getLastCharacter()))
+                    flush();
+                w += juce::String::charToString (c);
+                whole += juce::String::charToString (c);
+            }
+            flush();
+            flushWhole();
+        }
+        // a word in the list: "amp" matches the word amp (or amps); "compress*" matches any word starting with compress;
+        // a word with a space or a dash in it is looked for in the whole name
+        bool has (std::initializer_list<const char*> words) const
+        {
+            for (juce::String k : words)
+            {
+                if (k.containsAnyOf (" -")) { if (joined.contains (k)) return true; continue; }
+                const bool prefix = k.endsWithChar ('*');
+                if (prefix) k = k.dropLastCharacters (1);
+                for (auto& w : list)
+                    if (prefix ? w.startsWith (k) : (w == k || w == k + "s"))
+                        return true;
+            }
+            return false;
+        }
+    };
 
     Kind of (const juce::String& nameIn, const juce::String& makerIn, const juce::String& categoryIn, bool instrument)
     {
         namespace I = Theme::Icons;
-        const auto n = nameIn.toLowerCase(), m = makerIn.toLowerCase(), c = categoryIn.toLowerCase();
+        const Words n (name (nameIn, makerIn)), m (makerIn);       // "FabFilter Pro-C 2" is looked at as "Pro-C 2"
+        const auto c = categoryIn.toLowerCase();      // VST3 categories, e.g. "Fx|Dynamics", "Instrument|Synth"
+        auto maker = [&] (std::initializer_list<const char*> names) { for (auto* x : names) if (m.joined.contains (x)) return true; return false; };
+
         if (instrument)
         {
-            if (any (n, { "guitar", "odin", "fenrir", "shreddage", "strum", "bass" }) || any (m, { "solemn tones", "ample sound" }))
-                return { "Guitar", I::guitar };
-            if (c.contains ("drum") || any (n, { "drum", "superior", "ssd", "getgood", "perc", "kit", "beat" }) || any (m, { "toontrack", "xln" }))
+            if (n.has ({ "guitar*", "odin", "fenrir", "shreddage", "strum*", "bass", "basses", "electric", "acoustic" }) || maker ({ "solemn tones", "ample sound" }))
+                return { "Guitar & bass", I::guitar };
+            if (c.contains ("drum") || n.has ({ "drum*", "superior", "ssd*", "ezdrummer", "getgood", "perc*", "kit", "beat*", "808" }) || maker ({ "toontrack", "xln", "steven slate" }))
                 return { "Drums", I::drums };
-            if (c.contains ("synth") || any (n, { "serum", "vital", "omnisphere", "massive", "diva", "pigments", "synth", "surge", "osc", "phase plant", "sylenth" }))
+            if (c.contains ("piano") || n.has ({ "piano*", "keys", "keyscape", "rhodes", "wurli*", "organ*", "ivory", "pianoteq", "grand", "upright", "b3", "clav*", "mellotron" }))
+                return { "Keys & piano", I::kb };
+            if (c.contains ("sampler") || n.has ({ "kontakt", "sampler*", "sample*", "decent", "halion", "tx16wx", "sforzando", "spitfire", "labs" }))
+                return { "Samplers", I::kb };
+            if (c.contains ("synth") || n.has ({ "synth*", "serum", "vital", "omnisphere", "massive", "diva", "pigments", "surge", "sylenth*", "phase plant",
+                                                   "osc", "4osc", "hive", "zebra*", "repro", "minimoog", "prophet", "juno", "jupiter", "analog", "wavetable" }))
                 return { "Synths", I::synth };
-            return { "Keys & samplers", I::kb };
+            return { "Other", I::kb };
         }
+
         // amp sims first: they often call themselves "Distortion"
-        if (any (n, { "amp", "cab", "archetype", "fortin", "nolly", "gojira", "petrucci", "plini", "abasi", "nameless", "soldano", "mesa",
-                      "marshall", "bias fx", "helix", "tonex", "neural amp", "guitar rig", "obsidian", "vulcan", "impulse", "ir loader", "cabinet" })
-            || m.contains ("neural dsp") || c.contains ("amp"))
+        if (c.contains ("amp") || maker ({ "neural dsp", "stl tones", "bogren", "kuassa", "ml sound lab", "two notes", "mercuriall", "positive grid", "line 6" })
+            || n.has ({ "amp", "amplifier*", "cab", "cabinet*", "archetype", "amplitube", "tonex", "helix", "bias", "gojira", "nolly", "plini", "abasi",
+                        "petrucci", "fortin", "nameless", "soldano", "mesa", "marshall", "rectifier", "5150", "peavey", "engl", "diezel", "evh",
+                        "ir", "impulse*", "torpedo", "vulcan", "guitar rig", "neural amp" }))
             return { "Amp & cab", I::amp };
-        if (c.contains ("delay") || any (n, { "delay", "echo" }))                 return { "Delay", I::time };
-        if (c.contains ("reverb") || any (n, { "reverb", "verb", "hall", "room", "plate", "sakura", "shimmer" }))
-                                                                                    return { "Reverb", I::space };
-        if (c.contains ("pitch") || any (n, { "pitch", "harmon", "transpose", "whammy", "octave", "sanguis", "coven" }))
-                                                                                    return { "Pitch", I::pitch };
-        if (c.contains ("modulation") || any (n, { "chorus", "phaser", "flanger", "tremolo", "vibrato", "rotary", "ensemble" }))
-                                                                                    return { "Modulation", I::modulation };
-        if (any (c, { "spatial", "surround" }) || any (n, { "stereo", "wide", "width", "imager", "doubler", "panner" }))
-                                                                                    return { "Stereo", I::stereo };
-        if (c.contains ("dynamics") || any (n, { "comp", "limit", "gate", "expander", "transient", "de-ess", "deess", "clipper" }))
-                                                                                    return { "Dynamics", I::dynamics };
-        if (any (c, { "eq", "filter" }) || any (n, { "eq", "filter", "iris" }))    return { "EQ & filter", I::filter };
-        if (c.contains ("distortion") || any (n, { "drive", "distort", "fuzz", "saturat", "screamer", "ts9", "ts808", "tube", "crush" }))
-                                                                                    return { "Drive", I::drive };
-        return { "Utility", I::utility };
+
+        // then what the plugin says it is (its VST3 category), when it says something specific
+        auto says = [&] (const char* what) { return c.contains (what); };
+        if (says ("mastering"))                        return { "Mastering", I::dynamics };
+        if (says ("delay"))                            return { "Delay", I::time };
+        if (says ("reverb"))                           return { "Reverb", I::space };
+        if (says ("pitch"))                            return { "Pitch", I::pitch };
+        if (says ("modulation"))                       return { "Modulation", I::modulation };
+        if (says ("spatial") || says ("surround"))     return { "Stereo", I::stereo };
+        if (says ("eq") || says ("filter"))            return { "EQ & filter", I::filter };
+        if (says ("dynamics"))                         return { "Dynamics", I::dynamics };
+        if (says ("distortion"))                       return { "Drive", I::drive };
+        if (says ("analyzer") || says ("tools") || says ("meter") || says ("restoration"))
+                                                       return { "Meters & tools", I::utility };
+
+        // else: what its name says
+        if (n.has ({ "ozone", "mastering", "maximizer", "maximiser", "elevate" }))                                   return { "Mastering", I::dynamics };
+        if (n.has ({ "eq", "equalizer*", "equaliser*", "filter*", "iris", "pro-q", "sie-q", "pultec", "volcano" }))   return { "EQ & filter", I::filter };
+        if (n.has ({ "delay*", "echo*", "timeless", "primaltap", "repeater" }))                                       return { "Delay", I::time };
+        if (n.has ({ "pitch*", "harmon*", "transpos*", "whammy", "octave*", "octaver", "sanguis", "coven", "alterboy", "crystallizer", "tune", "autotune", "melodyne" }))
+                                                                                                                     return { "Pitch", I::pitch };
+        if (n.has ({ "chorus*", "phaser", "flanger", "flange", "tremolo*", "tremolator", "vibrato", "rotary", "rotor", "leslie", "ensemble",
+                     "modulat*", "phasemistress", "shifter" }))                                                       return { "Modulation", I::modulation };
+        if (n.has ({ "reverb*", "verb", "hall", "room", "plate", "spring", "shimmer", "chamber", "sakura", "supermassive", "cathedral" }))
+                                                                                                                     return { "Reverb", I::space };
+        if (n.has ({ "stereo", "wide*", "width", "imager", "doubler", "double", "panner", "microshift", "haas", "spread" }))
+                                                                                                                     return { "Stereo", I::stereo };
+        if (n.has ({ "comp", "compressor*", "compress*", "limiter", "limit*", "gate", "expander", "transient*", "deesser", "de-ess",
+                     "clipper", "leveler", "1176", "la2a", "la-2a", "multiband", "pro-c", "pro-l", "pro-mb", "pro-ds", "pro-g" }))
+                                                                                                                     return { "Dynamics", I::dynamics };
+        if (n.has ({ "drive*", "overdrive", "distort*", "fuzz*", "saturat*", "screamer", "ts808", "ts9", "808", "tube", "crush*",
+                     "bitcrush*", "decapitator", "radiator", "saturn", "trash", "klon", "rat", "boost*" }))         return { "Drive", I::drive };
+        if (n.has ({ "meter*", "analy*", "tuner", "utility", "gain", "trim", "scope", "spectrum", "loudness", "rx", "denoise*" }))
+                                                                                                                     return { "Meters & tools", I::utility };
+        if (maker ({ "valhalla" }))                                                                                  return { "Reverb", I::space };
+        return { "Other", I::utility };
     }
 
     Kind of (const juce::PluginDescription& d)  { return of (d.name, d.manufacturerName, d.category, d.isInstrument); }
+
+    juce::String maker (const juce::String& m)
+    {
+        // "Valhalla DSP, LLC" -> "Valhalla DSP"
+        auto s = m.trim();
+        for (auto* end : { ", LLC", " LLC", ", Inc.", ", Inc", " Inc.", " Inc", " Ltd.", " Ltd", " GmbH", " AB", " AS", " S.r.l.", " Corp.", " Corporation" })
+            if (s.endsWithIgnoreCase (end)) s = s.dropLastCharacters ((int) strlen (end)).trim();
+        return s.trimCharactersAtEnd (",. ");
+    }
+
+    juce::String name (const juce::String& n, const juce::String& makerName)
+    {
+        // "FabFilter Pro-Q 3" by FabFilter -> "Pro-Q 3"
+        // (only when a real name is left: "TSE 808" stays as it is)
+        auto first = maker (makerName).upToFirstOccurrenceOf (" ", false, false);
+        if (first.length() >= 3 && n.startsWithIgnoreCase (first + " "))
+        {
+            auto rest = n.substring (first.length() + 1).trim();
+            int letters = 0;
+            for (auto c : rest) if (juce::CharacterFunctions::isLetter (c)) ++letters;
+            if (letters >= 2) return rest;
+        }
+        return n.trim();
+    }
+}
+
+//==============================================================================
+namespace PluginLogos
+{
+    static int u16 (const juce::uint8* p) { return p[0] | (p[1] << 8); }
+    static juce::int64 u32 (const juce::uint8* p) { return (juce::int64) (juce::uint32) (p[0] | (p[1] << 8) | (p[2] << 16) | ((juce::uint32) p[3] << 24)); }
+
+    juce::Image fromIco (const juce::MemoryBlock& mb)
+    {
+        auto* d = static_cast<const juce::uint8*> (mb.getData());
+        const auto size = (juce::int64) mb.getSize();
+        if (size < 6 || u16 (d) != 0 || u16 (d + 2) != 1) return {};
+        const int count = u16 (d + 4);
+        // the biggest picture (we draw at about 26 px; a big one stays sharp on high-resolution screens)
+        int best = -1, bestW = 0;
+        for (int i = 0; i < count && 6 + 16 * (i + 1) <= size; ++i)
+        {
+            auto* e = d + 6 + 16 * i;
+            const int w = e[0] == 0 ? 256 : e[0];
+            const auto len = u32 (e + 8), off = u32 (e + 12);
+            if (off + len <= size && len > 0 && w > bestW) { best = i; bestW = w; }
+        }
+        if (best < 0) return {};
+        auto* e = d + 6 + 16 * best;
+        const auto len = u32 (e + 8), off = u32 (e + 12);
+        auto* img = d + off;
+        if (len >= 8 && img[0] == 0x89 && img[1] == 'P' && img[2] == 'N' && img[3] == 'G')
+            return juce::PNGImageFormat::loadFrom (img, (size_t) len);
+
+        // a bitmap: its header, then the colours bottom row first, then a 1-bit see-through mask
+        if (len < 40) return {};
+        const int hdr = (int) u32 (img), w = (int) u32 (img + 4), h = (int) u32 (img + 8) / 2, bits = u16 (img + 14);
+        if (w <= 0 || h <= 0 || w > 512 || h > 512 || (bits != 32 && bits != 24)) return {};
+        const int stride = ((w * bits + 31) / 32) * 4, maskStride = ((w + 31) / 32) * 4;
+        if (hdr + (juce::int64) stride * h > len) return {};
+        auto* px = img + hdr;
+        auto* mask = px + stride * h;
+        const bool hasMask = hdr + (juce::int64) stride * h + (juce::int64) maskStride * h <= len;
+        bool anyAlpha = false;
+        if (bits == 32)
+            for (int i = 0; i < w * h && ! anyAlpha; ++i) anyAlpha = px[(i / w) * stride + (i % w) * 4 + 3] != 0;
+        juce::Image out (juce::Image::ARGB, w, h, true);
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+            {
+                auto* p = px + (h - 1 - y) * stride + x * (bits / 8);
+                juce::uint8 a = 255;
+                if (bits == 32 && anyAlpha) a = p[3];
+                else if (hasMask) a = ((mask[(h - 1 - y) * maskStride + x / 8] >> (7 - x % 8)) & 1) ? 0 : 255;
+                out.setPixelAt (x, y, juce::Colour (p[2], p[1], p[0], a));
+            }
+        return out;
+    }
+
+    juce::Image forPlugin (const juce::String& file)
+    {
+        static std::map<juce::String, juce::Image> cache;
+        if (auto it = cache.find (file); it != cache.end()) return it->second;
+        juce::Image logo;
+        juce::File bundle (file);
+        if (juce::File::isAbsolutePath (file) && bundle.isDirectory())
+        {
+            // Windows: the bundle's own icon; also looked for inside it
+            juce::Array<juce::File> tries { bundle.getChildFile ("PlugIn.ico"), bundle.getChildFile ("Plugin.ico"), bundle.getChildFile ("plugin.ico") };
+            for (auto& f : bundle.getChildFile ("Contents").getChildFile ("Resources").findChildFiles (juce::File::findFiles, false, "*.ico"))
+                tries.add (f);
+            for (auto& f : tries)
+                if (f.existsAsFile() && f.getSize() < 4 * 1024 * 1024)
+                {
+                    juce::MemoryBlock mb;
+                    if (f.loadFileAsData (mb)) logo = fromIco (mb);
+                    if (logo.isValid()) break;
+                }
+        }
+        cache[file] = logo;
+        return logo;
+    }
+
+    void drawMonogram (juce::Graphics& g, juce::Rectangle<float> r, const juce::String& maker, const juce::String& name)
+    {
+        // light lavender, with the maker's initials
+        juce::String letters;
+        const PluginKinds::Words words (maker.isNotEmpty() ? maker : name);
+        juce::StringArray parts;
+        for (auto& w : words.list) if (! juce::CharacterFunctions::isDigit (w[0])) parts.add (w);
+        // the camelCase pieces come first in the list, then whole words: use the first two pieces
+        if (parts.size() >= 2 && (maker.isEmpty() || parts[0] != parts[parts.size() - 1]))
+            letters << parts[0].substring (0, 1) << parts[1].substring (0, 1);
+        else if (parts.size() >= 1)
+            letters << parts[0].substring (0, 1);
+        letters = letters.toUpperCase();
+        g.setColour (juce::Colour (0xffc9bdf3));
+        g.fillRoundedRectangle (r, 6.0f);
+        g.setColour (juce::Colour (0xff3a2d6e));
+        g.setFont (Theme::font (letters.length() > 1 ? 10.0f : 11.5f, 700));
+        g.drawText (letters, r, juce::Justification::centred, false);
+    }
 }
 
 //==============================================================================
@@ -98,7 +287,7 @@ public:
     {
         return owner.search.getText().trim().isNotEmpty() || owner.closed.count (key (g)) == 0;
     }
-    juce::String key (int g) const   { return (owner.instruments ? "in:" : "fx:") + owner.groups[(size_t) g].name; }
+    juce::String key (int g) const   { return juce::String (owner.instruments ? "in:" : "fx:") + (owner.byMaker ? "maker:" : "") + owner.groups[(size_t) g].name; }
 
     void paint (juce::Graphics& g) override
     {
@@ -137,10 +326,21 @@ public:
                 g.fillRoundedRectangle (row.r.toFloat(), 6.0f);
             }
             auto r = row.r.withTrimmedLeft (10).withTrimmedRight (8);
-            auto box = r.removeFromLeft (24).withSizeKeepingCentre (24, 24).toFloat();
-            g.setColour (i == hover ? juce::Colour (0xff36383c) : Theme::ctl);
-            g.fillRoundedRectangle (box, 6.0f);
-            Theme::icon (g, it.icon, box.withSizeKeepingCentre (13.0f, 13.0f), Theme::soft);
+            // the plugin's own logo (its Windows icon), else its maker's initials
+            auto box = r.removeFromLeft (26).withSizeKeepingCentre (26, 26).toFloat();
+            if (auto logo = PluginLogos::forPlugin (it.file); logo.isValid())
+            {
+                juce::Graphics::ScopedSaveState ss (g);
+                juce::Path clip;
+                clip.addRoundedRectangle (box, 6.0f);
+                g.reduceClipRegion (clip);
+                g.setColour (Theme::ctl);
+                g.fillRect (box);
+                g.setImageResamplingQuality (juce::Graphics::highResamplingQuality);
+                g.drawImage (logo, box, juce::RectanglePlacement::centred);
+            }
+            else
+                PluginLogos::drawMonogram (g, box, it.by, it.name);
             r.removeFromLeft (9);
             if (it.maker.isEmpty())
             {
@@ -217,6 +417,12 @@ public:
         {
             auto k = key (row.group);
             if (owner.closed.count (k) > 0) owner.closed.erase (k); else owner.closed.insert (k);
+            if (owner.settings != nullptr)
+            {
+                juce::StringArray all;
+                for (auto& x : owner.closed) all.add (x);
+                owner.settings->setValue ("browserFolded", all.joinIntoString ("\n"));
+            }
             owner.resized();
             return;
         }
@@ -249,6 +455,20 @@ Browser::Browser (te::Engine& e) : engine (e), list (std::make_unique<List> (*th
     search.onTextChange = [this] { refill(); };
     search.onEscapeKey = [this] { search.clear(); refill(); unfocusAllComponents(); };
     addChildComponent (scanBtn);
+    for (auto* b : { &typeBtn, &makerBtn }) addAndMakeVisible (b);
+    typeBtn.setTooltip ("Group the plugins by what they do");
+    makerBtn.setTooltip ("Group the plugins by who made them");
+    auto group = [this] (bool m)
+    {
+        byMaker = m;
+        typeBtn.setPressed (! m);
+        makerBtn.setPressed (m);
+        if (settings != nullptr) settings->setValue ("browserByMaker", m);
+        refill();
+    };
+    typeBtn.onClick = [group] { group (false); };
+    makerBtn.onClick = [group] { group (true); };
+    typeBtn.setPressed (true);
     scanBtn.onClick = [this] { if (onScan) onScan(); };
     engine.getPluginManager().knownPluginList.addChangeListener (this);
     Dialogs::pluginScanEvents().addChangeListener (this);
@@ -259,6 +479,18 @@ Browser::~Browser()
 {
     Dialogs::pluginScanEvents().removeChangeListener (this);
     engine.getPluginManager().knownPluginList.removeChangeListener (this);
+}
+
+void Browser::setSettings (juce::PropertiesFile& p)
+{
+    settings = &p;
+    byMaker = p.getBoolValue ("browserByMaker", false);
+    typeBtn.setPressed (! byMaker);
+    makerBtn.setPressed (byMaker);
+    closed.clear();
+    for (auto& k : juce::StringArray::fromLines (p.getValue ("browserFolded")))
+        if (k.isNotEmpty()) closed.insert (k);
+    refill();
 }
 
 void Browser::showScanState()
@@ -299,19 +531,39 @@ void Browser::refill()
     for (auto& name : order)
         groups.push_back ({ name, {} });
 
+    // every word you type must be somewhere in the plugin's name, maker or group
+    auto words = juce::StringArray::fromTokens (q, " ", "");
+    words.removeEmptyStrings();
     int total = 0;
+    std::set<juce::String> seen;                  // the same plugin twice (a mono and a stereo version, say): once
+    std::map<juce::String, std::vector<Item>> byMakerGroups;
     for (auto& d : engine.getPluginManager().knownPluginList.getTypes())
     {
         if (d.isInstrument != instruments || d.pluginFormatName != "VST3") continue;
+        auto maker = PluginKinds::maker (d.manufacturerName);
+        auto name = PluginKinds::name (d.name, d.manufacturerName);
+        if (! seen.insert (name.toLowerCase() + "|" + maker.toLowerCase()).second) continue;
         ++total;
         auto kind = PluginKinds::of (d);
-        if (q.isNotEmpty() && ! (d.name + " " + kind.group + " " + d.manufacturerName).toLowerCase().contains (q)) continue;
-        auto idx = order.indexOf (kind.group);
-        groups[(size_t) juce::jmax (0, idx)].items.push_back ({ "ext:" + d.createIdentifierString(), d.name, d.manufacturerName, kind.icon });
+        const auto hay = (name + " " + d.name + " " + kind.group + " " + maker).toLowerCase();
+        bool match = true;
+        for (auto& w : words) if (! hay.contains (w)) { match = false; break; }
+        if (! match) continue;
+        Item it { "ext:" + d.createIdentifierString(), name, byMaker ? kind.group : maker, kind.icon, maker, d.fileOrIdentifier };
+        if (byMaker)
+            byMakerGroups[maker.isNotEmpty() ? maker : juce::String ("Unknown maker")].push_back (it);
+        else
+            groups[(size_t) juce::jmax (0, order.indexOf (kind.group))].items.push_back (it);
+    }
+    if (byMaker)
+    {
+        groups.clear();
+        for (auto& [m, items] : byMakerGroups) groups.push_back ({ m, items });
+        std::sort (groups.begin(), groups.end(), [] (auto& a, auto& b) { return a.name.compareNatural (b.name, false) < 0; });
     }
     groups.erase (std::remove_if (groups.begin(), groups.end(), [] (auto& g) { return g.items.empty(); }), groups.end());
     for (auto& g : groups)
-        std::sort (g.items.begin(), g.items.end(), [] (auto& a, auto& b) { return a.name.compareNatural (b.name) < 0; });
+        std::sort (g.items.begin(), g.items.end(), [] (auto& a, auto& b) { return a.name.compareNatural (b.name, false) < 0; });
 
     knownTotal = total;
     list->emptyText = total == 0 ? juce::String (instruments ? "No VST3 instruments found yet."
@@ -352,6 +604,14 @@ void Browser::resized()
     seg.removeFromLeft (2);
     instTab.setBounds (seg);
     search.setBounds (r.removeFromTop (8 + 28 + 4).withTrimmedTop (8).withTrimmedBottom (4).reduced (8, 0));
+    {
+        auto g = r.removeFromTop (22).reduced (12, 0);
+        const int tw = juce::GlyphArrangement::getStringWidthInt (Theme::font (12.0f), typeBtn.text) + 12;
+        const int mw = juce::GlyphArrangement::getStringWidthInt (Theme::font (12.0f), makerBtn.text) + 12;
+        typeBtn.setBounds (g.removeFromLeft (tw));
+        g.removeFromLeft (4);
+        makerBtn.setBounds (g.removeFromLeft (mw));
+    }
     scroller.setBounds (r);
     scanBtn.setBounds (r.getX() + 14, r.getY() + 64, juce::jmin (150, r.getWidth() - 28), 28);
     const int w = r.getWidth() - (scroller.isVerticalScrollBarShown() ? 0 : 0);

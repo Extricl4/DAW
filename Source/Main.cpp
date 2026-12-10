@@ -1,8 +1,11 @@
 #include "UI/MainComponent.h"
+#include <BinaryData.h>
 #include "UI/PluginWindows.h"
 #include "UI/Dialogs.h"
 #include "Core/AudioSetup.h"
+#include "Core/Updater.h"
 #include "Core/MonoPlugin.h"
+#include "Core/Headroom.h"
 
 int runSelfTest (te::Engine&, juce::PropertiesFile&);
 void startStressTest (MainComponent&, Session&, const juce::String& commandLine);
@@ -110,13 +113,21 @@ public:
     {
         if (juce::SystemStats::getEnvironmentVariable ("OBSIDIAN_TEST_NO_SCAN_HELPER", {}).isNotEmpty())
             return false;                                                    // tests: act like builds up to 7 (the helper can't start)
-        return getCommandLineParameters().contains ("--PluginScan:");      // the engine's scanner (PluginScanHelpers::commandLineUID)
+        return getCommandLineParameters().contains ("--PluginScan:")       // the engine's scanner (PluginScanHelpers::commandLineUID)
+            || Updater::isRestartCommand (getCommandLineParameters());     // the new version, started by the old one as it closes
     }
 
     void initialise (const juce::String& commandLine) override
     {
         if (te::PluginManager::startChildProcessPluginScan (commandLine))
             return;                                                // this copy of the app was started only to scan plugins
+
+        if (Updater::isRestartCommand (commandLine))
+        {
+            Updater::runRestart (commandLine);                     // just updated: waits for the old copy to close, starts the app
+            quit();
+            return;
+        }
 
         // The app used to be called "MyDAW": its settings (audio interface, scanned plugins, recent projects) come along.
         {
@@ -137,6 +148,45 @@ public:
         o.osxLibrarySubFolder = "Application Support";
         props = std::make_unique<juce::PropertiesFile> (o);
 
+        // the build machine's update test: put the program from a zip in place of this one (as an update does), or
+        // (=check) see that the next start cleans up after it
+        if (commandLine.contains ("--updatetest="))
+        {
+            auto arg = commandLine.fromFirstOccurrenceOf ("--updatetest=", false, false).upToFirstOccurrenceOf (" --", false, false).trim().unquoted();
+            auto exe = juce::File::getSpecialLocation (juce::File::currentExecutableFile);
+            auto old = exe.getSiblingFile (exe.getFileNameWithoutExtension() + ".old");
+            juce::String report;
+            bool ok = false;
+            if (arg == "check")
+            {
+                Updater::finishPrevious();
+                ok = ! old.exists();
+                report << (ok ? "PASS  the old program was removed on the next start\n" : "FAIL  the old program is still there\n");
+            }
+            else
+            {
+                auto zip = juce::File::getCurrentWorkingDirectory().getChildFile (arg);
+                auto why = Updater::install (zip);
+                ok = why.isEmpty() && exe.existsAsFile() && old.existsAsFile() && exe.getSiblingFile ("UPDATE-MARKER.txt").existsAsFile();
+                report << (ok ? "PASS  the new program is in place, the running one stepped aside\n"
+                              : "FAIL  " + (why.isNotEmpty() ? why : juce::String ("files missing after the update")) + "\n");
+            }
+            std::cout << report << std::flush;
+            juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("ObsidianDAW-updatetest.txt").replaceWithText (report);
+            setApplicationReturnValue (ok ? 0 : 1);
+            quit();
+            return;
+        }
+
+        // what the last update left behind (the old program), and a note if this build is new here
+        Updater::finishPrevious();
+        if (const int lastRun = props->getIntValue ("lastRunBuild", -1), mine = Updater::thisBuild(); mine > 0 && lastRun != mine)
+        {
+            if (lastRun > 0 && mine > lastRun)
+                updatedNote = juce::String (APP_NAME) + " was updated to build " + juce::String (mine) + ".\n\n";
+            props->setValue ("lastRunBuild", mine);
+        }
+
         auto settingsDir = props->getFile().getParentDirectory();
         settingsDir.createDirectory();
         crashLogFile = settingsDir.getChildFile ("CrashLog.txt");
@@ -150,6 +200,25 @@ public:
         auto* behaviour = eb.get();
         engine = std::make_unique<te::Engine> (APP_NAME, std::move (ui), std::move (eb));
         engine->getPluginManager().createBuiltInType<MonoPlugin>();    // the tracks' mono switch
+        engine->getPluginManager().createBuiltInType<HeadroomPlugin>(); // the faders' last 6 dB (up to +12)
+        // the metronome: a woodblock-like click, and a clear higher note on beat 1 (written next to the settings)
+        {
+            auto dir = props->getFile().getParentDirectory().getChildFile ("Metronome");
+            dir.createDirectory();
+            auto put = [&] (const char* name, const void* data, int size, bool accent)
+            {
+                auto f = dir.getChildFile (name);
+                if (f.getSize() != size)
+                    f.replaceWithData (data, (size_t) size);
+                // the engine reads these settings each time it starts playing
+                auto id = accent ? te::SettingID::clickTrackSampleBig : te::SettingID::clickTrackSampleSmall;
+                if (engine->getPropertyStorage().getProperty (id).toString() != f.getFullPathName())
+                    engine->getPropertyStorage().setProperty (id, f.getFullPathName());
+            };
+            put ("click-2.wav", BinaryData::metronomeclick_wav, BinaryData::metronomeclick_wavSize, false);
+            put ("accent-2.wav", BinaryData::metronomeaccent_wav, BinaryData::metronomeaccent_wavSize, true);
+        }
+
         if (! props->getBoolValue ("scanFixed", false))
         {
             // builds up to 7 stopped the plugin scanner's helper, so every plugin scanned then was marked as failed
@@ -187,13 +256,24 @@ public:
 
         session = std::make_unique<Session> (*engine, *props);
         session->audio = audio.get();
+        session->startupNote << updatedNote;
         uiPtr->currentEdit = [this] { return session != nullptr ? &session->edit() : nullptr; };
 
         // Open whatever was given on the command line, else the last project, else a new one.
         auto arg = commandLine.unquoted().trim();
         juce::File toOpen = juce::File::isAbsolutePath (arg) ? juce::File (arg) : juce::File();
         if (! toOpen.existsAsFile()) toOpen = session->lastProject();
-        if (! props->getBoolValue ("openLast", true) && ! juce::File::isAbsolutePath (arg)) toOpen = juce::File();
+        if (! props->getBoolValue ("openLast", false) && ! juce::File::isAbsolutePath (arg))
+        {
+            // each start is a new, empty project (File > Open recent has the others), except when the app closed
+            // badly in the last one: then it's opened, to offer the backup or opening it without plugins
+            auto backup = toOpen.withFileExtension ("autosave" + juce::String (te::editFileSuffix));
+            const bool endedBadly = toOpen.existsAsFile()
+                && ((runningFlag.existsAsFile() && juce::File (runningFlag.loadFileAsString().trim()) == toOpen)
+                    || (backup.existsAsFile() && backup.getLastModificationTime() > toOpen.getLastModificationTime()));
+            if (! endedBadly)
+                toOpen = juce::File();
+        }
 
         // a crash report from last time
         if (crashLogFile.existsAsFile() && crashLogFile.getLastModificationTime().toMilliseconds() > props->getValue ("crashSeen").getLargeIntValue())
@@ -273,6 +353,10 @@ public:
 
         // the first start with no plugins known: look for them by itself (once; Settings > Plugins can do it again)
         const bool testing = commandLine.contains ("--uitest") || commandLine.contains ("--stress") || commandLine.contains ("--bench") || commandLine.contains ("--demo");
+
+        // updates: looked for a few seconds after starting, downloaded and installed by themselves (Settings > Updates)
+        if (! testing && props->getBoolValue ("autoUpdate", true))
+            Updater::start (false);
         if (! testing && ! props->getBoolValue ("autoScanned", false))
         {
             bool any = false;
@@ -291,6 +375,8 @@ public:
     {
         runningFlag.deleteFile();
         if (session != nullptr) session->autosaveFile().deleteFile();   // closed properly: the backup isn't needed
+        const auto project = session != nullptr ? session->getFile() : juce::File();
+        Updater::stop();
         scanTest.reset();
         if (engine != nullptr) Dialogs::stopPluginScan (*engine);
         window.reset();
@@ -300,6 +386,8 @@ public:
         if (props != nullptr) props->saveIfNeeded();
         props.reset();
         juce::LookAndFeel::setDefaultLookAndFeel (nullptr);
+        if (Updater::restartWhenClosed)
+            Updater::restart (project);                     // "Restart now": the new version opens the same project
     }
 
     void systemRequestedQuit() override
@@ -330,6 +418,7 @@ private:
     Theme::LookAndFeel startupLook;                // for the questions asked before the window opens
     std::unique_ptr<juce::PropertiesFile> props;
     std::unique_ptr<te::Engine> engine;
+    juce::String updatedNote;                       // "updated to build N", shown once the window is up
 
     // --scantest: waits for the scan, then says what it found
     struct ScanTest : juce::Timer

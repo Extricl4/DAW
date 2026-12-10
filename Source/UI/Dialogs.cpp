@@ -1,4 +1,5 @@
 #include "Dialogs.h"
+#include "../Core/Updater.h"
 #include <thread>
 #include "Widgets.h"
 #include "Waveform.h"
@@ -816,6 +817,7 @@ namespace
         {
             scroller.setViewedComponent (nullptr, false);
             scanWatch.reset();
+            updateWatch.reset();
         }
 
         void paint (juce::Graphics& g) override
@@ -851,7 +853,7 @@ namespace
         juce::OwnedArray<DButton> nav;
         juce::Viewport scroller;
         std::unique_ptr<juce::Component> page;
-        std::unique_ptr<OnChange> scanWatch;
+        std::unique_ptr<OnChange> scanWatch, updateWatch;
         int current = 0;
 
         int pageHeight() const
@@ -988,6 +990,8 @@ namespace
                 Waveform::fullerWaves = v == "Fuller";
                 if (session.onLookChanged) session.onLookChanged();
             });
+            p->toggle ("Open the last project when the app starts", props.getBoolValue ("openLast", false),
+                       [this] (bool on) { props.setValue ("openLast", on); }, "Off: every start is a new, empty project");
             p->toggle ("Show tips when I hover over buttons", props.getBoolValue ("tips", true), [this] (bool on)
             {
                 props.setValue ("tips", on);
@@ -1036,46 +1040,49 @@ namespace
         std::unique_ptr<juce::Component> updatesPage()
         {
             auto p = std::make_unique<RowsPage>();
-            p->text ("This version", juce::JUCEApplication::getInstance()->getApplicationVersion() + (juce::String (APP_BUILD).isNotEmpty() ? " (build " + juce::String (APP_BUILD) + ")" : juce::String()));
-            auto* btn = p->button ("New version", "Check for updates", {}, "Get new features when they are ready");
+            const int mine = Updater::thisBuild();
+            p->text ("This version", juce::JUCEApplication::getInstance()->getApplicationVersion() + (mine > 0 ? " (build " + juce::String (mine) + ")" : juce::String (" (built by hand)")));
+            auto* btn = p->button ("New version", "Update now", {}, "New versions download and install by themselves");
             auto* page = p.get();
             const int row = (int) p->rows.size() - 1;
-            btn->onClick = [btn, page, row]
+            auto show = [b = juce::Component::SafePointer<DButton> (btn), pg = juce::Component::SafePointer<RowsPage> (page), row, mine]
             {
-                if (btn->text.startsWith ("Download"))
+                if (b == nullptr || pg == nullptr) return;
+                auto st = Updater::status();
+                juce::String text = "Update now", help = mine > 0 ? "New versions download and install by themselves" : "Builds made by hand don't update themselves";
+                bool enabled = mine > 0, primary = false;
+                switch (st.state)
                 {
-                    juce::URL (btn->getProperties()["url"].toString()).launchInDefaultBrowser();
-                    return;
+                    case Updater::State::checking:    text = juce::String::fromUTF8 ("Checking\xe2\x80\xa6"); enabled = false; help = "Looking for a new version"; break;
+                    case Updater::State::downloading: text = juce::String::fromUTF8 ("Downloading\xe2\x80\xa6 ") + juce::String (st.percent) + "%"; enabled = false;
+                                                      help = "Build " + juce::String (st.build) + " is on its way"; break;
+                    case Updater::State::installed:   text = "Restart now"; primary = true; help = "Build " + juce::String (st.build) + " is installed: it starts with the next restart"; break;
+                    case Updater::State::upToDate:    text = "Check again"; help = "You have the newest version"; break;
+                    case Updater::State::cantInstall: text = "Download build " + juce::String (st.build); primary = true; help = st.message; break;
+                    case Updater::State::failed:      text = "Try again"; help = st.message; break;
+                    case Updater::State::idle:        break;
                 }
-                btn->text = juce::String::fromUTF8 ("Checking\xe2\x80\xa6");
-                btn->setEnabled (false);
-                page->rows[(size_t) row].help = "Looking for a new version";
-                page->resized();
-                page->repaint();
-                Dialogs::checkForUpdate ([safe = juce::Component::SafePointer<DButton> (btn), page = juce::Component::SafePointer<juce::Component> (page), row] (int newest, juce::String url)
-                {
-                    if (safe == nullptr || page == nullptr) return;
-                    auto* rp = static_cast<RowsPage*> (page.getComponent());
-                    safe->setEnabled (true);
-                    const int mine = juce::String (APP_BUILD).getIntValue();
-                    if (newest > mine)
-                    {
-                        safe->text = "Download build " + juce::String (newest);
-                        safe->primary = true;
-                        safe->getProperties().set ("url", url);
-                        rp->rows[(size_t) row].help = "A new version is ready";
-                    }
-                    else
-                    {
-                        safe->text = "Check again";
-                        safe->primary = false;
-                        rp->rows[(size_t) row].help = newest < 0 ? "Couldn't reach the update server" : "You have the newest version";
-                    }
-                    rp->resized();
-                    rp->repaint();
-                });
+                b->text = text;
+                b->primary = primary;
+                b->setEnabled (enabled);
+                pg->rows[(size_t) row].help = help;
+                pg->resized();
+                pg->repaint();
             };
-            p->toggle ("Check for updates when the app starts", props.getBoolValue ("autoUpdate", true), [this] (bool on) { props.setValue ("autoUpdate", on); });
+            btn->onClick = [this]
+            {
+                auto st = Updater::status();
+                if (st.state == Updater::State::installed)        { if (Updater::onRestartRequested) Updater::onRestartRequested(); return; }
+                if (st.state == Updater::State::cantInstall)      { juce::URL (st.pageUrl.isNotEmpty() ? st.pageUrl : "https://github.com/Extricl4/DAW/releases/latest").launchInDefaultBrowser(); return; }
+                Updater::start (true);
+            };
+            updateWatch = std::make_unique<OnChange> (Updater::events(), show);
+            show();
+            p->toggle ("Update automatically", props.getBoolValue ("autoUpdate", true), [this] (bool on)
+            {
+                props.setValue ("autoUpdate", on);
+                if (on) Updater::start (true);
+            }, "Looks for a new version each time the app starts, then downloads and installs it");
             return p;
         }
     };
@@ -1620,23 +1627,4 @@ void applyInterfaceSize (juce::PropertiesFile& props)
     juce::Desktop::getInstance().setGlobalScaleFactor (juce::jlimit (50, 200, props.getIntValue ("uiScale", 100)) / 100.0f);
 }
 
-void checkForUpdate (std::function<void (int newestBuild, juce::String url)> done)
-{
-    // the newest "build-N" release of the app on GitHub
-    std::thread ([done]
-    {
-        int newest = -1;
-        juce::String url;
-        auto stream = juce::URL ("https://api.github.com/repos/Extricl4/DAW/releases/latest")
-                          .createInputStream (juce::URL::InputStreamOptions (juce::URL::ParameterHandling::inAddress).withConnectionTimeoutMs (8000));
-        if (stream != nullptr)
-        {
-            auto json = juce::JSON::parse (stream->readEntireStreamAsString());
-            auto tag = json.getProperty ("tag_name", {}).toString();
-            if (tag.startsWith ("build-")) newest = tag.fromFirstOccurrenceOf ("build-", false, false).getIntValue();
-            url = json.getProperty ("html_url", {}).toString();
-        }
-        juce::MessageManager::callAsync ([done, newest, url] { done (newest, url); });
-    }).detach();
-}
 }

@@ -717,16 +717,14 @@ Lanes::AutoLane Lanes::autoLaneAt (juce::Point<int> p) const
 
 float Lanes::autoY (const AutoLane& l, float v) const
 {
-    auto r = l.param->getValueRange();
-    auto n = (v - r.getStart()) / juce::jmax (1.0e-6f, r.getLength());
+    auto n = Session::laneFromValue (*l.param, v);        // volume follows the faders' scale
     return l.area.getBottom() - 6.0f - n * (l.area.getHeight() - 12.0f);
 }
 
 float Lanes::autoValue (const AutoLane& l, int y) const
 {
-    auto r = l.param->getValueRange();
     auto n = juce::jlimit (0.0f, 1.0f, (l.area.getBottom() - 6.0f - y) / juce::jmax (1.0f, l.area.getHeight() - 12.0f));
-    return r.getStart() + n * r.getLength();
+    return Session::valueFromLane (*l.param, n);
 }
 
 int Lanes::autoPointAt (const AutoLane& l, juce::Point<int> p) const
@@ -812,8 +810,144 @@ void Lanes::paintAuto (juce::Graphics& g, te::AudioTrack& t, juce::Rectangle<int
     g.restoreState();
 }
 
+//==============================================================================
+juce::Rectangle<int> Lanes::liveArea (LiveTake& lt) const
+{
+    auto tracks = view.session.tracks();
+    int idx = -1;
+    for (int i = 0; i < tracks.size(); ++i) if (tracks[i]->itemID == lt.track) idx = i;
+    if (idx < 0 || lt.thumb == nullptr) return {};
+    auto& tc = view.session.transport();
+    const double punch = lt.thumb->punchInTime.inSeconds();
+    const double len = lt.thumb->thumb->getTotalLength();
+    double a = punch, b = punch + len;
+    lt.fileStart = 0;
+    if (tc.looping)
+    {
+        // recording round a loop: only the pass being recorded now, from the loop's start
+        auto lr = tc.getLoopRange();
+        const double ls = lr.getStart().inSeconds(), ll = lr.getLength().inSeconds();
+        if (ll > 0.01 && b > lr.getEnd().inSeconds())
+        {
+            const double since = b - ls;
+            const double passes = std::floor (since / ll);
+            a = ls;
+            b = ls + (since - passes * ll);
+            lt.fileStart = (ls - punch) + passes * ll;
+        }
+    }
+    lt.editStart = a;
+    const int x0 = (int) std::floor (view.beatToX (view.toBeat (te::TimePosition::fromSeconds (a))));
+    const int x1 = (int) std::ceil (view.beatToX (view.toBeat (te::TimePosition::fromSeconds (b))));
+    const int top = view.trackTop (idx);
+    return juce::Rectangle<int>::leftTopRightBottom (x0, top + 3, juce::jmax (x0 + 2, x1), top + view.heightOf (*tracks[idx]) - 4);
+}
+
+void Lanes::updateLiveTakes()
+{
+    auto& tc = view.session.transport();
+    if (! tc.isRecording())
+    {
+        for (auto& lt : liveTakes) repaint (lt.drawn.expanded (2));
+        liveTakes.clear();
+        return;
+    }
+
+    // which tracks are recording audio right now (and into which file)
+    std::vector<LiveTake> now;
+    auto& edit = view.session.edit();
+    for (auto* t : view.session.tracks())
+        for (auto* idi : edit.getEditInputDevices().getDevicesForTargetTrack (*t))
+        {
+            if (idi->getInputDevice().getDeviceType() != te::InputDevice::waveDevice || ! idi->isRecording (t->itemID))
+                continue;
+            auto f = idi->getRecordingFile (t->itemID);
+            if (f == juce::File())
+                continue;
+            LiveTake lt;
+            lt.track = t->itemID;
+            for (auto& old : liveTakes)
+                if (old.track == t->itemID && old.thumb != nullptr && old.thumb->file == f) lt = old;
+            if (lt.thumb == nullptr)
+                lt.thumb = edit.engine.getRecordingThumbnailManager().getThumbnailFor (f);
+            now.push_back (lt);
+        }
+
+    // repaint only what grew (and everything when a take moved, started or ended)
+    for (auto& old : liveTakes)
+    {
+        bool kept = false;
+        for (auto& lt : now) if (lt.track == old.track) kept = true;
+        if (! kept) repaint (old.drawn.expanded (2));
+    }
+    for (auto& lt : now)
+    {
+        auto area = liveArea (lt);
+        if (area == lt.drawn) continue;
+        if (lt.drawn.getX() == area.getX() && lt.drawn.getY() == area.getY() && lt.drawn.getHeight() == area.getHeight() && area.getRight() >= lt.drawn.getRight())
+            repaint (area.withLeft (juce::jmax (area.getX(), lt.drawn.getRight() - 8)).expanded (1, 1));
+        else
+        {
+            repaint (lt.drawn.expanded (2));
+            repaint (area.expanded (2));
+        }
+        lt.drawn = area;
+    }
+    liveTakes = std::move (now);
+}
+
+void Lanes::paintLiveTakes (juce::Graphics& g)
+{
+    for (auto& lt : liveTakes)
+    {
+        auto area = lt.drawn;
+        if (area.isEmpty() || lt.thumb == nullptr || ! g.clipRegionIntersects (area)) continue;
+        auto r = area.toFloat();
+        // like a part, in record red: the name strip, the waveform growing below it
+        g.setColour (Theme::rec.withAlpha (0.16f));
+        g.fillRoundedRectangle (r, 4.0f);
+        g.setColour (Theme::rec.withAlpha (0.55f));
+        g.fillRoundedRectangle (r.withHeight (16.0f), 4.0f);
+        g.fillRect (r.withTrimmedTop (8.0f).withHeight (8.0f));
+        g.setColour (Theme::text);
+        g.setFont (Theme::font (10.5f, 600));
+        g.drawText ("Recording", area.withHeight (16).reduced (6, 0), juce::Justification::centredLeft, false);   // no "...": it is drawn a strip at a time
+
+        auto body = area.reduced (1, 1).withTrimmedTop (16).withTrimmedBottom (1);
+        auto* th = lt.thumb->thumb.get();
+        const int chans = juce::jmax (1, th->getNumChannels());
+        const double secs = th->getTotalLength();
+        if (body.getHeight() > 4 && secs > 0.0)
+        {
+            const float mid = (float) body.getCentreY(), half = body.getHeight() * 0.46f;
+            auto fileAt = [&] (int x) { return lt.fileStart + view.toTime (view.xToBeat ((double) x)).inSeconds() - lt.editStart; };
+            auto clip = g.getClipBounds().getIntersection (body);
+            g.setColour (Theme::wave);
+            double t1 = fileAt (clip.getX());
+            for (int x = clip.getX(); x < clip.getRight(); ++x)
+            {
+                const double t0 = t1;
+                t1 = fileAt (x + 1);
+                if (t1 <= 0.0 || t0 >= secs) continue;
+                float lo = 0.0f, hi = 0.0f;
+                for (int ch = 0; ch < chans; ++ch)
+                {
+                    float mn = 0.0f, mx = 0.0f;
+                    th->getApproximateMinMax (juce::jmax (0.0, t0), juce::jmin (secs, t1), ch, mn, mx);
+                    lo = juce::jmin (lo, mn); hi = juce::jmax (hi, mx);
+                }
+                auto top = mid - Waveform::shapedLevel (hi, Waveform::fullerWaves) * half, bottom = mid - Waveform::shapedLevel (lo, Waveform::fullerWaves) * half;
+                g.fillRect ((float) x, top, 1.0f, juce::jmax (1.0f, bottom - top));
+            }
+        }
+        g.setColour (Theme::rec);
+        g.drawRoundedRectangle (r.reduced (0.5f), 4.0f, 1.0f);
+    }
+}
+
 void Lanes::paintOverChildren (juce::Graphics& g)
 {
+    paintLiveTakes (g);
     auto& tc = view.session.transport();
     if (tc.looping)
     {
@@ -1521,6 +1655,7 @@ void ArrangeView::scrollToPlayhead()
 
 void ArrangeView::onFrame()
 {
+    lanes.updateLiveTakes();
     auto& tc = view.session.transport();
     auto beat = view.toBeat (tc.getPosition());
     auto x = view.beatToX (beat);

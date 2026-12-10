@@ -17,6 +17,11 @@ namespace Waveform
         std::function<float (double fileSeconds)> gainAt;   // the clip's fades (and nothing else), 0..1
     };
     inline bool fullerWaves = true;                   // the Settings › General › Waveforms choice
+    inline float shapedLevel (float v, bool fuller)   // how tall a level is drawn ("Fuller": quiet parts bigger)
+    {
+        const float a = juce::jmin (1.0f, std::abs (v));
+        return std::copysign (fuller ? std::pow (a, 0.72f) : a, v);
+    }
 
     // the design's fade shapes, as the engine plays them
     inline float fadeShape (te::AudioFadeCurve::Type t, float u)

@@ -72,6 +72,7 @@ public:
     void cancelDrag();
     void restyleClips()                                  { ++lookGeneration; layoutClips(); }   // something every clip shows changed
     void noteChange (const juce::ValueTree&);            // a part of the project changed: which clips that affects
+    void updateLiveTakes();                              // each frame: the takes being recorded grow on screen
 
     void mouseMove (const juce::MouseEvent&) override;
     void mouseDown (const juce::MouseEvent&) override;
@@ -145,6 +146,19 @@ private:
     double hitNear (te::Clip&, int x, int maxPx) const; // beat of the hit nearest to x, or -1
     double cutBeat (te::Clip*, int x, double& hitUsed) const;   // where a cut at x goes (hitUsed: the hit it went before, or -1)
     void setMark (double& mark, double beat);           // moves a marker line, repainting only where it was and is
+
+    // While recording: each armed audio track shows its take as it is being made, waveform and all.
+    struct LiveTake
+    {
+        te::EditItemID track;
+        te::RecordingThumbnailManager::Thumbnail::Ptr thumb;
+        juce::Rectangle<int> drawn;                     // where it was last drawn
+        double fileStart = 0;                           // the second of the recording at the left edge (loop passes)
+        double editStart = 0;                           // and where that is in the song (seconds)
+    };
+    std::vector<LiveTake> liveTakes;
+    juce::Rectangle<int> liveArea (LiveTake&) const;   // also sets fileStart
+    void paintLiveTakes (juce::Graphics&);
 };
 
 // The whole timeline area: ruler, lanes, playhead and scroll bars.

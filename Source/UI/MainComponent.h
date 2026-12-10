@@ -55,11 +55,15 @@ private:
     int dropoutsAtRecordStart = -1;
     juce::uint32 checkSoundAt = 0;                  // a moment after Play: is sound flowing? (0 = nothing to check)
     bool wasActive = true, noSoundShown = false;
+    int updatePrompted = -1;                        // the build "Restart now?" was asked about
+    void restartIntoUpdate();                       // asks to save, then closes; the new version opens the same project
+    void offerUpdateRestart();
     juce::uint32 lastAutoRetry = 0;
     int bottomTab = 0, bottomH = 300, splitStart = 0;
     juce::Rectangle<int> splitter;
-    std::unique_ptr<juce::DocumentWindow> rollWindow;     // the piano roll when it is popped out
-    std::unique_ptr<juce::Component> rollAway;            // what the panel shows meanwhile
+    std::unique_ptr<PianoRoll> popRoll;                   // the piano roll in its own window (the bottom one stays too)
+    std::unique_ptr<juce::DocumentWindow> rollWindow;     // that window
+    void setRollClip (te::MidiClip*);                     // both piano rolls show the same part
     std::set<te::EditItemID> clipsBeforeTake;
 
     void editChanged();

@@ -19,8 +19,10 @@ namespace
 TrackHeader::TrackHeader (ViewState& v, te::AudioTrack& t) : track (&t), view (v)
 {
     setInterceptsMouseClicks (true, true);
-    for (auto* b : { &mute, &solo, &autoBtn, &arm, &mon, &channels })
+    for (auto* b : { &mute, &solo, &autoBtn, &arm, &mon, &channels, &chainBtn })
         addAndMakeVisible (b);
+    chainBtn.iconSize = 12.0f; chainBtn.iconStroke = 2.0f;
+    chainBtn.onClick = [this] { if (onOpenChain) onOpenChain (*track); };
     autoBtn.iconSize = 12.0f; autoBtn.iconStroke = 2.4f;
     mon.iconSize = 11.0f; mon.iconStroke = 2.4f;
     mute.setTooltip ("Mute (M)");
@@ -57,8 +59,7 @@ TrackHeader::TrackHeader (ViewState& v, te::AudioTrack& t) : track (&t), view (v
 
     for (auto* w : { &vol, &pan })
         addAndMakeVisible (w);
-    vol.slider.setRange (-60.0, 6.0, 0.01);
-    vol.slider.setDoubleClickReturnValue (true, 0.0);
+    Faders::setVolumeRange (vol.slider);
     vol.setTooltip ("Volume");
     pan.slider.setRange (-1.0, 1.0, 0.01);
     pan.slider.setDoubleClickReturnValue (true, 0.0);
@@ -66,7 +67,7 @@ TrackHeader::TrackHeader (ViewState& v, te::AudioTrack& t) : track (&t), view (v
     pan.slider.onDragStart = [this] { view.session.mark ("Pan"); };
     vol.slider.onValueChange = [this]
     {
-        if (auto* vp = track->getVolumePlugin()) vp->setVolumeDb ((float) vol.slider.getValue());
+        view.session.setVolumeDb (track.get(), (float) vol.slider.getValue());
         if (vol.slider.isMouseButtonDown() && onVolumeTip)
         {
             // the design puts it just past the end of the volume bar
@@ -135,13 +136,18 @@ void TrackHeader::refresh (int n)
     arm.setVisible (! fx && ! compact());
     mon.setVisible (! fx && ! compact());
     channels.setVisible (! fx && ! compact());       // audio and instrument tracks
+    chainBtn.setVisible (! compact());
+    {
+        const int n = Session::userPlugins (*track).size();
+        chainBtn.setTooltip ("Open its chain" + (n == 0 ? juce::String (" (no plugins yet)") : " (" + juce::String (n) + (n == 1 ? " plugin)" : " plugins)")));
+    }
     pan.setVisible (! fx && ! compact());
     if (! name.isBeingEdited())
         name.setText (track->getName(), juce::dontSendNotification);
     name.setTooltip ("Double-click to rename");
     if (auto* vp = track->getVolumePlugin())
     {
-        if (! vol.slider.isMouseButtonDown()) vol.slider.setValue (vp->getVolumeDb(), juce::dontSendNotification);
+        if (! vol.slider.isMouseButtonDown()) vol.slider.setValue (view.session.volumeDb (track.get()), juce::dontSendNotification);
         if (! pan.slider.isMouseButtonDown()) pan.slider.setValue (vp->getPan(), juce::dontSendNotification);
     }
     pan.setTag (Fmt::pan (pan.slider.getValue()));
@@ -168,7 +174,7 @@ void TrackHeader::refresh (int n)
         autoShape.setTooltip (juce::String (shape == ViewState::Shape::smooth ? "Smooth curves" : shape == ViewState::Shape::steps ? "Steps" : "Straight lines")
                               + " (click to change)");
         autoShape.repaint();
-        autoValue = current != nullptr ? current->getCurrentValueAsString() : juce::String();
+        autoValue = current != nullptr ? Session::valueText (*current, current->getCurrentValue()) : juce::String();
     }
     resized();
     repaint();
@@ -179,13 +185,13 @@ void TrackHeader::tick()
     // the faders and the automation value follow the automation while playing
     if (auto* vp = track->getVolumePlugin())
     {
-        auto v = vp->getVolumeDb(), p = vp->getPan();
+        auto v = view.session.volumeDb (track.get()), p = vp->getPan();
         if (std::abs (v - shownVol) > 0.01f && ! vol.slider.isMouseButtonDown()) { shownVol = v; vol.slider.setValue (v, juce::dontSendNotification); }
         if (std::abs (p - shownPan) > 0.001f && ! pan.slider.isMouseButtonDown()) { shownPan = p; pan.slider.setValue (p, juce::dontSendNotification); pan.setTag (Fmt::pan (p)); }
     }
     if (view.showsAuto (*track))
         if (auto* p = view.autoParamOf (*track))
-            if (auto s = p->getCurrentValueAsString(); s != autoValue)
+            if (auto s = Session::valueText (*p, p->getCurrentValue()); s != autoValue)
             {
                 autoValue = s;
                 repaint (getLocalBounds().withTrimmedTop (view.heightOf (*track)));
@@ -218,7 +224,13 @@ void TrackHeader::resized()
     r2.removeFromLeft (34 + 4);
     arm.setBounds (centred (r2.removeFromLeft (22), 22, 20)); r2.removeFromLeft (4);
     mon.setBounds (centred (r2.removeFromLeft (22), 22, 20)); r2.removeFromLeft (4);
-    channels.setBounds (centred (r2.removeFromLeft (22), 22, 20));
+    if (Session::kindOf (*track) == TrackKind::fx)
+        chainBtn.setBounds (centred (r2.removeFromLeft (22), 22, 20));       // FX tracks: where arm would be
+    else
+    {
+        channels.setBounds (centred (r2.removeFromLeft (22), 22, 20)); r2.removeFromLeft (4);
+        chainBtn.setBounds (centred (r2.removeFromLeft (22), 22, 20));
+    }
     pan.setBounds (centred (r2.removeFromRight (124), 124, 20));
 
     if (view.showsAuto (*track))
@@ -355,16 +367,14 @@ void TrackHeaders::rebuild()
                 bubble.repaint();
             };
             h->onVolumeTipEnd = [this] { bubble.setVisible (false); };
+            h->onOpenChain = [this] (te::AudioTrack& tr) { if (onOpenChain) onOpenChain (tr); };
             addAndMakeVisible (h);
         }
         next.add (h);
     }
-    const bool wasEmpty = headers.isEmpty();
     headers.clear();
     headers.swapWith (next);
     layout();
-    if (wasEmpty != headers.isEmpty())
-        repaint();                                   // the empty-project hint comes or goes
     for (int i = 0; i < headers.size(); ++i)
         headers[i]->refresh (i + 1);
 }
@@ -389,18 +399,6 @@ void TrackHeaders::layout()
 void TrackHeaders::paint (juce::Graphics& g)
 {
     g.fillAll (rail);
-    if (headers.isEmpty())
-    {
-        // an empty project: how to start
-        juce::Rectangle<int> r (24, capH + 28, getWidth() - 48, 64);
-        g.setColour (Theme::soft);
-        g.setFont (Theme::font (13.0f, 600));
-        g.drawText ("No tracks yet", r.removeFromTop (20), juce::Justification::centredLeft, false);
-        g.setColour (Theme::dim);
-        g.setFont (Theme::font (12.0f));
-        g.drawFittedText ("Click here (or right-click) to add a track. You can also drop an audio file or an instrument here.",
-                          r.removeFromTop (40), juce::Justification::topLeft, 3, 1.0f);
-    }
 }
 
 void TrackHeaders::paintOverChildren (juce::Graphics& g)
