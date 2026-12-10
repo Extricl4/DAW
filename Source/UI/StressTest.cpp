@@ -447,8 +447,22 @@ private:
         {
             what = "transport";
             auto& tc = s.transport();
-            switch (rng.nextInt (6))
+            switch (rng.nextInt (9))
             {
+                case 6: case 7: case 8:
+                {
+                    // the channels button, monitoring and the input, on any audio or instrument track
+                    auto* t = rng.nextBool() ? trackOf (TrackKind::audio) : trackOf (TrackKind::instrument);
+                    if (t == nullptr) break;
+                    if (rng.nextInt (3) == 0) { s.setStereo (*t, ! s.isStereo (*t)); counts["mono/stereo"]++; }
+                    else if (rng.nextBool())  { s.setMonitoring (*t, ! s.isMonitoring (*t)); counts["monitor"]++; }
+                    else if (Session::kindOf (*t) == TrackKind::audio)
+                    {
+                        s.setInputChoice (*t, rng.nextInt (juce::jmax (1, s.inputChoices (*t).size() + 1)) - 1);
+                        counts["input"]++;
+                    }
+                    break;
+                }
                 case 0: mc.togglePlay(); break;
                 case 1: tc.setPosition (anyTime()); break;
                 case 2: tc.looping = ! tc.looping.get(); tc.setLoopRange ({ anyTime(), te::TimeDuration::fromSeconds (1.0 + rng.nextDouble() * 4.0) }); break;

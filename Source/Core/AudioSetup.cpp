@@ -203,6 +203,28 @@ juce::String AudioSetup::retry()
     return err;
 }
 
+bool AudioSetup::running() const
+{
+    auto* dev = adm.getCurrentAudioDevice();
+    if (dev == nullptr || ! dev->isOpen() || ! dev->isPlaying())
+        return false;
+    const auto now = juce::Time::getMillisecondCounter();
+    const double st = engine.getDeviceManager().getCurrentStreamTime();
+    if (st != lastStream)
+    {
+        lastStream = st;
+        lastMove = now;
+        return true;
+    }
+    return now - lastMove < 1500;
+}
+
+juce::String AudioSetup::deviceName() const
+{
+    auto* dev = adm.getCurrentAudioDevice();
+    return dev != nullptr ? dev->getName() : juce::String();
+}
+
 int AudioSetup::dropouts() const
 {
     auto* d = adm.getCurrentAudioDevice();

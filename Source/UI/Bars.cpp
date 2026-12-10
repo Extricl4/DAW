@@ -142,6 +142,7 @@ void TopBar::paint (juce::Graphics& g)
         paintGroup (g, *grp);
     for (auto x : seps)
         paintSep (g, { x, 0, 1, getHeight() });
+    Theme::drawGem (g, gem.toFloat());               // the Obsidian logo, before File
     g.setColour (Theme::line);
     g.fillRect (0, getHeight() - 1, getWidth(), 1);
 }
@@ -156,6 +157,8 @@ void TopBar::resized()
     auto put = [&] (juce::Component& c, int w, int h, int gapAfter) { c.setBounds (x, cy - h / 2, w, h); x += w + gapAfter; };
     auto sep = [&] { x += 4; seps.push_back (x); x += 1 + 4 + 6; };
 
+    gem = { x + 2, cy - 10, 19, 20 };
+    x += 2 + 19 + 10;
     put (file, juce::GlyphArrangement::getStringWidthInt (Theme::font (13.0f, 500), "File") + 20, 30, 2);
     put (settings, juce::GlyphArrangement::getStringWidthInt (Theme::font (13.0f, 500), "Settings") + 20, 30, 6);
     sep();
@@ -281,6 +284,21 @@ void BottomBar::timerCallback()
     refresh();
     auto c = view.session.engine.getDeviceManager().getCpuUsage() * 100.0f;
     if (std::abs (c - cpu) > 0.1f) { cpu = c; repaint (cpuArea); }
+    const bool none = view.session.audio != nullptr && ! view.session.audio->running();
+    if (none != noAudio)
+    {
+        noAudio = none;
+        if (noAudio)
+        {
+            auto name = view.session.audio->deviceName();
+            setTooltip ((name.isEmpty() ? juce::String ("No audio device is open.") : name + " isn't running (no sound is flowing).")
+                        + (view.session.audio->problem.isNotEmpty() ? "\n" + view.session.audio->problem : juce::String())
+                        + "\nClick to try again or choose one in Settings > Audio.");
+        }
+        else
+            setTooltip ({});
+        repaint (cpuArea);
+    }
 }
 
 void BottomBar::paint (juce::Graphics& g)
@@ -295,6 +313,23 @@ void BottomBar::paint (juce::Graphics& g)
     g.setColour (Theme::dim);
     g.setFont (Theme::font (12.0f));
     g.drawText ("BPM", bpmLabel, juce::Justification::centredLeft, false);
+
+    if (noAudio)
+    {
+        // no sound is flowing: say so where the CPU meter is (click it to fix)
+        auto r = cpuArea.toFloat();
+        auto chip = r.withLeft (r.getRight() - 120.0f).reduced (0.0f, 0.5f);
+        g.setColour (Theme::rec.withAlpha (0.14f));
+        g.fillRoundedRectangle (chip, 5.0f);
+        g.setColour (Theme::rec.withAlpha (0.55f));
+        g.drawRoundedRectangle (chip.reduced (0.5f), 5.0f, 1.0f);
+        g.setColour (Theme::rec);
+        g.fillEllipse (chip.getX() + 10.0f, chip.getCentreY() - 3.5f, 7.0f, 7.0f);
+        g.setColour (Theme::text);
+        g.setFont (Theme::font (12.0f, 600));
+        g.drawText ("No audio", chip.withTrimmedLeft (24.0f), juce::Justification::centredLeft, false);
+        return;
+    }
 
     // CPU: a 90 px bar, light; amber when busy, red when it can't keep up
     auto r = cpuArea;
@@ -311,6 +346,17 @@ void BottomBar::paint (juce::Graphics& g)
     g.setColour (Theme::soft);
     g.setFont (Theme::mono (11.0f, 500));
     g.drawText (juce::String (cpu, 1) + "%", r, juce::Justification::centredRight, false);
+}
+
+void BottomBar::mouseUp (const juce::MouseEvent& e)
+{
+    if (noAudio && cpuArea.contains (e.getPosition()) && onNoAudio)
+        onNoAudio();
+}
+
+void BottomBar::mouseMove (const juce::MouseEvent& e)
+{
+    setMouseCursor (noAudio && cpuArea.contains (e.getPosition()) ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
 }
 
 void BottomBar::resized()

@@ -23,6 +23,7 @@ public:
     void showInstruments (bool);
 
     std::function<void (const juce::String& key)> onAdd;              // "ext:<identifier>"
+    std::function<void()> onScan;                                     // "Scan for plugins" (shown while there are none)
     static juce::Array<juce::PluginDescription> instrumentList (te::Engine&);
     static bool isBuiltIn (const juce::String& key)       { return key.startsWith ("builtin:"); }   // only the tests use these
 
@@ -34,6 +35,8 @@ private:
     bool instruments = false;
     DButton fxTab { DButton::Kind::seg, "Effects" }, instTab { DButton::Kind::seg, "Instruments" };
     juce::TextEditor search;
+    DButton scanBtn { DButton::Kind::btn, "Scan for plugins" };
+    int knownTotal = 0;
     std::unique_ptr<List> list;
     juce::Viewport scroller;
     std::vector<Group> groups;
@@ -41,4 +44,5 @@ private:
 
     void refill();
     void changeListenerCallback (juce::ChangeBroadcaster*) override { refill(); }
+    void showScanState();
 };

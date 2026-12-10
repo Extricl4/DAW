@@ -11,7 +11,9 @@ enum class TrackKind { audio, instrument, fx };
 // Everything about the open project: loading/saving, tracks, clips, inputs, plugins, tempo.
 // The UI talks to the engine through this class so the rules live in one place.
 class Session : public juce::ChangeBroadcaster,
-                private juce::Timer
+                private juce::Timer,
+                private juce::ChangeListener,
+                private juce::AsyncUpdater
 {
 public:
     Session (te::Engine&, juce::PropertiesFile& appSettings);
@@ -59,8 +61,17 @@ public:
     juce::StringArray inputNames (TrackKind) const;
     int inputIndex (te::AudioTrack&) const;          // -1 = none
     void setInput (te::AudioTrack&, int index);
-    bool isStereoInput (te::AudioTrack&) const;      // audio tracks: is its input a stereo pair (Input 1 + 2)?
-    void setStereoInput (te::AudioTrack&, bool);     // the "ch" button: pairs (or splits) the track's input channels
+    // mono / stereo (the channels button on audio and instrument tracks). Mono: the sound is summed to one channel
+    // (an audio track also records from one input); stereo: left as it is (an audio track records from a pair).
+    bool isStereo (te::AudioTrack&) const;
+    void setStereo (te::AudioTrack&, bool);
+    bool isStereoInput (te::AudioTrack& t) const    { return isStereo (t); }
+    void setStereoInput (te::AudioTrack& t, bool b) { setStereo (t, b); }
+    // an audio track's input, as the interface's channels: "Input 1"... (mono) or "Input 1 + 2"... (stereo)
+    juce::StringArray inputChoices (te::AudioTrack&) const;
+    int inputChoice (te::AudioTrack&) const;         // -1 = none
+    void setInputChoice (te::AudioTrack&, int);
+    void applyInputs();                              // pairs the channels stereo tracks use; puts each track on its input
     bool isArmed (te::AudioTrack&) const;
     te::InputDevice* armedInput (te::AudioTrack&) const;   // the input it records from, when armed
     void setArmed (te::AudioTrack&, bool);
@@ -142,6 +153,13 @@ private:
     void adopt (std::unique_ptr<te::Edit>, const juce::File&);
     te::Plugin::Ptr insert (te::AudioTrack&, te::Plugin::Ptr, int index);
     te::InputDeviceInstance* instanceOn (te::AudioTrack&) const;
+    bool applyingInputs = false;
+    void applyMonoPlugin (te::AudioTrack&);
+    int numInputChannels() const;
+    juce::String channelName (int) const;
+    int inputChannelOf (te::AudioTrack&) const;
+    void changeListenerCallback (juce::ChangeBroadcaster*) override;
+    void handleAsyncUpdate() override;
     juce::Array<te::InputDeviceInstance*> instances (TrackKind) const;
     void timerCallback() override;                   // autosave to a backup file
 

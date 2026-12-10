@@ -1,4 +1,5 @@
 #include "Browser.h"
+#include "Dialogs.h"
 
 namespace PluginKinds
 {
@@ -247,13 +248,27 @@ Browser::Browser (te::Engine& e) : engine (e), list (std::make_unique<List> (*th
     search.setIndents (8, 6);
     search.onTextChange = [this] { refill(); };
     search.onEscapeKey = [this] { search.clear(); refill(); unfocusAllComponents(); };
+    addChildComponent (scanBtn);
+    scanBtn.onClick = [this] { if (onScan) onScan(); };
     engine.getPluginManager().knownPluginList.addChangeListener (this);
+    Dialogs::pluginScanEvents().addChangeListener (this);
     showInstruments (false);
 }
 
 Browser::~Browser()
 {
+    Dialogs::pluginScanEvents().removeChangeListener (this);
     engine.getPluginManager().knownPluginList.removeChangeListener (this);
+}
+
+void Browser::showScanState()
+{
+    // with nothing found yet: a button to look (or how far the look has got)
+    auto st = Dialogs::pluginScanStatus();
+    scanBtn.setVisible (knownTotal == 0 && search.getText().trim().isEmpty());
+    scanBtn.setEnabled (! st.running);
+    scanBtn.text = st.running ? juce::String::fromUTF8 ("Scanning\xe2\x80\xa6 ") + juce::String (st.percent) + "%" : juce::String ("Scan for plugins");
+    scanBtn.repaint();
 }
 
 juce::Array<juce::PluginDescription> Browser::instrumentList (te::Engine& e)
@@ -272,6 +287,7 @@ void Browser::showInstruments (bool b)
     fxTab.setPressed (! b);
     instTab.setPressed (b);
     search.setTextToShowWhenEmpty (b ? "Search instruments" : "Search effects", Theme::faint);
+    search.repaint();
     refill();
 }
 
@@ -297,9 +313,13 @@ void Browser::refill()
     for (auto& g : groups)
         std::sort (g.items.begin(), g.items.end(), [] (auto& a, auto& b) { return a.name.compareNatural (b.name) < 0; });
 
-    list->emptyText = total == 0 ? juce::String (instruments ? "No VST3 instruments found yet. Scan for them in Settings > Plugins."
-                                                             : "No VST3 effects found yet. Scan for them in Settings > Plugins.")
+    knownTotal = total;
+    list->emptyText = total == 0 ? juce::String (instruments ? "No VST3 instruments found yet."
+                                                             : "No VST3 effects found yet.")
+                                       + (Dialogs::pluginScanStatus().running ? "\n" + Dialogs::pluginScanStatus().now
+                                                                              : juce::String (" Your plugin folders are set in Settings > Plugins."))
                                  : juce::String ("Nothing matches.");
+    showScanState();
     resized();
     list->repaint();
 }
@@ -333,6 +353,7 @@ void Browser::resized()
     instTab.setBounds (seg);
     search.setBounds (r.removeFromTop (8 + 28 + 4).withTrimmedTop (8).withTrimmedBottom (4).reduced (8, 0));
     scroller.setBounds (r);
+    scanBtn.setBounds (r.getX() + 14, r.getY() + 64, juce::jmin (150, r.getWidth() - 28), 28);
     const int w = r.getWidth() - (scroller.isVerticalScrollBarShown() ? 0 : 0);
     list->setSize (w, juce::jmax (r.getHeight(), list->layout (w)));
 }

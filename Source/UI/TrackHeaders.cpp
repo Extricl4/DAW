@@ -134,7 +134,7 @@ void TrackHeader::refresh (int n)
     channels.setTooltip (channels.stereo ? "Stereo (click for mono)" : "Mono (click for stereo)");
     arm.setVisible (! fx && ! compact());
     mon.setVisible (! fx && ! compact());
-    channels.setVisible (kind == TrackKind::audio && ! compact());
+    channels.setVisible (! fx && ! compact());       // audio and instrument tracks
     pan.setVisible (! fx && ! compact());
     if (! name.isBeingEdited())
         name.setText (track->getName(), juce::dontSendNotification);
@@ -359,9 +359,12 @@ void TrackHeaders::rebuild()
         }
         next.add (h);
     }
+    const bool wasEmpty = headers.isEmpty();
     headers.clear();
     headers.swapWith (next);
     layout();
+    if (wasEmpty != headers.isEmpty())
+        repaint();                                   // the empty-project hint comes or goes
     for (int i = 0; i < headers.size(); ++i)
         headers[i]->refresh (i + 1);
 }
@@ -386,6 +389,18 @@ void TrackHeaders::layout()
 void TrackHeaders::paint (juce::Graphics& g)
 {
     g.fillAll (rail);
+    if (headers.isEmpty())
+    {
+        // an empty project: how to start
+        juce::Rectangle<int> r (24, capH + 28, getWidth() - 48, 64);
+        g.setColour (Theme::soft);
+        g.setFont (Theme::font (13.0f, 600));
+        g.drawText ("No tracks yet", r.removeFromTop (20), juce::Justification::centredLeft, false);
+        g.setColour (Theme::dim);
+        g.setFont (Theme::font (12.0f));
+        g.drawFittedText ("Click here (or right-click) to add a track. You can also drop an audio file or an instrument here.",
+                          r.removeFromTop (40), juce::Justification::topLeft, 3, 1.0f);
+    }
 }
 
 void TrackHeaders::paintOverChildren (juce::Graphics& g)
@@ -423,7 +438,8 @@ void TrackHeaders::Bubble::paint (juce::Graphics& g)
 
 void TrackHeaders::mouseDown (const juce::MouseEvent& e)
 {
-    if (e.mods.isPopupMenu() && onMenu && e.y > capH)
+    // right-click below the tracks: Add track (with no tracks yet, any click does it)
+    if (onMenu && e.y > capH && (e.mods.isPopupMenu() || headers.isEmpty()))
         onMenu (e, nullptr);
 }
 

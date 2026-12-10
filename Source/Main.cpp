@@ -2,6 +2,7 @@
 #include "UI/PluginWindows.h"
 #include "UI/Dialogs.h"
 #include "Core/AudioSetup.h"
+#include "Core/MonoPlugin.h"
 
 int runSelfTest (te::Engine&, juce::PropertiesFile&);
 void startStressTest (MainComponent&, Session&, const juce::String& commandLine);
@@ -89,6 +90,10 @@ public:
     }
     bool autoInitialiseDeviceManager() override            { return true; }
 
+    // A few audio threads are plenty for a home studio, and each extra one costs CPU at every block, even when
+    // stopped (the engine keeps running for meters and monitoring). The engine's default is one per core: 32 on an i9.
+    int getNumberOfCPUsToUseForAudio() override            { return juce::jlimit (1, 5, juce::SystemStats::getNumPhysicalCpus() - 1); }
+
     // safe start: plugins stay in the project (their settings are kept) but aren't loaded
     bool loadPlugins = true;
     bool shouldLoadPlugin (te::ExternalPlugin& p) override  { return loadPlugins && p.edit.shouldLoadPlugins(); }
@@ -99,7 +104,14 @@ class App : public juce::JUCEApplication
 public:
     const juce::String getApplicationName() override       { return APP_NAME; }
     const juce::String getApplicationVersion() override    { return "0.1.0"; }
-    bool moreThanOneInstanceAllowed() override             { return false; }
+    // One window at a time, except for the plugin scanner: that is this app started again in the background
+    // (one plugin per run, so a broken plugin can't crash the app). Refusing it made every scan find nothing.
+    bool moreThanOneInstanceAllowed() override
+    {
+        if (juce::SystemStats::getEnvironmentVariable ("OBSIDIAN_TEST_NO_SCAN_HELPER", {}).isNotEmpty())
+            return false;                                                    // tests: act like builds up to 7 (the helper can't start)
+        return getCommandLineParameters().contains ("--PluginScan:");      // the engine's scanner (PluginScanHelpers::commandLineUID)
+    }
 
     void initialise (const juce::String& commandLine) override
     {
@@ -137,6 +149,14 @@ public:
         auto eb = std::make_unique<AppEngineBehaviour>();
         auto* behaviour = eb.get();
         engine = std::make_unique<te::Engine> (APP_NAME, std::move (ui), std::move (eb));
+        engine->getPluginManager().createBuiltInType<MonoPlugin>();    // the tracks' mono switch
+        if (! props->getBoolValue ("scanFixed", false))
+        {
+            // builds up to 7 stopped the plugin scanner's helper, so every plugin scanned then was marked as failed
+            engine->getPluginManager().knownPluginList.clearBlacklistedFiles();
+            props->getFile().getSiblingFile ("PluginScanCrashes.txt").deleteFile();
+            props->setValue ("scanFixed", true);
+        }
         te::setDefaultPanLaw (te::PanLaw3dBCenter);                // constant power: a sound keeps its loudness when panned
 
         // Inputs as single channels (Input 1, Input 2...) at 24-bit (or 32-bit float) - kept that way after device changes.
@@ -147,6 +167,18 @@ public:
         {
             setApplicationReturnValue (runSelfTest (*engine, *props));
             quit();
+            return;
+        }
+
+        // The build machine's plugin-scan test: scan one folder (with the same scanner as Settings > Plugins), report, quit.
+        if (commandLine.contains ("--scantest="))
+        {
+            auto folder = commandLine.fromFirstOccurrenceOf ("--scantest=", false, false).upToFirstOccurrenceOf (" --", false, false).trim().unquoted();
+            props->setValue ("pluginFolders", juce::File::getCurrentWorkingDirectory().getChildFile (folder).getFullPathName());
+            engine->getPluginManager().knownPluginList.clear();
+            engine->getPluginManager().knownPluginList.clearBlacklistedFiles();
+            Dialogs::scanPlugins (*engine, *props);
+            scanTest = std::make_unique<ScanTest> (*engine, *props, [this] (int code) { setApplicationReturnValue (code); quit(); });
             return;
         }
 
@@ -180,6 +212,11 @@ public:
         else if (commandLine.contains ("--stress") || commandLine.contains ("--bench") || commandLine.contains ("--uitest"))
         {
             session->newProject();
+            if (! commandLine.contains ("--stress"))
+            {
+                session->addTrack (TrackKind::audio);        // the UI test and the bench start from one audio track
+                session->edit().getUndoManager().clearUndoHistory();
+            }
         }
         else
         {
@@ -234,6 +271,18 @@ public:
         if (commandLine.contains ("--stress") && window->main != nullptr)
             startStressTest (*window->main, *session, commandLine);
 
+        // the first start with no plugins known: look for them by itself (once; Settings > Plugins can do it again)
+        const bool testing = commandLine.contains ("--uitest") || commandLine.contains ("--stress") || commandLine.contains ("--bench") || commandLine.contains ("--demo");
+        if (! testing && ! props->getBoolValue ("autoScanned", false))
+        {
+            bool any = false;
+            for (auto& d : engine->getPluginManager().knownPluginList.getTypes())
+                if (d.pluginFormatName == "VST3") { any = true; break; }
+            props->setValue ("autoScanned", true);
+            if (! any)
+                juce::Timer::callAfterDelay (1500, [this] { if (engine != nullptr && props != nullptr) Dialogs::scanPlugins (*engine, *props); });
+        }
+
         // it started: a later crash isn't a start-up problem (that's handled by the backup instead)
         juce::Timer::callAfterDelay (15000, [] { runningFlag.deleteFile(); });
     }
@@ -242,6 +291,8 @@ public:
     {
         runningFlag.deleteFile();
         if (session != nullptr) session->autosaveFile().deleteFile();   // closed properly: the backup isn't needed
+        scanTest.reset();
+        if (engine != nullptr) Dialogs::stopPluginScan (*engine);
         window.reset();
         session.reset();
         audio.reset();
@@ -279,6 +330,38 @@ private:
     Theme::LookAndFeel startupLook;                // for the questions asked before the window opens
     std::unique_ptr<juce::PropertiesFile> props;
     std::unique_ptr<te::Engine> engine;
+
+    // --scantest: waits for the scan, then says what it found
+    struct ScanTest : juce::Timer
+    {
+        ScanTest (te::Engine& e, juce::PropertiesFile& p, std::function<void (int)> f) : engine (e), props (p), done (std::move (f)) { startTimer (250); }
+        void timerCallback() override
+        {
+            const bool timedOut = juce::Time::getMillisecondCounter() - started > 240000;
+            if (Dialogs::pluginScanStatus().running && ! timedOut)
+                return;
+            stopTimer();
+            juce::String report;
+            report << "PLUGIN SCAN TEST (" << props.getValue ("pluginFolders") << ")\n";
+            bool found = false;
+            for (auto& d : engine.getPluginManager().knownPluginList.getTypes())
+            {
+                report << "  found: " << d.name << " (" << d.pluginFormatName << ", " << (d.isInstrument ? "instrument" : "effect") << ") " << d.fileOrIdentifier << "\n";
+                if (d.name == "Obsidian Test Gain" && d.pluginFormatName == "VST3" && ! d.isInstrument) found = true;
+            }
+            for (auto& f : engine.getPluginManager().knownPluginList.getBlacklistedFiles())
+                report << "  FAILED: " << f << "\n";
+            report << (timedOut ? "TIMED OUT\n" : "") << (found ? "PASS  the test plugin was found\n" : "FAIL  the test plugin wasn't found\n");
+            std::cout << report << std::flush;
+            juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("ObsidianDAW-scantest.txt").replaceWithText (report);
+            done (found ? 0 : 1);
+        }
+        te::Engine& engine;
+        juce::PropertiesFile& props;
+        std::function<void (int)> done;
+        const juce::uint32 started = juce::Time::getMillisecondCounter();
+    };
+    std::unique_ptr<ScanTest> scanTest;
     std::unique_ptr<AudioSetup> audio;
     std::unique_ptr<Session> session;
     std::unique_ptr<MainWindow> window;

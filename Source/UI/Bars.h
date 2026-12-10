@@ -38,14 +38,14 @@ private:
             panelTracks { DButton::Kind::ibPanel, "left" }, panelBottom { DButton::Kind::ibPanel, "bottom" }, panelBrowser { DButton::Kind::ibPanel, "right" };
     juce::ComboBox grid;
     PositionDisplay position { view };
-    juce::Rectangle<int> toolGrp, snapGrp, loopGrp;
+    juce::Rectangle<int> toolGrp, snapGrp, loopGrp, gem;
     std::vector<int> seps;
     void changeListenerCallback (juce::ChangeBroadcaster*) override { refresh(); }
     void timerCallback() override;                // undo / redo: greyed when there's nothing
 };
 
 // The bottom bar (.foot): the panel tabs at the left, the transport and tempo in the middle, CPU at the right.
-class BottomBar : public juce::Component, private juce::Timer
+class BottomBar : public juce::Component, public juce::SettableTooltipClient, private juce::Timer
 {
 public:
     explicit BottomBar (ViewState&);
@@ -56,12 +56,16 @@ public:
 
     std::function<void (int)> onTab;              // 0 mixer, 1 chain, 2 piano roll, 3 editor
     std::function<void()> onPlay, onRecord;
+    std::function<void()> onNoAudio;              // the "No audio" sign was clicked
+    void mouseUp (const juce::MouseEvent&) override;
+    void mouseMove (const juce::MouseEvent&) override;
 private:
     ViewState& view;
     DButton tabs[4] { { DButton::Kind::ftab, "Mixer" }, { DButton::Kind::ftab, "Chain" }, { DButton::Kind::ftab, "Piano roll" }, { DButton::Kind::ftab, "Editor" } };
     DButton play { DButton::Kind::tpPlay }, record { DButton::Kind::tpRec }, click { DButton::Kind::met, {}, Theme::Icons::metro };
     juce::TextEditor bpm, sig;
     float cpu = 0;
+    bool noAudio = false;                         // no sound is flowing: the CPU meter becomes a "No audio" sign
     juce::Rectangle<int> cpuArea, transportGrp, metroGrp, bpmLabel;
     std::vector<int> seps;
     int tab = 0;

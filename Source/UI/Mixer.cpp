@@ -72,7 +72,7 @@ MixerStrip::MixerStrip (ViewState& v, te::AudioTrack* t) : track (t), view (v)
             arm.onClick  = [this] { view.session.setArmed (*track, ! view.session.isArmed (*track)); refresh(); };
             mon.onClick  = [this] { view.session.setMonitoring (*track, ! view.session.isMonitoring (*track)); refresh(); };
         }
-        if (kind == TrackKind::audio)
+        if (kind != TrackKind::fx)
         {
             addAndMakeVisible (channels);
             channels.onClick = [this] { view.session.setStereoInput (*track, ! view.session.isStereoInput (*track)); refresh(); };
@@ -133,7 +133,7 @@ void MixerStrip::refresh()
             send.setPressed (! to.isEmpty());
             send.setTooltip (to.isEmpty() ? juce::String ("Send to an FX track") : "Sends to " + to.joinIntoString (", "));
         }
-        if (kind == TrackKind::audio)
+        if (kind != TrackKind::fx)
         {
             const bool st = view.session.isStereoInput (*track);
             channels.stereo = st;
@@ -621,8 +621,8 @@ public:
         else if (Session::kindOf (*track) == TrackKind::fx) inPill.text = "Sends";
         else if (! isInst)
         {
-            auto i = s.inputIndex (*track);
-            auto names = s.inputNames (TrackKind::audio);
+            auto i = s.inputChoice (*track);
+            auto names = s.inputChoices (*track);
             inPill.text = i >= 0 && i < names.size() ? names[i] : juce::String ("No input");
             inPill.setTooltip ("The input this track records from. Click to change it");
             inPill.onClick = [this, id = track->itemID, &s]
@@ -631,8 +631,8 @@ public:
                 if (t == nullptr) return;
                 juce::PopupMenu m;
                 m.addSectionHeader ("Input for " + t->getName());
-                auto names2 = s.inputNames (TrackKind::audio);
-                auto cur = s.inputIndex (*t);
+                auto names2 = s.inputChoices (*t);
+                auto cur = s.inputChoice (*t);
                 DButton::addItem (m, 1, "None", nullptr, true, {}, cur < 0 ? juce::String::fromUTF8 ("\xe2\x9c\x93") : juce::String());
                 for (int k = 0; k < names2.size(); ++k)
                     DButton::addItem (m, 2 + k, names2[k], nullptr, true, {}, k == cur ? juce::String::fromUTF8 ("\xe2\x9c\x93") : juce::String());
@@ -643,7 +643,7 @@ public:
                     if (auto* tr = dynamic_cast<te::AudioTrack*> (te::findTrackForID (s.edit(), id)))
                     {
                         s.mark ("Input");
-                        s.setInput (*tr, r - 2);
+                        s.setInputChoice (*tr, r - 2);
                     }
                 });
             };

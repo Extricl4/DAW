@@ -53,6 +53,9 @@ private:
 
     bool showBrowser = true, showBottom = true, showTracks = true, askingToDiscard = false, wasRecording = false;
     int dropoutsAtRecordStart = -1;
+    juce::uint32 checkSoundAt = 0;                  // a moment after Play: is sound flowing? (0 = nothing to check)
+    bool wasActive = true, noSoundShown = false;
+    juce::uint32 lastAutoRetry = 0;
     int bottomTab = 0, bottomH = 300, splitStart = 0;
     juce::Rectangle<int> splitter;
     std::unique_ptr<juce::DocumentWindow> rollWindow;     // the piano roll when it is popped out
@@ -91,6 +94,8 @@ private:
     void addTrackMenu();
     void retryAudioDevice();
     void showAudioProblem();
+    bool startAudioIfNeeded();                      // before Play/Record: no sound running? try to start it (true = running)
+    void showNoSound();                             // Play was pressed but no sound comes out: why, and what to do
     void openProject();
     void chooseProjectToOpen();
     void saveProjectAs();

@@ -35,7 +35,7 @@ jobs:
       - name: Configure (downloads the engine, JUCE and the ASIO SDK)
         env:
           BUILD_NUMBER: ${{ github.run_number }}      # shown in Settings > Updates, compared with the newest release
-        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOBSIDIAN_TEST_PLUGIN=ON -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
 
       - name: Build
         run: cmake --build build --parallel
@@ -59,6 +59,15 @@ jobs:
             }
             throw "self-test failed (exit code $($p.ExitCode))"
           }
+
+      - name: Plugin scan test (finds a test VST3 with the same scanner as Settings > Plugins)
+        shell: pwsh
+        run: |
+          $exe = "build\ObsidianDAW_artefacts\Release\Obsidian DAW.exe"
+          $p = Start-Process -FilePath $exe -ArgumentList "--scantest=build\ObsidianTestGain_artefacts\Release\VST3" -PassThru
+          if (-not $p.WaitForExit(300000)) { Stop-Process -Id $p.Id -Force; throw "plugin scan test timed out" }
+          Get-Content "$env:TEMP\ObsidianDAW-scantest.txt" -ErrorAction SilentlyContinue
+          if ($p.ExitCode -ne 0) { throw "plugin scan test failed (exit code $($p.ExitCode))" }
 
       - name: UI test (dragging, cropping and splitting clips in the real window)
         shell: pwsh

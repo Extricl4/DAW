@@ -58,6 +58,22 @@ endif()
 add_subdirectory(${JUCE_DIR} juce_build)
 add_subdirectory(${TE_DIR}/modules tracktion_build)
 
+# ---------------------------------------------------------------- a test plugin (build machine only)
+# A tiny VST3 effect, so the build machine can check that plugin scanning finds plugins (--scantest).
+option(OBSIDIAN_TEST_PLUGIN "Also build a tiny VST3 effect to test plugin scanning with" OFF)
+if (OBSIDIAN_TEST_PLUGIN)
+    juce_add_plugin(ObsidianTestGain
+        COMPANY_NAME "Obsidian Test" PLUGIN_MANUFACTURER_CODE Obst PLUGIN_CODE Otg1
+        FORMATS VST3 PRODUCT_NAME "Obsidian Test Gain"
+        IS_SYNTH FALSE NEEDS_MIDI_INPUT FALSE NEEDS_MIDI_OUTPUT FALSE
+        VST3_CATEGORIES Fx Dynamics)
+    juce_generate_juce_header(ObsidianTestGain)
+    target_sources(ObsidianTestGain PRIVATE Tests/TestGain.cpp)
+    target_compile_definitions(ObsidianTestGain PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0
+                                                       JUCE_DISPLAY_SPLASH_SCREEN=0 JUCE_REPORT_APP_USAGE=0)
+    target_link_libraries(ObsidianTestGain PRIVATE juce::juce_audio_utils)
+endif()
+
 # ---------------------------------------------------------------- the app
 juce_add_gui_app(${APP_TARGET}
     PRODUCT_NAME "${APP_DISPLAY}"

@@ -686,6 +686,27 @@ namespace
     private:
         te::Engine& engine;
         juce::PropertiesFile& props;
+        JUCE_DECLARE_WEAK_REFERENCEABLE (PluginScan)
+
+        // One plugin file, looked at in this app (when the background helper can't run). The file is noted first,
+        // so if it takes the app down, the next scan skips it.
+        void scanHere (juce::AudioPluginFormat& format, const juce::String& file, const juce::File& pedal)
+        {
+            auto& list = engine.getPluginManager().knownPluginList;
+            if (list.getTypeForFile (file) != nullptr)
+                return;
+            auto crashed = juce::StringArray::fromLines (pedal.loadFileAsString());
+            if (crashed.contains (file))
+                return;
+            crashed.add (file);
+            pedal.replaceWithText (crashed.joinIntoString ("\n"), true, true);
+            juce::OwnedArray<juce::PluginDescription> found;
+            format.findAllTypesForFile (found, file);
+            for (auto* d : found)
+                list.addType (*d);
+            crashed.removeString (file);
+            pedal.replaceWithText (crashed.joinIntoString ("\n"), true, true);
+        }
 
         void run() override
         {
@@ -696,25 +717,77 @@ namespace
             int found = 0;
             if (vst3 != nullptr)
             {
-                auto before = pm.knownPluginList.getNumTypes();
+                auto& list = pm.knownPluginList;
+                auto before = list.getNumTypes();
+                // A plugin that failed once is skipped by every later scan: start each scan with a clean slate.
+                list.clearBlacklistedFiles();
                 auto pedal = props.getFile().getSiblingFile ("PluginScanCrashes.txt");
-                juce::PluginDirectoryScanner scanner (pm.knownPluginList, *vst3, folders (props), true, pedal, false);
+                pedal.deleteFile();
+                juce::PluginDirectoryScanner scanner (list, *vst3, folders (props), true, pedal, false);
                 juce::String name;
+                int failedInHelper = 0, okInHelper = 0;     // plugins the helper couldn't / could look at
+                bool inProcess = false;
                 for (;;)
                 {
                     if (threadShouldExit()) break;
                     auto next = scanner.getNextPluginFileThatWillBeScanned();
                     const int pct = juce::roundToInt (scanner.getProgress() * 100.0f);
-                    juce::MessageManager::callAsync ([this, pct, next]
+                    juce::MessageManager::callAsync ([safe = juce::WeakReference<PluginScan> (this), pct, next]
                     {
-                        if (onProgress) onProgress (pct, 100, juce::File::createFileWithoutCheckingPath (next).getFileNameWithoutExtension());
+                        if (safe != nullptr && safe->onProgress) safe->onProgress (pct, 100, juce::File::createFileWithoutCheckingPath (next).getFileNameWithoutExtension());
                     });
-                    if (! scanner.scanNextFile (true, name)) break;
+                    if (next.isEmpty()) break;
+
+                    if (inProcess)
+                    {
+                        // the background helper doesn't work on this computer: look inside the plugin here instead
+                        scanHere (*vst3, next, pedal);
+                        if (! scanner.skipNextFile()) break;
+                        continue;
+                    }
+
+                    const auto started = juce::Time::getMillisecondCounter();
+                    const bool more = scanner.scanNextFile (true, name);
+                    const bool failed = list.getBlacklistedFiles().contains (next);
+                    if (failed) ++failedInHelper; else ++okInHelper;
+                    if (failed && okInHelper == 0 && juce::Time::getMillisecondCounter() - started > 7000)
+                    {
+                        // The helper never answered (a plugin that crashes it fails at once; this waited for the helper's
+                        // time-out): it isn't starting on this computer (security software?). Give that plugin another
+                        // go here, and scan the rest the same way.
+                        inProcess = true;
+                        for (auto& f : list.getBlacklistedFiles())
+                        {
+                            list.removeFromBlacklist (f);
+                            scanHere (*vst3, f, pedal);
+                        }
+                    }
+                    if (! more) break;
                 }
-                found = juce::jmax (0, pm.knownPluginList.getNumTypes() - before);
+                found = juce::jmax (0, list.getNumTypes() - before);
             }
-            juce::MessageManager::callAsync ([this, found] { if (onDone) onDone (found); });
+            juce::MessageManager::callAsync ([safe = juce::WeakReference<PluginScan> (this), found] { if (safe != nullptr && safe->onDone) safe->onDone (found); });
         }
+    };
+
+    //==========================================================================
+    // One scan at a time for the whole app (Settings > Plugins and the browser both start it), in the background.
+    std::unique_ptr<PluginScan> theScan;
+    Dialogs::PluginScanStatus scanStatus;
+    juce::ChangeBroadcaster& scanEvents()
+    {
+        static juce::ChangeBroadcaster b;
+        return b;
+    }
+
+    // a ChangeListener that calls a function (for the settings page's scan row)
+    struct OnChange : juce::ChangeListener
+    {
+        OnChange (juce::ChangeBroadcaster& b, std::function<void()> f) : source (b), fn (std::move (f)) { source.addChangeListener (this); }
+        ~OnChange() override { source.removeChangeListener (this); }
+        void changeListenerCallback (juce::ChangeBroadcaster*) override { if (fn) fn(); }
+        juce::ChangeBroadcaster& source;
+        std::function<void()> fn;
     };
 
     //==========================================================================
@@ -742,7 +815,7 @@ namespace
         ~SettingsDialog() override
         {
             scroller.setViewedComponent (nullptr, false);
-            scan.reset();
+            scanWatch.reset();
         }
 
         void paint (juce::Graphics& g) override
@@ -778,7 +851,7 @@ namespace
         juce::OwnedArray<DButton> nav;
         juce::Viewport scroller;
         std::unique_ptr<juce::Component> page;
-        std::unique_ptr<PluginScan> scan;
+        std::unique_ptr<OnChange> scanWatch;
         int current = 0;
 
         int pageHeight() const
@@ -835,30 +908,30 @@ namespace
             auto* scanBtn = p->button ("New plugins", "Scan now", {}, "Finds plugins you installed since last time");
             auto* page = p.get();
             auto rowIndex = (int) p->rows.size() - 1;
-            scanBtn->onClick = [this, scanBtn, page, rowIndex]
+            auto show = [this, b = juce::Component::SafePointer<DButton> (scanBtn), pg = juce::Component::SafePointer<RowsPage> (page), rowIndex]
             {
-                if (scan != nullptr && scan->running()) return;
-                scan = std::make_unique<PluginScan> (session.engine, props);
-                scanBtn->setEnabled (false);
-                scan->onProgress = [scanBtn, page, rowIndex] (int done, int total, const juce::String& now)
+                if (b == nullptr || pg == nullptr) return;
+                auto st = Dialogs::pluginScanStatus();
+                b->setEnabled (! st.running);
+                b->text = st.running ? juce::String::fromUTF8 ("Scanning\xe2\x80\xa6 ") + juce::String (st.percent) + "%" : juce::String ("Scan now");
+                if (st.running)
+                    pg->rows[(size_t) rowIndex].help = st.now;
+                else if (st.lastFound >= 0)
                 {
-                    juce::ignoreUnused (total);
-                    scanBtn->text = juce::String::fromUTF8 ("Scanning\xe2\x80\xa6 ") + juce::String (done) + "%";
-                    page->rows[(size_t) rowIndex].help = now;
-                    page->resized();
-                    page->repaint();
-                };
-                scan->onDone = [scanBtn, page, rowIndex] (int found)
-                {
-                    scanBtn->text = "Scan now";
-                    scanBtn->setEnabled (true);
-                    page->rows[(size_t) rowIndex].help = found == 0 ? juce::String ("No new plugins found")
-                                                                    : juce::String (found) + (found == 1 ? " new plugin found" : " new plugins found");
-                    page->resized();
-                    page->repaint();
-                };
-                scan->start();
+                    int total = 0;
+                    for (auto& d : session.engine.getPluginManager().knownPluginList.getTypes())
+                        if (d.pluginFormatName == "VST3") ++total;
+                    pg->rows[(size_t) rowIndex].help = (st.lastFound == 0 ? juce::String ("No new plugins found")
+                                                                          : juce::String (st.lastFound) + (st.lastFound == 1 ? " new plugin found" : " new plugins found"))
+                                                       + " (" + juce::String (total) + " in all)";
+                }
+                b->repaint();
+                pg->resized();
+                pg->repaint();
             };
+            scanWatch = std::make_unique<OnChange> (scanEvents(), show);
+            scanBtn->onClick = [this] { Dialogs::scanPlugins (session.engine, props); };
+            show();
             p->toggle ("Keep the project safe if a plugin crashes", props.getBoolValue ("safeStart", true),
                        [this] (bool on) { props.setValue ("safeStart", on); },
                        "If the app closes while opening a project, it offers to open it with plugins off next time");
@@ -1492,6 +1565,49 @@ void showTempoEditor (Session& s, double beat, bool isNew, juce::Rectangle<int> 
     auto pop = std::make_unique<TempoPop> (s, beat, onDone);
     auto title = pop->titleText();
     Pop::show (std::move (pop), title, screenArea.getBottomLeft());
+}
+
+void scanPlugins (te::Engine& engine, juce::PropertiesFile& props)
+{
+    if (theScan != nullptr && theScan->running())
+        return;
+    theScan = std::make_unique<PluginScan> (engine, props);
+    scanStatus = { true, 0, {}, scanStatus.lastFound };
+    theScan->onProgress = [] (int done, int, const juce::String& now)
+    {
+        scanStatus.percent = done;
+        scanStatus.now = now;
+        scanEvents().sendChangeMessage();
+    };
+    theScan->onDone = [] (int found)
+    {
+        scanStatus.running = false;
+        scanStatus.percent = 100;
+        scanStatus.now = {};
+        scanStatus.lastFound = found;
+        scanEvents().sendChangeMessage();
+    };
+    theScan->start();
+    scanEvents().sendChangeMessage();
+}
+
+PluginScanStatus pluginScanStatus()
+{
+    return scanStatus;
+}
+
+juce::ChangeBroadcaster& pluginScanEvents()
+{
+    return scanEvents();
+}
+
+void stopPluginScan (te::Engine& engine)
+{
+    if (theScan != nullptr && theScan->running())
+        if (engine.getPluginManager().abortCurrentPluginScan)
+            engine.getPluginManager().abortCurrentPluginScan();       // don't wait for the plugin being looked at
+    theScan.reset();
+    scanStatus.running = false;
 }
 
 void applyEngineSettings (te::Engine& engine, juce::PropertiesFile& props)

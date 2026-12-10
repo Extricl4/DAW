@@ -1,4 +1,7 @@
 #include "Session.h"
+#include <map>
+#include <set>
+#include "MonoPlugin.h"
 #include "HitFinder.h"
 #include "WavePeaks.h"
 
@@ -6,16 +9,31 @@ static const juce::Identifier kindProp ("mydawKind");
 
 static std::atomic<Session*> currentSession { nullptr };
 
+// Mono / stereo and inputs, kept on each track (in the project): mono or stereo, the interface channel it records
+// from, and whether it monitors. The interface's channels are paired only where a stereo track needs them.
+static const juce::Identifier stereoProp ("obsStereo"), inputProp ("obsInput"), monitorProp ("obsMonitor");
+
+static int firstChannelOf (te::InputDeviceInstance* inst)
+{
+    if (inst != nullptr)
+        if (auto* w = dynamic_cast<te::WaveInputDevice*> (&inst->getInputDevice()); w != nullptr && ! w->getChannels().empty())
+            return (int) w->getChannels()[0].indexInDevice;
+    return -1;
+}
+
 Session::Session (te::Engine& e, juce::PropertiesFile& s)
     : engine (e), settings (s), hits (std::make_unique<HitFinder> (e)),
       peaks (std::make_unique<WavePeaks> (juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile (APP_NAME " waveforms")))
 {
     currentSession = this;
     startTimer (60 * 1000);
+    engine.getDeviceManager().addChangeListener (this);
 }
 
 Session::~Session()
 {
+    engine.getDeviceManager().removeChangeListener (this);
+    cancelPendingUpdate();
     stopTimer();
     if (currentSession == this) currentSession = nullptr;
     closeEdit();
@@ -79,6 +97,20 @@ void Session::adopt (std::unique_ptr<te::Edit> newEdit, const juce::File& f)
     editPtr->setCountInMode ((te::Edit::CountIn) settings.getIntValue ("countIn", 0));
     editPtr->getAutomationRecordManager().setReadingAutomation (true);
     editPtr->getTransport().ensureContextAllocated();
+    for (auto* t : tracks())
+    {
+        // projects from before the mono/stereo switch: an audio track holding stereo files stays stereo
+        if (kindOf (*t) == TrackKind::audio && ! t->state.hasProperty (stereoProp))
+        {
+            bool stereoFiles = false;
+            for (auto* c : t->getClips())
+                if (auto* w = dynamic_cast<te::WaveAudioClip*> (c); w != nullptr && w->getAudioFile().getNumChannels() > 1)
+                    stereoFiles = true;
+            t->state.setProperty (stereoProp, stereoFiles, nullptr);
+        }
+        applyMonoPlugin (*t);
+    }
+    applyInputs();
 
     auto recent = juce::StringArray::fromLines (settings.getValue ("recent"));
     recent.removeString (f.getFullPathName());
@@ -108,7 +140,6 @@ void Session::newProject()
     adopt (std::move (e), f);
     for (auto* t : tracks())                 // the engine's empty project comes with default tracks: start clean
         editPtr->deleteTrack (t);
-    addTrack (TrackKind::audio);
     editPtr->getUndoManager().clearUndoHistory();
     te::EditFileOperations (*editPtr).save (false, true, false);
     fresh = true;
@@ -242,14 +273,22 @@ te::AudioTrack* Session::addTrack (TrackKind kind, int insertIndex, juce::String
 
     if (kind == TrackKind::audio)
     {
-        // Give the new track the first input that isn't used by another track yet (or input 1).
-        auto ins = instances (TrackKind::audio);
-        int pick = ins.isEmpty() ? -1 : 0;
-        for (int i = 0; i < ins.size(); ++i)
-            if (te::getTargetTracks (*ins[i]).isEmpty()) { pick = i; break; }
-        if (pick >= 0)
-            setInput (*t, pick);
+        // mono, on the first input channel no other track uses yet (or input 1)
+        std::set<int> used;
+        for (auto* o : all)
+            if (o != t.get() && kindOf (*o) == TrackKind::audio)
+                if (auto c = inputChannelOf (*o); c >= 0) { used.insert (c); if (isStereo (*o)) used.insert (c | 1); }
+        const int n = numInputChannels();
+        int pick = n > 0 ? 0 : -1;
+        for (int c = 0; c < n; ++c)
+            if (used.count (c) == 0) { pick = c; break; }
+        t->state.setProperty (stereoProp, false, nullptr);
+        t->state.setProperty (inputProp, pick, nullptr);
+        applyMonoPlugin (*t);
+        applyInputs();
     }
+    else if (kind == TrackKind::instrument)
+        t->state.setProperty (stereoProp, true, nullptr);
 
     return t.get();
 }
@@ -348,6 +387,9 @@ te::Clip* Session::importFile (const juce::File& f, te::AudioTrack& track, te::T
 
     auto len = te::TimeDuration::fromSeconds (af.getLength());
     auto clip = track.insertWaveClip (f.getFileNameWithoutExtension(), src, { { at, at + len }, {} }, false);
+    // a stereo file on a mono track would be squashed to mono: the track becomes stereo
+    if (clip != nullptr && af.getNumChannels() > 1 && kindOf (track) == TrackKind::audio && ! isStereo (track))
+        setStereo (track, true);
     return clip.get();
 }
 
@@ -411,8 +453,21 @@ int Session::inputIndex (te::AudioTrack& t) const
 void Session::setInput (te::AudioTrack& t, int index)
 {
     auto list = instances (kindOf (t));
+    if (kindOf (t) == TrackKind::audio)
+    {
+        // remembered as the channel(s) of that input, then applied like any other input choice
+        auto* inst = list[index];
+        auto* wd = inst != nullptr ? dynamic_cast<te::WaveInputDevice*> (&inst->getInputDevice()) : nullptr;
+        t.state.setProperty (inputProp, firstChannelOf (inst), nullptr);
+        if (wd != nullptr && wd->isStereoPair() != isStereo (t))
+        {
+            t.state.setProperty (stereoProp, wd->isStereoPair(), nullptr);
+            applyMonoPlugin (t);
+        }
+        applyInputs();
+        return;
+    }
     const bool wasArmed = isArmed (t);
-
     for (auto* inst : list)
         if (te::isOnTargetTrack (*inst, t, 0))
             [[maybe_unused]] auto r = inst->removeTarget (t.itemID, &editPtr->getUndoManager());
@@ -425,63 +480,198 @@ void Session::setInput (te::AudioTrack& t, int index)
     editPtr->restartPlayback();
 }
 
-static int firstChannelOf (te::InputDeviceInstance* inst)
+//==============================================================================
+// Mono / stereo and inputs. Each track remembers its own choice (in the project): mono or stereo, and the
+// interface channel it records from. The interface's channels are then paired (Input 1 + 2) only where a stereo
+// track needs them, and every track is put back on its input whenever the inputs change.
+
+bool Session::isStereo (te::AudioTrack& t) const
 {
-    if (inst != nullptr)
-        if (auto* w = dynamic_cast<te::WaveInputDevice*> (&inst->getInputDevice()); w != nullptr && ! w->getChannels().empty())
-            return (int) w->getChannels()[0].indexInDevice;
-    return -1;
+    if (t.state.hasProperty (stereoProp))
+        return (bool) t.state.getProperty (stereoProp);
+    return kindOf (t) != TrackKind::audio;          // audio tracks start mono, instruments and FX stereo
 }
 
-bool Session::isStereoInput (te::AudioTrack& t) const
+void Session::applyMonoPlugin (te::AudioTrack& t)
 {
-    if (kindOf (t) != TrackKind::audio)
-        return true;
-    if (auto* inst = instanceOn (t))
-        if (auto* w = dynamic_cast<te::WaveInputDevice*> (&inst->getInputDevice()))
-            return w->isStereoPair();
-    return false;
-}
-
-void Session::setStereoInput (te::AudioTrack& t, bool stereo)
-{
-    if (kindOf (t) != TrackKind::audio || isStereoInput (t) == stereo)
-        return;
-    if (instanceOn (t) == nullptr)
-        setInput (t, 0);
-    const int chan = firstChannelOf (instanceOn (t));
-    if (chan < 0)
-        return;
-    const int pair = chan & ~1;
-
-    // Pairs are the interface's channels 1+2, 3+4...: every track on those two channels moves with it.
-    struct Was { te::EditItemID id; int chan; bool armed; };
-    std::vector<Was> users;
-    for (auto* tr : tracks())
-        if (auto c = firstChannelOf (instanceOn (*tr)); c >= 0 && (c & ~1) == pair)
-            users.push_back ({ tr->itemID, c, isArmed (*tr) });
-
-    if (transport().isRecording())
-        transport().stop (false, false);
-    auto& dm = engine.getDeviceManager();
-    dm.setDeviceInChannelStereo (pair, stereo);
-    dm.dispatchPendingUpdates();                     // the inputs are rebuilt now, not later
-
-    auto list = instances (TrackKind::audio);
-    auto indexFor = [&] (int channel)
+    // a mono audio or instrument track sums its sound to mono, just before its volume and pan
+    MonoPlugin* mono = nullptr;
+    for (auto* p : t.pluginList.getPlugins())
+        if (auto* m = dynamic_cast<MonoPlugin*> (p)) mono = m;
+    const bool want = ! isStereo (t) && kindOf (t) != TrackKind::fx;
+    if (want && mono == nullptr)
     {
-        for (int i = 0; i < list.size(); ++i)
-            if (auto* w = dynamic_cast<te::WaveInputDevice*> (&list[i]->getInputDevice()))
-                for (auto& c : w->getChannels())
-                    if ((int) c.indexInDevice == channel) return i;
-        return -1;
-    };
-    for (auto& u : users)
-        if (auto* tr = dynamic_cast<te::AudioTrack*> (te::findTrackForID (*editPtr, u.id)))
+        if (auto p = editPtr->getPluginCache().createNewPlugin (MonoPlugin::xmlTypeName, {}))
         {
-            setInput (*tr, indexFor (stereo ? pair : u.chan));
-            if (u.armed) setArmed (*tr, true);
+            auto at = t.pluginList.indexOf (t.getVolumePlugin());
+            t.pluginList.insertPlugin (p, at < 0 ? t.pluginList.size() : at, nullptr);
         }
+    }
+    else if (! want && mono != nullptr)
+        mono->deleteFromParent();
+}
+
+void Session::setStereo (te::AudioTrack& t, bool stereo)
+{
+    if (kindOf (t) == TrackKind::fx)
+        return;
+    t.state.setProperty (stereoProp, stereo, nullptr);
+    if (stereo && t.state.hasProperty (inputProp) && (int) t.state.getProperty (inputProp) >= 0)
+        t.state.setProperty (inputProp, (int) t.state.getProperty (inputProp) & ~1, nullptr);   // pairs start on an odd input (1 + 2, 3 + 4)
+    applyMonoPlugin (t);
+    if (kindOf (t) == TrackKind::audio)
+        applyInputs();
+    sendChangeMessage();
+}
+
+int Session::numInputChannels() const
+{
+    int n = 0;
+    for (auto* w : engine.getDeviceManager().getWaveInputDevices())
+        if (! w->isTrackDevice())
+            for (auto& c : w->getChannels())
+                n = juce::jmax (n, (int) c.indexInDevice + 1);
+    return n;
+}
+
+juce::String Session::channelName (int index) const
+{
+    if (auto* dev = engine.getDeviceManager().deviceManager.getCurrentAudioDevice())
+    {
+        auto names = dev->getInputChannelNames();
+        if (index >= 0 && index < names.size() && names[index].trim().isNotEmpty())
+            return names[index].trim();
+    }
+    return "Input " + juce::String (index + 1);
+}
+
+int Session::inputChannelOf (te::AudioTrack& t) const
+{
+    if (t.state.hasProperty (inputProp))
+        return (int) t.state.getProperty (inputProp);
+    return firstChannelOf (instanceOn (t));
+}
+
+juce::StringArray Session::inputChoices (te::AudioTrack& t) const
+{
+    juce::StringArray names;
+    const int n = numInputChannels();
+    if (isStereo (t))
+    {
+        for (int c = 0; c + 1 < n; c += 2)
+        {
+            auto a = channelName (c), b = channelName (c + 1);
+            names.add (a.startsWith ("Input ") && b.startsWith ("Input ") ? "Input " + juce::String (c + 1) + " + " + juce::String (c + 2) : a + " + " + b);
+        }
+    }
+    else
+        for (int c = 0; c < n; ++c)
+            names.add (channelName (c));
+    return names;
+}
+
+int Session::inputChoice (te::AudioTrack& t) const
+{
+    auto c = inputChannelOf (t);
+    if (c < 0 || c >= numInputChannels()) return -1;
+    return isStereo (t) ? c / 2 : c;
+}
+
+void Session::setInputChoice (te::AudioTrack& t, int choice)
+{
+    t.state.setProperty (inputProp, choice < 0 ? -1 : (isStereo (t) ? choice * 2 : choice), nullptr);
+    applyInputs();
+    sendChangeMessage();
+}
+
+void Session::applyInputs()
+{
+    if (applyingInputs || editPtr == nullptr)
+        return;
+    const juce::ScopedValueSetter<bool> guard (applyingInputs, true);
+    auto& dm = engine.getDeviceManager();
+
+    // what each audio track wants (read before anything is rebuilt)
+    struct Want { te::EditItemID id; int chan; bool stereo, armed, monitor; };
+    std::vector<Want> wants;
+    std::set<int> pairs;
+    for (auto* t : tracks())
+        if (kindOf (*t) == TrackKind::audio)
+        {
+            Want w { t->itemID, inputChannelOf (*t), isStereo (*t), isArmed (*t), (bool) t->state.getProperty (monitorProp, false) };
+            if (! t->state.hasProperty (inputProp) && w.chan >= 0)
+                t->state.setProperty (inputProp, w.chan, nullptr);
+            if (w.stereo && w.chan >= 0) pairs.insert (w.chan & ~1);
+            wants.push_back (w);
+        }
+
+    // pair the interface's channels where a stereo track needs them, split them everywhere else
+    bool changed = false;
+    const int n = numInputChannels();
+    for (int p = 0; p + 1 < n; p += 2)
+    {
+        const bool want = pairs.count (p) > 0;
+        if (dm.isDeviceInChannelStereo (p) != want)
+        {
+            dm.setDeviceInChannelStereo (p, want);
+            changed = true;
+        }
+    }
+    if (changed)
+    {
+        if (transport().isRecording())
+            transport().stop (false, false);
+        dm.dispatchPendingUpdates();                 // the inputs are rebuilt now, not later
+    }
+
+    // each track on its input, armed as it was; a device monitors when a track on it asks for it
+    auto list = instances (TrackKind::audio);
+    std::map<te::InputDevice*, bool> monitor;
+    for (auto& w : wants)
+    {
+        auto* t = dynamic_cast<te::AudioTrack*> (te::findTrackForID (*editPtr, w.id));
+        if (t == nullptr) continue;
+        te::InputDeviceInstance* target = nullptr, *shared = nullptr;
+        if (w.chan >= 0)
+            for (auto* inst : list)
+                if (auto* wd = dynamic_cast<te::WaveInputDevice*> (&inst->getInputDevice()); wd != nullptr && ! wd->isTrackDevice())
+                {
+                    auto& ch = wd->getChannels();
+                    if (w.stereo ? (ch.size() == 2 && (int) ch[0].indexInDevice == (w.chan & ~1))
+                                 : (ch.size() == 1 && (int) ch[0].indexInDevice == w.chan))
+                        target = inst;
+                    else if (! w.stereo && ch.size() == 2 && (int) ch[0].indexInDevice == (w.chan & ~1))
+                        shared = inst;        // a stereo track has paired this channel: a mono track records the pair (and sums it)
+                }
+        if (target == nullptr) target = shared;
+        for (auto* inst : list)
+            if (inst != target && te::isOnTargetTrack (*inst, *t, 0))
+                [[maybe_unused]] auto r = inst->removeTarget (t->itemID, nullptr);
+        if (target != nullptr)
+        {
+            if (! te::isOnTargetTrack (*target, *t, 0))
+                [[maybe_unused]] auto r = target->setTarget (t->itemID, false, nullptr, 0);
+            target->setRecordingEnabled (t->itemID, w.armed);
+            monitor[&target->getInputDevice()] |= w.monitor;
+        }
+    }
+    for (auto* inst : list)
+    {
+        auto& d = inst->getInputDevice();
+        const auto mode = monitor[&d] ? te::InputDevice::MonitorMode::on : te::InputDevice::MonitorMode::off;
+        if (d.getMonitorMode() != mode)
+            d.setMonitorMode (mode);
+    }
+}
+
+void Session::changeListenerCallback (juce::ChangeBroadcaster*)
+{
+    triggerAsyncUpdate();                            // the interface or its channels changed: put the tracks back on their inputs
+}
+
+void Session::handleAsyncUpdate()
+{
+    applyInputs();
     sendChangeMessage();
 }
 
@@ -504,7 +694,13 @@ void Session::setArmed (te::AudioTrack& t, bool arm)
     auto* inst = instanceOn (t);
     if (inst == nullptr && arm)
     {
-        setInput (t, 0);
+        if (kindOf (t) == TrackKind::audio)
+        {
+            if (inputChannelOf (t) < 0 && numInputChannels() > 0) t.state.setProperty (inputProp, 0, nullptr);
+            applyInputs();
+        }
+        else
+            setInput (t, 0);
         inst = instanceOn (t);
     }
     if (inst != nullptr)
@@ -514,6 +710,8 @@ void Session::setArmed (te::AudioTrack& t, bool arm)
 
 bool Session::isMonitoring (te::AudioTrack& t) const
 {
+    if (kindOf (t) == TrackKind::audio)
+        return (bool) t.state.getProperty (monitorProp, false);
     if (auto* inst = instanceOn (t))
         return inst->getInputDevice().getMonitorMode() == te::InputDevice::MonitorMode::on;
     return false;
@@ -521,6 +719,15 @@ bool Session::isMonitoring (te::AudioTrack& t) const
 
 void Session::setMonitoring (te::AudioTrack& t, bool on)
 {
+    if (kindOf (t) == TrackKind::audio)
+    {
+        t.state.setProperty (monitorProp, on, nullptr);
+        if (on && inputChannelOf (t) < 0 && numInputChannels() > 0)
+            t.state.setProperty (inputProp, 0, nullptr);
+        applyInputs();
+        sendChangeMessage();
+        return;
+    }
     auto* inst = instanceOn (t);
     if (inst == nullptr && on)
     {
@@ -562,7 +769,7 @@ juce::Array<te::Plugin*> Session::userPlugins (te::AudioTrack& t)
 {
     juce::Array<te::Plugin*> list;
     for (auto* p : t.pluginList.getPlugins())
-        if (p != t.getVolumePlugin() && p != t.getLevelMeterPlugin()
+        if (p != t.getVolumePlugin() && p != t.getLevelMeterPlugin() && dynamic_cast<MonoPlugin*> (p) == nullptr
             && dynamic_cast<te::AuxSendPlugin*> (p) == nullptr && dynamic_cast<te::AuxReturnPlugin*> (p) == nullptr)
             list.add (p);
     return list;

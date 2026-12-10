@@ -9,13 +9,14 @@ Download **ObsidianDAW-windows.zip** from the newest release on this repository'
 **First run:**
 - **Audio:** the app picks your interface's own ASIO driver by itself, at the buffer size set in its control panel. Settings › Audio changes the driver, the interface, the inputs and outputs, the sample rate and the buffer size, and has the driver's own settings.
   Most ASIO drivers work with one program at a time: close Cubase first. If the interface is busy, the app tells you, plays through Windows audio meanwhile, and **Try again** switches back.
-- **Settings › Plugins › Scan now** finds your VST3 plugins (each one is opened in a separate process, so a broken plugin can't crash the app). **Add folder…** adds folders besides the usual VST3 folder.
+- **Plugins:** the first start looks for your VST3 plugins by itself. **Settings › Plugins › Scan now** (or **Scan for plugins** in the browser) looks again; each plugin is opened by a helper copy of the app, so a broken plugin can't crash it. **Add folder…** adds folders besides the usual VST3 folder.
+- **A new project starts empty:** click the empty track list (or right-click it) to add an audio, instrument or FX track, or drop an audio file or an instrument there.
 - Settings from the earlier "MyDAW" builds (audio interface, scanned plugins, recent projects) are brought over the first time.
 
 ## The screen
 
-- **Top bar:** File, Settings, undo / redo, the tools (select, pencil, eraser, split), snap and the grid (Bar to 1/32, and triplets), loop, zoom, the position (bar, beat, 16th, time), and the buttons that show or hide the track list, the controls and the browser.
-- **Track list:** each track has its number and kind, M / S / automation, its name (double-click to rename), a volume bar, record-arm, monitor, mono / stereo input and a pan bar. Right-click a track for Rename, Duplicate, Remove track; right-click below the tracks to add an audio, instrument or FX track.
+- **Top bar:** the Obsidian gem, File, Settings, undo / redo, the tools (select, pencil, eraser, split), snap and the grid (Bar to 1/32, and triplets), loop, zoom, the position (bar, beat, 16th, time), and the buttons that show or hide the track list, the controls and the browser.
+- **Track list:** each track has its number and kind, M / S / automation, its name (double-click to rename), a volume bar, record-arm, monitor, mono / stereo and a pan bar. Audio tracks start mono (one input, like a guitar or a mic) and instrument tracks stereo; the channels button switches either way. On an audio track it also decides whether it records one input or a pair (Input 1 + 2); a stereo file put on a mono track makes it stereo. Right-click a track for Rename, Duplicate, Remove track; right-click below the tracks to add an audio, instrument or FX track.
 - **Timeline:** bar numbers, the loop strip and a tempo row (click a tempo to change it, right-click to add, edit or remove one). Parts show their waveform or notes; the selected audio track shows a dotted line on every hit. Right-click a part to edit, duplicate, split at the playhead or delete it.
 - **Controls (the tabs at the bottom):**
   - **Mixer:** a strip per track and the master: name, pan, M / S / sends, arm / monitor / channels, the fader with its scale and meters, and the volume.
@@ -23,7 +24,7 @@ Download **ObsidianDAW-windows.zip** from the newest release on this repository'
   - **Piano roll:** cursor, pencil and eraser, its own snap and grid, monitor, note length and quantize; a real keyboard (click a key to hear it), red notes and a velocity row. It opens in its own window too.
   - **Editor:** one audio clip, large: volume, normalize, reverse, fade shapes (Smooth, Straight, Slow start, Fast start); crop the ends, slide the audio inside, drag the fades.
 - **Browser:** Effects and Instruments, searchable, grouped (Amp & cab, Drive, Dynamics, EQ & filter, Delay, Reverb, Modulation, Pitch, Stereo, Utility; Keys & samplers, Synths, Drums, Guitar). Only your scanned VST3 plugins: click one to add it to the selected track, or drag it onto a track or into the chain.
-- **Bottom bar:** play, record, metronome, tempo and time signature, and how busy the CPU is.
+- **Bottom bar:** play, record, metronome, tempo and time signature, and how busy the CPU is. If no sound is flowing (no interface open, or it is held by another program), a red **No audio** sign shows there instead: click it to try again or to open Settings › Audio. Pressing Play without sound tells you why instead of doing nothing.
 - **Plugin windows:** the plugin's name, its CPU and latency, on / off, keep on top and close.
 
 ## Settings

@@ -39,6 +39,7 @@ MainComponent::MainComponent (Session& s, juce::PropertiesFile& p) : session (s)
     bottom.onTab = [this] (int t) { showBottom = true; setBottomTab (t); };
     bottom.onPlay = [this] { togglePlay(); };
     bottom.onRecord = [this] { toggleRecord(); };
+    bottom.onNoAudio = [this] { if (! startAudioIfNeeded()) openSettings (0); };
 
     // ---- arrangement
     arrange.lanes.onOpenClip = [this] (te::Clip& c) { openClip (c); };
@@ -87,6 +88,7 @@ MainComponent::MainComponent (Session& s, juce::PropertiesFile& p) : session (s)
     roll.onPopOut = [this] { toggleRollWindow(); };
 
     browser.onAdd = [this] (const juce::String& key) { addPluginByKey (key, view.selected()); };
+    browser.onScan = [this] { Dialogs::scanPlugins (session.engine, settings); };
 
     roll.onOtherKey = [this] (const juce::KeyPress& k) { return keyPressed (k); };
     juce::Desktop::getInstance().addFocusChangeListener (this);
@@ -244,6 +246,35 @@ void MainComponent::timerCallback()
                                  "A larger buffer size (Settings > Audio) prevents them.", this);
     }
     wasRecording = rec;
+
+    // Play was pressed a moment ago: if no sound is flowing, stop and say why (instead of silently doing nothing)
+    if (checkSoundAt != 0 && juce::Time::getMillisecondCounter() >= checkSoundAt)
+    {
+        checkSoundAt = 0;
+        if (session.transport().isPlaying() && session.audio != nullptr && ! session.audio->running())
+        {
+            session.transport().stop (false, false);
+            bottom.refresh();
+            showNoSound();
+        }
+    }
+
+    // back in the window (closed Cubase?): if your interface couldn't be opened, quietly try it again
+    if (auto* top = getTopLevelComponent())
+    {
+        auto* peer = top->getPeer();
+        const bool active = (peer != nullptr && peer->isFocused()) || juce::Process::isForegroundProcess();
+        const auto now = juce::Time::getMillisecondCounter();
+        if (active && ! wasActive && session.audio != nullptr && session.audio->problem.isNotEmpty()
+            && ! session.transport().isRecording() && now - lastAutoRetry > 10000)
+        {
+            lastAutoRetry = now;
+            session.audio->retry();
+            bottom.repaint();
+        }
+        wasActive = active;
+    }
+
     view.follow = settings.getBoolValue ("follow", true);
     if (setTitle)
         setTitle (session.getTitle() + (session.hasUnsavedChanges() ? " *" : "") + "  -  " + APP_NAME
@@ -333,9 +364,79 @@ void MainComponent::mouseDown (const juce::MouseEvent&)
 void MainComponent::togglePlay()
 {
     auto& tc = session.transport();
-    if (tc.isPlaying()) tc.stop (false, false);
-    else                tc.play (false);
+    if (tc.isPlaying())
+    {
+        tc.stop (false, false);
+        checkSoundAt = 0;
+    }
+    else
+    {
+        if (! startAudioIfNeeded() && session.engine.getDeviceManager().deviceManager.getCurrentAudioDevice() == nullptr)
+        {
+            showNoSound();                           // nothing to play through at all
+            return;
+        }
+        tc.play (false);
+        checkSoundAt = juce::Time::getMillisecondCounter() + 1600;
+    }
     bottom.refresh();
+}
+
+bool MainComponent::startAudioIfNeeded()
+{
+    if (session.audio == nullptr || session.audio->running())
+        return true;
+    auto& adm = session.engine.getDeviceManager().deviceManager;
+    if (session.audio->problem.isNotEmpty())
+        session.audio->retry();                      // your interface wasn't free at start-up: it may be now
+    else if (adm.getCurrentAudioDevice() == nullptr || ! adm.getCurrentAudioDevice()->isPlaying())
+        adm.restartLastAudioDevice();
+    auto* dev = adm.getCurrentAudioDevice();
+    return dev != nullptr && dev->isPlaying();
+}
+
+void MainComponent::showNoSound()
+{
+    if (noSoundShown)
+        return;
+    noSoundShown = true;
+    juce::String msg;
+    auto name = session.audio != nullptr ? session.audio->deviceName() : juce::String();
+    if (name.isEmpty())
+        msg = "No audio device is open, so nothing can play.";
+    else
+        msg = name + " is selected, but it isn't sending or receiving any sound.\n\n"
+              "Another program (like Cubase) may be using it, or it may be set to a sample rate or buffer size it can't run at.";
+    if (session.audio != nullptr && session.audio->problem.isNotEmpty())
+        msg << "\n\n" << session.audio->problem;
+    msg << (name.isEmpty() ? "\n\nPick your interface in Settings > Audio."
+                           : "\n\nPick your interface in Settings > Audio, or close the other program and click Try again.");
+    auto opts = juce::MessageBoxOptions().withIconType (juce::MessageBoxIconType::WarningIcon)
+                                         .withTitle ("No sound")
+                                         .withMessage (msg)
+                                         .withButton ("Audio settings")
+                                         .withButton ("Try again")
+                                         .withButton ("Close")
+                                         .withAssociatedComponent (this);
+    juce::AlertWindow::showAsync (opts, [safe = juce::Component::SafePointer<MainComponent> (this)] (int result)
+    {
+        if (safe == nullptr) return;
+        safe->noSoundShown = false;
+        if (result == 1)
+            safe->openSettings (0);
+        else if (result == 2)
+        {
+            auto& adm = safe->session.engine.getDeviceManager().deviceManager;
+            if (safe->session.audio != nullptr && safe->session.audio->problem.isNotEmpty())
+                safe->session.audio->retry();
+            else
+            {
+                adm.closeAudioDevice();
+                adm.restartLastAudioDevice();
+            }
+            safe->bottom.repaint();
+        }
+    });
 }
 
 void MainComponent::toggleRecord()
@@ -352,8 +453,9 @@ void MainComponent::toggleRecord()
     juce::String problem;
     auto folder = session.getFile().getParentDirectory();
     const bool anyArmed = [this] { for (auto* t : session.tracks()) if (session.isArmed (*t)) return true; return false; }();
+    startAudioIfNeeded();
     if (session.engine.getDeviceManager().deviceManager.getCurrentAudioDevice() == nullptr)
-        problem = "No audio device is open. Click the device readout at the bottom right (or Settings > Audio) to choose one.";
+        problem = "No audio device is open. Choose one in Settings > Audio.";
     else if (! anyArmed)
         problem = "No track is armed. Click the round record button on the track you want to record onto, then press R again.";
     else if (! folder.hasWriteAccess())

@@ -1,6 +1,7 @@
 // Developer checks: run "--selftest" to exercise the engine side without the UI
 // (tracks, import, split, crop, move, undo, plugins, tempo, save/reopen, render). Prints PASS/FAIL lines.
 #include "Session.h"
+#include "MonoPlugin.h"
 #include "HitFinder.h"
 #include "WavePeaks.h"
 
@@ -67,10 +68,43 @@ int runSelfTest (te::Engine& engine, juce::PropertiesFile& props)
     s.newProject();
     say ("new project: " + juce::String ((juce::int64) duration_cast<milliseconds> (steady_clock::now() - t0).count()) + " ms");
 
-    check (s.tracks().size() == 1 && Session::kindOf (*s.tracks()[0]) == TrackKind::audio, "a new project has one audio track");
-    auto* audio = s.tracks()[0];
+    check (s.tracks().isEmpty(), "a new project starts empty");
+    auto* audio = s.addTrack (TrackKind::audio);
+    check (audio != nullptr && audio->getName() == "Audio 1" && ! s.isStereo (*audio), "add an audio track (mono)");
     auto* inst = s.addTrack (TrackKind::instrument);
     check (inst != nullptr && Session::kindOf (*inst) == TrackKind::instrument && inst->getName() == "Instrument 1", "add an instrument track");
+
+    // ---- mono / stereo: the channels button on audio and instrument tracks
+    {
+        auto monoOn = [] (te::AudioTrack& t) { for (auto* p : t.pluginList.getPlugins()) if (dynamic_cast<MonoPlugin*> (p)) return true; return false; };
+        check (inst != nullptr && s.isStereo (*inst) && ! monoOn (*inst), "instrument tracks start stereo");
+        check (audio != nullptr && monoOn (*audio) && Session::userPlugins (*audio).isEmpty(), "a mono audio track sums to mono (hidden from the chain)");
+        if (inst != nullptr && audio != nullptr)
+        {
+            s.setStereo (*inst, false);
+            const bool instMono = ! s.isStereo (*inst) && monoOn (*inst);
+            auto& pl = inst->pluginList;
+            check (instMono && pl.indexOf (inst->getVolumePlugin()) > 0 && dynamic_cast<MonoPlugin*> (pl[pl.indexOf (inst->getVolumePlugin()) - 1]) != nullptr,
+                   "an instrument track switches to mono (before its volume and pan)");
+            s.setStereo (*inst, true);
+            s.setStereo (*audio, true);
+            check (s.isStereo (*inst) && ! monoOn (*inst) && s.isStereo (*audio) && ! monoOn (*audio), "and back to stereo");
+            s.setStereo (*audio, false);
+            check (! s.isStereo (*audio) && monoOn (*audio), "audio track back to mono");
+
+            // the sum itself: left 1, right 0 -> both 0.5
+            if (auto p = s.edit().getPluginCache().createNewPlugin (MonoPlugin::xmlTypeName, {}))
+            {
+                juce::AudioBuffer<float> b (2, 64);
+                b.clear();
+                juce::FloatVectorOperations::fill (b.getWritePointer (0), 1.0f, 64);
+                p->applyToBuffer (te::PluginRenderContext (&b, juce::AudioChannelSet::stereo(), 0, 64, nullptr, 0.0, {}, true, false, false, false));
+                check (std::abs (b.getSample (0, 10) - 0.5f) < 1e-6f && std::abs (b.getSample (1, 10) - 0.5f) < 1e-6f, "mono sums left and right");
+            }
+            else
+                check (false, "the mono plugin type is registered");
+        }
+    }
 
     // ---- import audio: copied into the project, right length
     auto wav = writeTestWav (tmp.getChildFile ("tone.wav"), 2.0);
@@ -362,7 +396,7 @@ void makeDemoProject (Session& s)
         return f;
     };
 
-    auto* gtr = s.tracks()[0];
+    auto* gtr = s.tracks().isEmpty() ? s.addTrack (TrackKind::audio, -1, "Guitar") : s.tracks()[0];
     gtr->setName ("Guitar");
     s.importFile (write ("Guitar", 1), *gtr, {});
     s.addBuiltIn (*gtr, "reverb");
