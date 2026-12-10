@@ -1080,8 +1080,8 @@ namespace Pops
                 {
                     g.setColour (Theme::mute);
                     g.setFont (Theme::font (12.0f));
-                    g.drawText (o.items.isEmpty() ? "No VST3 instruments found. Scan in Settings > Plugins." : "Nothing matches.",
-                                getLocalBounds().reduced (8, 0), juce::Justification::centredLeft, true);
+                    g.drawFittedText (o.items.isEmpty() ? "No VST3 instruments found yet. Scan for them in Settings > Plugins." : "Nothing matches.",
+                                      getLocalBounds().reduced (8, 0), juce::Justification::centredLeft, 2);
                     return;
                 }
                 for (int i = 0; i < o.shown.size(); ++i)
