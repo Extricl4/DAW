@@ -3,6 +3,8 @@
 // (run it in a build made with -DMYDAW_ASAN=ON). Prints what it did and quits.
 
 #include "MainComponent.h"
+#include "../Core/HitFinder.h"
+#include "../Core/WavePeaks.h"
 #include "PluginWindows.h"
 
 namespace
@@ -159,8 +161,11 @@ private:
         for (int i = 0; i < 3 && done < steps; ++i, ++done)
             step();
 
+        if (done % 5 == 0 && done % 25 != 0)
+            checkClipPictures();
         if (done % 25 == 0)
         {
+            checkClipPictures();   // first: the half-size picture below makes every clip draw itself again
             // paint everything right now, the slow way, so every paint path runs against the latest state
             auto img = mc.createComponentSnapshot (mc.getLocalBounds(), false, 0.5f);
             juce::ignoreUnused (img);
@@ -173,6 +178,48 @@ private:
             finish();
     }
 
+    // The timeline keeps a picture of each clip and redraws it only when something it shows has changed.
+    // Check that: the timeline as shown must look exactly like the timeline with every clip drawn afresh.
+    void checkClipPictures()
+    {
+        auto& lanes = mc.arrange.lanes;
+        if (lanes.getWidth() <= 0 || lanes.getHeight() <= 0 || session.peaks == nullptr || session.peaks->busy())
+            return;
+        if (session.hits != nullptr) session.hits->deliverNow();   // what the app would do before the next frame anyway
+        session.peaks->deliverNow();
+        mc.arrange.handleUpdateNowIfNeeded();
+        auto shown = lanes.createComponentSnapshot (lanes.getLocalBounds(), true, 1.0f);
+        for (auto* cv : lanes.clipViews)
+            if (auto* cache = cv->getCachedComponentImage())
+                cache->invalidateAll();
+        auto fresh = lanes.createComponentSnapshot (lanes.getLocalBounds(), true, 1.0f);
+        counts["checked the clip pictures"]++;
+
+        juce::Image::BitmapData a (shown, juce::Image::BitmapData::readOnly), b (fresh, juce::Image::BitmapData::readOnly);
+        int differing = 0;
+        for (int y = 0; y < a.height; ++y)
+            for (int x = 0; x < a.width; ++x)
+                if (a.getPixelColour (x, y) != b.getPixelColour (x, y)) ++differing;
+        if (differing == 0)
+            return;
+        if ((session.hits != nullptr && session.hits->hasNews()) || session.peaks->hasNews() || session.peaks->busy())
+        {
+            counts["hits or a waveform arrived during a picture check"]++;   // the two pictures were taken either side of it: not a fault
+            return;
+        }
+        ++stalePictures;
+        auto dir = juce::File::getSpecialLocation (juce::File::tempDirectory);
+        for (auto [img, name] : { std::pair { shown, "shown" }, std::pair { fresh, "fresh" } })
+        {
+            juce::FileOutputStream out (dir.getChildFile ("MyDAW-stale-" + juce::String (stalePictures) + "-" + name + ".png"));
+            out.setPosition (0); out.truncate();
+            juce::PNGImageFormat().writeImageToStream (img, out);
+        }
+        std::cout << "STALE CLIP PICTURE after step " << done << ": " << differing << " pixels differ (saved MyDAW-stale-"
+                  << stalePictures << "-*.png in the temp folder)" << std::endl;
+    }
+    int stalePictures = 0;
+
     void finish()
     {
         stopTimer();
@@ -182,9 +229,10 @@ private:
         std::cout << "STRESS DONE: " << done << " steps in " << juce::String (secs, 1) << " s, audio blocks processed "
                   << (long long) audio->blocks.load() << "\n";
         for (auto& [k, v] : counts) std::cout << "  " << k << ": " << v << "\n";
+        if (stalePictures > 0) std::cout << "FAILED: " << stalePictures << " times a clip showed an out-of-date picture\n";
         std::cout << std::flush;
         audio.reset();
-        juce::JUCEApplication::getInstance()->setApplicationReturnValue (0);
+        juce::JUCEApplication::getInstance()->setApplicationReturnValue (stalePictures > 0 ? 1 : 0);
         juce::MessageManager::callAsync ([this] { delete this; });     // before the app (and the engine) close
         juce::JUCEApplication::quit();
     }

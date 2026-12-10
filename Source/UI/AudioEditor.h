@@ -26,7 +26,6 @@ private:
     enum class Mode { none, trimStart, trimEnd, slip, fadeIn, fadeOut };
     ViewState& view;
     te::WaveAudioClip::Ptr clip;
-    std::unique_ptr<te::SmartThumbnail> thumb;
     juce::ValueTree watched;
     juce::VBlankAttachment vblank;
     double headSec = -1;

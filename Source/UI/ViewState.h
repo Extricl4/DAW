@@ -30,7 +30,7 @@ struct ViewState : public juce::ChangeBroadcaster
     static constexpr int autoH = 56;
 
     static constexpr int minHeight = 28, maxHeight = 320;
-    static constexpr double minZoom = 1.5, maxZoom = 900.0;
+    static constexpr double minZoom = 1.5, maxZoom = 200000.0;   // in: down to single samples
 
     void changed()                      { sendChangeMessage(); }
 

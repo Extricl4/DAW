@@ -1,11 +1,14 @@
 #include "Session.h"
 #include "HitFinder.h"
+#include "WavePeaks.h"
 
 static const juce::Identifier kindProp ("mydawKind");
 
 static std::atomic<Session*> currentSession { nullptr };
 
-Session::Session (te::Engine& e, juce::PropertiesFile& s) : engine (e), settings (s), hits (std::make_unique<HitFinder> (e))
+Session::Session (te::Engine& e, juce::PropertiesFile& s)
+    : engine (e), settings (s), hits (std::make_unique<HitFinder> (e)),
+      peaks (std::make_unique<WavePeaks> (juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile (APP_NAME " waveforms")))
 {
     currentSession = this;
     startTimer (60 * 1000);

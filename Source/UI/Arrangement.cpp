@@ -1,6 +1,7 @@
 #include "Arrangement.h"
 #include "Dialogs.h"
 #include "Core/HitFinder.h"
+#include "Waveform.h"
 
 static constexpr int headerH = 15;
 static constexpr int edgeGrab = 6;
@@ -13,12 +14,11 @@ ClipView::ClipView (ViewState& v, te::Clip& c) : clip (&c), view (v)
     setInterceptsMouseClicks (false, false);
     setOpaque (false);
     setAccessible (false);      // the timeline itself is what screen readers and the keyboard deal with
-    if (auto* w = dynamic_cast<te::WaveAudioClip*> (&c))
-        thumb = std::make_unique<te::SmartThumbnail> (c.edit.engine, w->getPlaybackFile(), *this, &c.edit);
 }
 
 void ClipView::paint (juce::Graphics& g)
 {
+    stale = false;
     auto r = getLocalBounds();
     const bool sel = view.isSelected (*clip);
     const bool audio = isAudioClip (*clip);
@@ -50,41 +50,29 @@ void ClipView::paint (juce::Graphics& g)
 
 void ClipView::paintWave (juce::Graphics& g, te::WaveAudioClip& w, juce::Rectangle<int> body)
 {
-    if (thumb == nullptr || body.isEmpty())
+    if (body.getHeight() < 4 || view.session.peaks == nullptr)
         return;
 
-    auto visible = g.getClipBounds().getIntersection (body);
-    if (visible.isEmpty())
-        return;
-
-    // Only the part of the file that is on screen is drawn: cheap even for long clips at high zoom.
     auto pos = w.getPosition();
     const double len = pos.getLength().inSeconds();
     const double off = pos.getOffset().inSeconds();
     const double w0 = (double) body.getWidth();
-    auto t0 = off + len * (visible.getX() - body.getX()) / w0;
-    auto t1 = off + len * (visible.getRight() - body.getX()) / w0;
+    const auto file = w.getPlaybackFile().getFile();
+    const bool sel = view.isSelected (w);
+    auto waveArea = body.reduced (0, 2);
+    if (! Waveform::draw (g, waveArea, *view.session.peaks, file, off, len, juce::Decibels::decibelsToGain (w.getGainDB()),
+                          sel ? Waveform::Look::selected() : Waveform::Look::normal()))
+    {
+        // still reading the file: just the centre line for now (it redraws when the waveform is ready)
+        g.setColour (Waveform::Look::normal().centre);
+        g.fillRect (body.getX(), waveArea.getCentreY(), body.getWidth(), 1);
+    }
 
-    g.setColour (view.isSelected (w) ? Theme::waveSel : Theme::wave);
-    thumb->drawChannels (g, visible.withY (body.getY()).withHeight (body.getHeight()),
-                         { te::TimePosition::fromSeconds (t0), te::TimePosition::fromSeconds (t1) },
-                         juce::Decibels::decibelsToGain (w.getGainDB()));
-
-    // the selected track's hits: a line on each attack, to line the playing up with the grid
+    // the selected track's hits: a dotted line on each attack, to line the playing up with the grid
     if (auto* track = w.getTrack(); track != nullptr && track->itemID == view.selectedTrack && view.session.hits != nullptr
         && std::abs (w.getSpeedRatio() - 1.0) < 1.0e-6)
-        if (auto hits = view.session.hits->hitsFor (w.getPlaybackFile().getFile()))
-        {
-            g.setColour (Theme::hit);
-            float lastX = -10.0f;
-            for (auto it = std::lower_bound (hits->begin(), hits->end(), t0); it != hits->end() && *it <= t1; ++it)
-            {
-                const float x = (float) (body.getX() + (*it - off) / len * w0);
-                if (x - lastX < 3.0f) continue;                  // zoomed far out: don't paint a solid block
-                g.fillRect (x, (float) body.getY(), 1.0f, (float) body.getHeight());
-                lastX = x;
-            }
-        }
+        if (auto hits = view.session.hits->hitsFor (file))
+            Waveform::drawHits (g, body, *hits, off, len, Theme::hit);
 
     // fades: darken the faded part and draw the curve
     auto fi = w.getFadeIn().inSeconds(), fo = w.getFadeOut().inSeconds();
@@ -395,18 +383,19 @@ juce::Rectangle<int> Lanes::clipBounds (te::Clip& c) const
 
 void Lanes::rebuild()
 {
-    std::map<te::EditItemID, ClipView*> existing;
-    for (auto* cv : clipViews)
-        existing[cv->clip->itemID] = cv;
+    std::map<te::EditItemID, int> existing;            // clip -> where its view is in clipViews
+    for (int i = 0; i < clipViews.size(); ++i)
+        existing[clipViews.getUnchecked (i)->clip->itemID] = i;
 
     juce::OwnedArray<ClipView> next;
     for (auto* t : view.session.tracks())
         for (auto* c : t->getClips())
         {
             auto it = existing.find (c->itemID);
-            if (it != existing.end() && it->second->clip.get() == c)
+            if (it != existing.end() && clipViews.getUnchecked (it->second)->clip.get() == c)
             {
-                next.add (clipViews.removeAndReturn (clipViews.indexOf (it->second)));
+                next.add (clipViews.getUnchecked (it->second));
+                clipViews.set (it->second, nullptr, false);    // moved over: no longer owned here
                 existing.erase (it);
             }
             else
@@ -417,7 +406,15 @@ void Lanes::rebuild()
         }
     clipViews.clear();          // whatever is left belongs to deleted clips
     clipViews.swapWith (next);
-    ++lookGeneration;           // something in the project changed: every clip draws itself again
+
+    // Clips that changed draw themselves again; the rest keep their pictures. A change that isn't inside one clip
+    // (tempo, tracks...) redraws them all.
+    for (auto* cv : clipViews)
+        if (allChanged || changedClips.count (cv->clip->itemID) > 0)
+            cv->stale = true;
+    if (allChanged) ++lookGeneration;
+    allChanged = false;
+    changedClips.clear();
 
     // forget selections of clips that are gone
     for (auto it = view.selectedClips.begin(); it != view.selectedClips.end();)
@@ -515,7 +512,7 @@ void Lanes::layoutClips()
         const bool buffer = b.getWidth() <= getWidth() + 400 && b.getHeight() <= 1024;
         if (buffer != (cv->getCachedComponentImage() != nullptr))
             cv->setBufferedToImage (buffer);
-        if (auto look = lookOf (*cv, track); look != cv->look)
+        if (auto look = lookOf (*cv, track); look != cv->look || cv->stale)
         {
             cv->look = look;
             cv->repaint();
@@ -525,6 +522,21 @@ void Lanes::layoutClips()
 
 // Selection and similar changes often only repaint the timeline: catch clips whose picture is out of date
 // before they are drawn, so they are drawn fresh in this same pass.
+void Lanes::noteChange (const juce::ValueTree& changed)
+{
+    for (auto v = changed; v.isValid(); v = v.getParent())
+    {
+        if (te::Clip::isClipState (v))
+        {
+            changedClips.insert (te::EditItemID::fromID (v));
+            return;
+        }
+        if (v.hasType (te::IDs::AUTOMATIONCURVE) || v.hasType (te::IDs::PLUGIN))
+            return;                 // automation and effects: no clip looks any different
+    }
+    allChanged = true;
+}
+
 void Lanes::refreshLooks()
 {
     for (auto* cv : clipViews)
@@ -1237,6 +1249,7 @@ void ArrangeView::editChanged()
     if (watched.isValid()) watched.removeListener (this);
     watched = view.session.edit().state;
     watched.addListener (this);
+    lanes.noteChange ({});      // a different project: everything is new
     lanes.rebuild();
     resized();
 }
@@ -1247,6 +1260,25 @@ void ArrangeView::valueTreePropertyChanged (juce::ValueTree& t, const juce::Iden
     if (t.hasType (te::IDs::TRANSPORT) || t.hasType (te::IDs::PLUGIN) || t.hasType (te::IDs::INPUTDEVICES)
         || t.hasType (te::IDs::INPUTDEVICE) || t.hasType (te::IDs::INPUTDEVICEINSTANCE) || t.hasType (te::IDs::INPUTDEVICEDESTINATION))
         return;
+    lanes.noteChange (t);
+    triggerAsyncUpdate();
+}
+
+void ArrangeView::valueTreeChildAdded (juce::ValueTree& parent, juce::ValueTree& child)
+{
+    if (! te::Clip::isClipState (child)) lanes.noteChange (parent);   // a new clip simply gets a new view
+    triggerAsyncUpdate();
+}
+
+void ArrangeView::valueTreeChildRemoved (juce::ValueTree& parent, juce::ValueTree& child, int)
+{
+    if (! te::Clip::isClipState (child)) lanes.noteChange (parent);
+    triggerAsyncUpdate();
+}
+
+void ArrangeView::valueTreeChildOrderChanged (juce::ValueTree& parent, int, int)
+{
+    lanes.noteChange (parent);
     triggerAsyncUpdate();
 }
 

@@ -2,6 +2,7 @@
 #include "Dialogs.h"
 #include "Core/AudioSetup.h"
 #include "Core/HitFinder.h"
+#include "Core/WavePeaks.h"
 
 static constexpr int barH = 44, headerW = 300, browserW = 250, rulerH = Ruler::height;
 
@@ -79,6 +80,8 @@ MainComponent::MainComponent (Session& s, juce::PropertiesFile& p) : session (s)
     session.onEditAboutToChange = [this] { releaseEdit(); };
     if (session.hits != nullptr)
         session.hits->onFound = [this] { arrange.lanes.restyleClips(); editor.repaint(); };
+    if (session.peaks != nullptr)
+        session.peaks->onReady = [this] { arrange.lanes.restyleClips(); editor.repaint(); };
     arrange.onRebuilt = [this] { checkEditors(); };
     editChanged();
     setBottomTab (settings.getIntValue ("bottomTab", 0));
@@ -106,6 +109,7 @@ MainComponent::~MainComponent()
     session.onEditChanged = nullptr;
     session.onEditAboutToChange = nullptr;
     if (session.hits != nullptr) session.hits->onFound = nullptr;
+    if (session.peaks != nullptr) session.peaks->onReady = nullptr;
     releaseEdit();
     if (rollWindow != nullptr) { rollWindow->setContentNonOwned (nullptr, false); rollWindow.reset(); }
     if (settingsWindow != nullptr) delete settingsWindow.getComponent();

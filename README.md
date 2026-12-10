@@ -63,9 +63,12 @@ and `--mouse` to also drag, click and scroll in every editor with random tools a
   - Select, box-select, move (also between tracks), Alt-drag to copy, copy/cut/paste at the playhead, and duplicate.
   - Crop either edge (audio can't go past the file), split, and add fades from the top corners.
   - Pick the takes from loop recording.
-  - **Hit markers:** select an audio track and a thin blue line sits on every hit (each pick attack, each drum hit), so you can
-    line the playing up with the bars and grid. The audio editor shows them too. Each file is analysed once in the background
-    (a fraction of a second per take) and remembered.
+  - **Waveforms:** each channel around its own centre line, the peaks with the average level brighter inside, every sample as
+    a line once you zoom in that far (zoom goes down to single samples), and red marks where a take clipped. Worked out once
+    per file in the background and kept, so projects open with their waveforms straight away.
+  - **Hit markers:** select an audio track and a thin dotted line sits on every hit (each pick attack, each drum hit), so you
+    can line the playing up with the bars and grid. Only on the selected track; the audio editor shows them too. Each file
+    is analysed once in the background (a fraction of a second per take) and remembered.
 - **Audio editor tab:** one clip, large.
   - Crop the clip, or slide the audio inside it.
   - Fades in four shapes, clip volume, normalize and reverse.
@@ -88,7 +91,7 @@ and `--mouse` to also drag, click and scroll in every editor with random tools a
   - Tempo and time signature changes in the row under the bar numbers: right-click to add one, click one to change it.
   - Move the playhead by clicking or dragging the ruler, or the playhead line itself.
 - **Zoom and scroll:**
-  - Ctrl+wheel or pinch zooms in time around the mouse.
+  - Ctrl+wheel or pinch zooms in time around the mouse, from the whole song down to single samples.
   - Shift+wheel makes tracks taller or shorter.
   - Wheel scrolls through the tracks; Alt+wheel scrolls in time.
   - **F** shows the whole song.

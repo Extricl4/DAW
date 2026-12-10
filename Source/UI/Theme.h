@@ -25,7 +25,7 @@ namespace Theme
     inline const Colour blue     { 0xff4c8dff };
     inline const Colour loop     { 0xff9fd0ff };
     inline const Colour rec      { 0xffe5484d };
-    inline const Colour hit      { 0xd94c8dff };   // hit markers on audio
+    inline const Colour hit      { 0xdde3e8ee };   // hit markers on audio: thin dotted lines
     inline const Colour muteOn   { 0xfff2c94c };
     inline const Colour soloOn   { 0xfff07a72 };
     inline const Colour armOn    { 0xffe2403a };

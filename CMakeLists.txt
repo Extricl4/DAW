@@ -68,6 +68,8 @@ target_sources(${APP_NAME} PRIVATE
     Source/Core/Session.cpp
     Source/Core/AudioSetup.cpp
     Source/Core/HitFinder.cpp
+    Source/Core/WavePeaks.cpp
+    Source/UI/Waveform.cpp
     Source/Core/SelfTest.cpp
     Source/UI/Theme.cpp
     Source/UI/Arrangement.cpp

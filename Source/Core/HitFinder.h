@@ -17,6 +17,8 @@ public:
     std::shared_ptr<const Hits> hitsFor (const juce::File&);
 
     std::function<void()> onFound;                    // called on the message thread when new hits are ready
+    void deliverNow()                                 { handleUpdateNowIfNeeded(); }   // (for tests) call onFound now if it's due
+    bool hasNews() const                              { return isUpdatePending(); }    // (for tests) found something since
 
     // The analysis itself (also used by the self-test).
     static Hits findHits (juce::AudioFormatReader&, const std::function<bool()>& shouldStop = {});

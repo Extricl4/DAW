@@ -5,6 +5,7 @@ namespace te = tracktion;
 
 class AudioSetup;
 class HitFinder;
+class WavePeaks;
 enum class TrackKind { audio, instrument, fx };
 
 // Everything about the open project: loading/saving, tracks, clips, inputs, plugins, tempo.
@@ -20,6 +21,7 @@ public:
     juce::PropertiesFile& settings;
     AudioSetup* audio = nullptr;                    // which audio device is in use (set by the app)
     std::unique_ptr<HitFinder> hits;                // where the hits (attacks) are in audio files
+    std::unique_ptr<WavePeaks> peaks;               // what audio files look like, for drawing waveforms
 
     te::Edit& edit() const                          { return *editPtr; }
     te::TransportControl& transport() const         { return editPtr->getTransport(); }

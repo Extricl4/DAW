@@ -1,4 +1,5 @@
 #include "AudioEditor.h"
+#include "Waveform.h"
 #include "Core/HitFinder.h"
 
 namespace
@@ -69,15 +70,11 @@ void AudioEditor::setClip (te::WaveAudioClip* c)
     if (c == clip.get()) return;
     if (watched.isValid()) watched.removeListener (this);
     clip = c;
-    thumb.reset();
     peakDb = -100.0f;
     watched = c != nullptr ? c->state : juce::ValueTree();
     if (watched.isValid()) watched.addListener (this);
     if (c != nullptr)
-    {
-        thumb = std::make_unique<te::SmartThumbnail> (c->edit.engine, c->getPlaybackFile(), *this, &c->edit);
         measurePeak();
-    }
     for (auto* ch : getChildren()) ch->setVisible (c != nullptr);
     updateInfo();
     resized();
@@ -151,7 +148,7 @@ void AudioEditor::paint (juce::Graphics& g)
     g.fillAll (Theme::panel);
     g.setColour (Theme::line);
     g.fillRect (0, 33, getWidth(), 1);
-    if (clip == nullptr || thumb == nullptr) return;
+    if (clip == nullptr || view.session.peaks == nullptr) return;
 
     auto b = body();
     auto pos = clip->getPosition();
@@ -175,34 +172,28 @@ void AudioEditor::paint (juce::Graphics& g)
     g.setColour (juce::Colour (0xff17181a));
     g.fillRoundedRectangle (b.toFloat(), 6.0f);
 
-    // the whole file, dim
-    g.setColour (Theme::wave.withAlpha (0.22f));
-    thumb->drawChannels (g, b.reduced (0, 4), { te::TimePosition(), te::TimePosition::fromSeconds (total) }, juce::Decibels::decibelsToGain (clip->getGainDB()));
-
-    // the part that plays, bright
+    // the whole file dim, the part that plays bright, each with a dotted line on every hit (attack)
+    const auto file = clip->getPlaybackFile().getFile();
+    const float gain = juce::Decibels::decibelsToGain (clip->getGainDB());
+    auto waveArea = b.reduced (0, 4);
     auto reg = juce::Rectangle<int>::leftTopRightBottom (secToX (off), b.getY(), secToX (off + len), b.getBottom());
+    auto hits = view.session.hits != nullptr ? view.session.hits->hitsFor (file) : nullptr;
+    {
+        juce::Graphics::ScopedSaveState outside (g);
+        g.excludeClipRegion (reg);
+        Waveform::draw (g, waveArea, *view.session.peaks, file, 0.0, total, gain, Waveform::Look::normal().withAlpha (0.35f));
+        if (hits != nullptr) Waveform::drawHits (g, b.reduced (0, 2), *hits, 0.0, total, Theme::hit.withMultipliedAlpha (0.35f));
+    }
     g.setColour (juce::Colour (0xd0282c31));
     g.fillRect (reg);
     g.saveState();
     g.reduceClipRegion (reg);
-    g.setColour (Theme::wave);
-    thumb->drawChannels (g, b.reduced (0, 4), { te::TimePosition(), te::TimePosition::fromSeconds (total) }, juce::Decibels::decibelsToGain (clip->getGainDB()));
-
-    // hits: a line on each attack
-    if (view.session.hits != nullptr)
-        if (auto hits = view.session.hits->hitsFor (clip->getPlaybackFile().getFile()))
-        {
-            int lastX = -10;
-            for (auto h : *hits)
-            {
-                const int x = secToX (h);
-                if (x - lastX < 3) continue;
-                const bool playing = h >= off && h <= off + len;
-                g.setColour (Theme::hit.withMultipliedAlpha (playing ? 1.0f : 0.35f));
-                g.fillRect (x, b.getY() + 2, 1, b.getHeight() - 4);
-                lastX = x;
-            }
-        }
+    if (! Waveform::draw (g, waveArea, *view.session.peaks, file, 0.0, total, gain, Waveform::Look::selected()))
+    {
+        g.setColour (Waveform::Look::normal().centre);
+        g.fillRect (reg.getX(), waveArea.getCentreY(), reg.getWidth(), 1);
+    }
+    if (hits != nullptr) Waveform::drawHits (g, b.reduced (0, 2), *hits, 0.0, total, Theme::hit);
 
     // fades
     const double pxs = b.getWidth() / total;

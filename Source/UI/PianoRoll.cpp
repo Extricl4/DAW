@@ -81,6 +81,34 @@ juce::Rectangle<int> PianoRoll::velArea() const
     return getLocalBounds().removeFromBottom (velH).withTrimmedLeft (keyW);
 }
 
+PianoRoll::FastSelection::FastSelection (const PianoRoll& r) : roll (r)
+{
+    if (r.fastSel != nullptr || r.clip == nullptr || r.selected.size() < 16)
+        return;                                       // already worked out, or so few that searching is just as quick
+    // notes are matched by pitch and start first, then by identity
+    auto spot = [] (const juce::ValueTree& v)
+    {
+        return std::hash<double>() ((double) v.getProperty (te::IDs::b)) ^ ((size_t) (int) v.getProperty (te::IDs::p) * (size_t) 0x9e3779b97f4a7c15ull);
+    };
+    std::unordered_multimap<size_t, int> bySpot;
+    bySpot.reserve ((size_t) r.selected.size());
+    for (int i = 0; i < r.selected.size(); ++i)
+        bySpot.emplace (spot (r.selected.getReference (i)), i);
+    for (auto* n : r.clip->getSequence().getNotes())
+    {
+        auto range = bySpot.equal_range (spot (n->state));
+        for (auto it = range.first; it != range.second; ++it)
+            if (r.selected.getReference (it->second) == n->state) { notes.insert (n); break; }
+    }
+    r.fastSel = &notes;
+    active = true;
+}
+
+PianoRoll::FastSelection::~FastSelection()
+{
+    if (active) roll.fastSel = nullptr;
+}
+
 te::MidiNote* PianoRoll::find (const juce::ValueTree& s) const
 {
     if (clip != nullptr)
@@ -92,6 +120,7 @@ te::MidiNote* PianoRoll::find (const juce::ValueTree& s) const
 juce::Array<te::MidiNote*> PianoRoll::selectedNotes() const
 {
     juce::Array<te::MidiNote*> list;
+    FastSelection fast (*this);
     if (clip != nullptr)
         for (auto* n : clip->getSequence().getNotes())
             if (isSel (*n)) list.add (n);
@@ -112,6 +141,7 @@ te::MidiNote* PianoRoll::noteAt (juce::Point<int> p, bool& onEdge) const
 {
     onEdge = false;
     if (clip == nullptr) return nullptr;
+    FastSelection fast (*this);
     auto& notes = clip->getSequence().getNotes();
     for (int i = notes.size(); --i >= 0;)
     {
@@ -221,6 +251,7 @@ void PianoRoll::paint (juce::Graphics& g)
     g.fillRect (juce::Rectangle<int>::leftTopRightBottom (juce::jmin (grid.getRight(), beatToX (cEnd)), grid.getY(), grid.getRight(), grid.getBottom()));
 
     // ---- notes: record red, brighter when louder
+    FastSelection fast (*this);
     for (auto* n : clip->getSequence().getNotes())
     {
         auto r = noteRect (*n);

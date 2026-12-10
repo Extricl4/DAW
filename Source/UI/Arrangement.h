@@ -1,5 +1,6 @@
 #pragma once
 #include "ViewState.h"
+#include <set>
 
 // One clip on the timeline. It only draws; all mouse work is done by the lanes so clips can move between tracks.
 class ClipView : public juce::Component
@@ -10,9 +11,9 @@ public:
     te::Clip::Ptr clip;
     juce::Rectangle<int> preview;         // while dragging: where the clip will land (empty = not dragging)
     juce::int64 look = 0;                 // what it was last drawn for (see Lanes::lookOf): redrawn only when that changes
+    bool stale = true;                    // the clip itself changed: draw it again
 private:
     ViewState& view;
-    std::unique_ptr<te::SmartThumbnail> thumb;
     void paintWave (juce::Graphics&, te::WaveAudioClip&, juce::Rectangle<int> body);
     void paintNotes (juce::Graphics&, te::MidiClip&, juce::Rectangle<int> body);
 };
@@ -70,6 +71,7 @@ public:
     void releaseEdit();                                  // the project is closing: drop every clip view and drag
     void cancelDrag();
     void restyleClips()                                  { ++lookGeneration; layoutClips(); }   // something every clip shows changed
+    void noteChange (const juce::ValueTree&);            // a part of the project changed: which clips that affects
 
     void mouseMove (const juce::MouseEvent&) override;
     void mouseDown (const juce::MouseEvent&) override;
@@ -90,6 +92,7 @@ public:
     std::function<void (const juce::MouseEvent&, te::AudioTrack*, te::Clip*)> onContextMenu;
 
 private:
+    friend class StressTest;
     ViewState& view;
     juce::OwnedArray<ClipView> clipViews;
 
@@ -97,6 +100,8 @@ private:
 
     struct AutoLane { te::AudioTrack::Ptr track; te::AutomatableParameter::Ptr param; juce::Rectangle<int> area; };
     int lookGeneration = 0;
+    std::set<te::EditItemID> changedClips;              // since the last rebuild
+    bool allChanged = true;
     juce::int64 lookOf (const ClipView&) const;
     juce::int64 lookOf (const ClipView&, const te::Track*) const;
     void refreshLooks();
@@ -135,6 +140,8 @@ class ArrangeView : public juce::Component,
                     private juce::ScrollBar::Listener
 {
     ViewState& view;                // first, so the members below can use it while being built
+    friend class Bench;
+    friend class StressTest;
 
 public:
     explicit ArrangeView (ViewState&);
@@ -166,9 +173,9 @@ private:
     void handleAsyncUpdate() override;
     void scrollBarMoved (juce::ScrollBar*, double) override;
     void valueTreePropertyChanged (juce::ValueTree&, const juce::Identifier&) override;
-    void valueTreeChildAdded (juce::ValueTree&, juce::ValueTree&) override        { triggerAsyncUpdate(); }
-    void valueTreeChildRemoved (juce::ValueTree&, juce::ValueTree&, int) override  { triggerAsyncUpdate(); }
-    void valueTreeChildOrderChanged (juce::ValueTree&, int, int) override          { triggerAsyncUpdate(); }
+    void valueTreeChildAdded (juce::ValueTree&, juce::ValueTree&) override;
+    void valueTreeChildRemoved (juce::ValueTree&, juce::ValueTree&, int) override;
+    void valueTreeChildOrderChanged (juce::ValueTree&, int, int) override;
     void onFrame();
     void updateScrollBars();
 };

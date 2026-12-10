@@ -1,6 +1,8 @@
 #pragma once
 #include "ViewState.h"
 #include "Widgets.h"
+#include <unordered_map>
+#include <unordered_set>
 
 // Note editor for one MIDI clip: draw, select, move, resize, erase, velocity, hear notes as you edit.
 class PianoRoll : public juce::Component,
@@ -32,6 +34,7 @@ public:
 
 private:
     friend class StressTest;
+    friend class Bench;
     enum class Tool { select, draw, erase };
     enum class Mode { none, move, resize, box, erase, velocity, draw };
 
@@ -73,7 +76,18 @@ private:
     double step() const                        { return view.grid > 0 ? view.grid : view.barLength (0); }
     juce::Rectangle<int> noteRect (te::MidiNote&) const;
     te::MidiNote* find (const juce::ValueTree&) const;
-    bool isSel (const te::MidiNote& n) const   { return selected.contains (n.state); }
+    bool isSel (const te::MidiNote& n) const   { return fastSel != nullptr ? fastSel->count (&n) > 0 : selected.contains (n.state); }
+    // For the length of one pass over all the notes (drawing, finding the note under the mouse): which notes are
+    // selected, worked out once, so a big selection doesn't make every note search the whole selection.
+    mutable const std::unordered_set<const te::MidiNote*>* fastSel = nullptr;
+    struct FastSelection
+    {
+        explicit FastSelection (const PianoRoll&);
+        ~FastSelection();
+        const PianoRoll& roll;
+        std::unordered_set<const te::MidiNote*> notes;
+        bool active = false;
+    };
     juce::Array<te::MidiNote*> selectedNotes() const;
     te::MidiNote* noteAt (juce::Point<int>, bool& onEdge) const;
     void play (int note, int vel = 100);

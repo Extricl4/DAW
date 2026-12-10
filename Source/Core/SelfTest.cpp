@@ -2,6 +2,7 @@
 // (tracks, import, split, crop, move, undo, plugins, tempo, save/reopen, render). Prints PASS/FAIL lines.
 #include "Session.h"
 #include "HitFinder.h"
+#include "WavePeaks.h"
 
 namespace
 {
@@ -276,6 +277,35 @@ int runSelfTest (te::Engine& engine, juce::PropertiesFile& props)
         { juce::String l ("hits found:"); for (auto h : found) l << " " << juce::String (h, 4); say (l); }
         check (matched == 11, "hits: all 11 plucks found (" + juce::String (matched) + "), worst " + juce::String (worst * 1000.0, 2) + " ms off");
         check (found.size() == 11, "hits: nothing else counted as a hit (" + juce::String ((int) found.size()) + " found)");
+
+        // waveforms: lowest, highest and RMS of every 64 samples, as the samples really are; kept on disk
+        std::unique_ptr<juce::AudioFormatReader> r2 (wav.createReaderFor (new juce::MemoryInputStream (mb, false), true));
+        WavePeaks::Peaks p;
+        if (r2 != nullptr) p = WavePeaks::compute (*r2);
+        const int len = b.getNumSamples(), bin = WavePeaks::Peaks::fineBin;
+        bool shape = p.length == len && p.channels == 1 && p.bins (false) == (len + bin - 1) / bin
+                     && p.bins (true) == (p.bins (false) + 31) / 32;
+        float off = 0.0f;
+        for (int k = 0; shape && k < p.bins (false); ++k)
+        {
+            float lo = 1.0f, hi = -1.0f;
+            double sq = 0.0;
+            for (int i = k * bin; i < std::min (len, (k + 1) * bin); ++i)
+            {
+                const float v = b.getSample (0, i);
+                lo = std::min (lo, v); hi = std::max (hi, v); sq += (double) v * v;
+            }
+            const float rms = (float) std::sqrt (sq / (std::min (len, (k + 1) * bin) - k * bin));
+            const auto* d = &p.fine[(size_t) (k * 3)];
+            off = std::max ({ off, std::abs (d[0] / 32767.0f - lo), std::abs (d[1] / 32767.0f - hi), std::abs (d[2] / 32767.0f - rms) });
+        }
+        check (shape && off < 3.0f / 32767.0f, "waveform: lowest, highest and RMS match the samples (off by "
+                                               + juce::String (off * 32767.0f, 2) + "/32767)");
+        auto pf = tmp.getChildFile ("test.peaks");
+        WavePeaks::Peaks back;
+        check (WavePeaks::save (p, "file|1|2", pf) && WavePeaks::load (back, "file|1|2", pf) && back.fine == p.fine
+               && back.coarse == p.coarse && back.length == p.length && back.sampleRate == p.sampleRate, "waveform: saved and read back the same");
+        check (! WavePeaks::load (back, "file|1|3", pf), "waveform: a file that changed isn't drawn from its old save");
     }
 
     {
