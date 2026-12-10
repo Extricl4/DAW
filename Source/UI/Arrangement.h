@@ -151,7 +151,8 @@ private:
     struct LiveTake
     {
         te::EditItemID track;
-        te::RecordingThumbnailManager::Thumbnail::Ptr thumb;
+        te::RecordingThumbnailManager::Thumbnail::Ptr thumb;     // audio: the waveform so far (MIDI: none)
+        double punch = 0;                               // MIDI: where the take started (seconds)
         juce::Rectangle<int> drawn;                     // where it was last drawn
         double fileStart = 0;                           // the second of the recording at the left edge (loop passes)
         double editStart = 0;                           // and where that is in the song (seconds)

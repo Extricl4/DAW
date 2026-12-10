@@ -30,6 +30,21 @@ public:
     ~PluginWindow() override;
     void closeButtonPressed() override              { plugin.windowState->closeWindowExplicitly(); }
     void moved() override;
+    // the song's main keys (space to play, undo, save) still work while a plugin window is in front, unless the
+    // plugin's own screen takes them
+    static inline std::function<bool (const juce::KeyPress&)> songKeys;
+    bool keyPressed (const juce::KeyPress& k) override
+    {
+        const auto cmd = k.getModifiers().isCommandDown();
+        const auto code = (int) juce::CharacterFunctions::toUpperCase ((juce::juce_wchar) k.getKeyCode());
+        if (songKeys && (k == juce::KeyPress::spaceKey || (cmd && (code == 'Z' || code == 'Y' || code == 'S'))))
+        {
+            // afterwards, not from inside this window: an undo can remove this very plugin, and its window with it
+            juce::MessageManager::callAsync ([k] { if (songKeys) songKeys (k); });
+            return true;
+        }
+        return juce::DocumentWindow::keyPressed (k);
+    }
     void recreateEditor();
     bool hasEditor() const                          { return editor != nullptr; }
 private:
@@ -49,6 +64,7 @@ private:
     te::Plugin& plugin;
     std::unique_ptr<te::Plugin::EditorComponent> editor;
     Content content { *this };
+    juce::TooltipWindow tips { &content, 700 };     // the title bar buttons' tips
     DButton power { DButton::Kind::ib, {}, Theme::Icons::power }, pin { DButton::Kind::ib, {}, Theme::Icons::pin },
             close { DButton::Kind::ib, {}, Theme::Icons::x };
     juce::String info;

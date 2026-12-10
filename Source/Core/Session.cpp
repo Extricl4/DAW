@@ -471,12 +471,9 @@ void Session::setInput (te::AudioTrack& t, int index)
         // remembered as the channel(s) of that input, then applied like any other input choice
         auto* inst = list[index];
         auto* wd = inst != nullptr ? dynamic_cast<te::WaveInputDevice*> (&inst->getInputDevice()) : nullptr;
-        t.state.setProperty (inputProp, firstChannelOf (inst), nullptr);
         if (wd != nullptr && wd->isStereoPair() != isStereo (t))
-        {
-            t.state.setProperty (stereoProp, wd->isStereoPair(), nullptr);
-            applyMonoPlugin (t);
-        }
+            setStereo (t, wd->isStereoPair());          // its own undo step: the setting and the hidden mono stage go back together
+        t.state.setProperty (inputProp, firstChannelOf (inst), nullptr);
         applyInputs();
         return;
     }

@@ -816,10 +816,11 @@ juce::Rectangle<int> Lanes::liveArea (LiveTake& lt) const
     auto tracks = view.session.tracks();
     int idx = -1;
     for (int i = 0; i < tracks.size(); ++i) if (tracks[i]->itemID == lt.track) idx = i;
-    if (idx < 0 || lt.thumb == nullptr) return {};
+    if (idx < 0) return {};
     auto& tc = view.session.transport();
-    const double punch = lt.thumb->punchInTime.inSeconds();
-    const double len = lt.thumb->thumb->getTotalLength();
+    const double punch = lt.thumb != nullptr ? lt.thumb->punchInTime.inSeconds() : lt.punch;
+    const double len = lt.thumb != nullptr ? lt.thumb->thumb->getTotalLength()
+                                           : juce::jmax (0.0, tc.getPosition().inSeconds() - punch);
     double a = punch, b = punch + len;
     lt.fileStart = 0;
     if (tc.looping)
@@ -859,7 +860,21 @@ void Lanes::updateLiveTakes()
     for (auto* t : view.session.tracks())
         for (auto* idi : edit.getEditInputDevices().getDevicesForTargetTrack (*t))
         {
-            if (idi->getInputDevice().getDeviceType() != te::InputDevice::waveDevice || ! idi->isRecording (t->itemID))
+            if (! idi->isRecording (t->itemID))
+                continue;
+            const auto type = idi->getInputDevice().getDeviceType();
+            if (type == te::InputDevice::physicalMidiDevice || type == te::InputDevice::virtualMidiDevice)
+            {
+                // MIDI: the part being recorded grows with the playhead
+                LiveTake lt;
+                lt.track = t->itemID;
+                lt.punch = idi->getPunchInTime (t->itemID).inSeconds();
+                for (auto& old : liveTakes)
+                    if (old.track == t->itemID && old.thumb == nullptr) lt.drawn = old.drawn;
+                now.push_back (lt);
+                continue;
+            }
+            if (type != te::InputDevice::waveDevice)
                 continue;
             auto f = idi->getRecordingFile (t->itemID);
             if (f == juce::File())
@@ -901,19 +916,34 @@ void Lanes::paintLiveTakes (juce::Graphics& g)
     for (auto& lt : liveTakes)
     {
         auto area = lt.drawn;
-        if (area.isEmpty() || lt.thumb == nullptr || ! g.clipRegionIntersects (area)) continue;
+        if (area.isEmpty() || ! g.clipRegionIntersects (area)) continue;
         auto r = area.toFloat();
         // like a part, in record red: the name strip, the waveform growing below it
         g.setColour (Theme::rec.withAlpha (0.16f));
         g.fillRoundedRectangle (r, 4.0f);
-        g.setColour (Theme::rec.withAlpha (0.55f));
-        g.fillRoundedRectangle (r.withHeight (16.0f), 4.0f);
-        g.fillRect (r.withTrimmedTop (8.0f).withHeight (8.0f));
-        g.setColour (Theme::text);
-        g.setFont (Theme::font (10.5f, 600));
-        g.drawText ("Recording", area.withHeight (16).reduced (6, 0), juce::Justification::centredLeft, false);   // no "...": it is drawn a strip at a time
+        {
+            juce::Path head;                            // the name strip: round top corners, square bottom
+            head.addRoundedRectangle (r.getX(), r.getY(), r.getWidth(), 16.0f, 4.0f, 4.0f, true, true, false, false);
+            g.setColour (Theme::rec.withAlpha (0.55f));
+            g.fillPath (head);
+        }
+        {
+            // the label is laid out at its full width and cut by the take's edge, so drawing it a strip at a time
+            // (as the take grows) always puts the same letters in the same places
+            juce::Graphics::ScopedSaveState ss (g);
+            g.reduceClipRegion (area);
+            g.setColour (Theme::text);
+            g.setFont (Theme::font (10.5f, 600));
+            g.drawText ("Recording", juce::Rectangle<int> (area.getX() + 6, area.getY(), 200, 16), juce::Justification::centredLeft, false);
+        }
 
         auto body = area.reduced (1, 1).withTrimmedTop (16).withTrimmedBottom (1);
+        if (lt.thumb == nullptr)
+        {
+            g.setColour (Theme::rec);
+            g.drawRoundedRectangle (r.reduced (0.5f), 4.0f, 1.0f);
+            continue;                                   // MIDI: the notes appear when the take ends
+        }
         auto* th = lt.thumb->thumb.get();
         const int chans = juce::jmax (1, th->getNumChannels());
         const double secs = th->getTotalLength();

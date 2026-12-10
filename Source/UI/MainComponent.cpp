@@ -3,6 +3,7 @@
 #include "Waveform.h"
 #include "Core/AudioSetup.h"
 #include "Core/Updater.h"
+#include "PluginWindows.h"
 #include "Core/HitFinder.h"
 #include "Core/WavePeaks.h"
 
@@ -25,14 +26,6 @@ MainComponent::MainComponent (Session& s, juce::PropertiesFile& p) : session (s)
     showTracks = settings.getBoolValue ("showTracks", true);
     bottomH = ctrlH;
     view.follow = settings.getBoolValue ("follow", true);
-    if (rollWindow != nullptr)
-    {
-        // the piano roll window's title follows the part it shows
-        auto* c = roll.getClip();
-        auto name = c != nullptr && c->getTrack() != nullptr ? c->getTrack()->getName() : juce::String ("no part");
-        auto title = juce::String::fromUTF8 ("Piano roll \xc2\xb7 ") + name + "  -  " + APP_NAME;
-        if (rollWindow->getName() != title) rollWindow->setName (title);
-    }
 
     // ---- top bar
     top.onFileMenu = [this] { fileMenu(); };
@@ -106,6 +99,7 @@ MainComponent::MainComponent (Session& s, juce::PropertiesFile& p) : session (s)
     browser.setSettings (settings);
 
     roll.onOtherKey = [this] (const juce::KeyPress& k) { return keyPressed (k); };
+    PluginWindow::songKeys = [this] (const juce::KeyPress& k) { return keyPressed (k); };
     juce::Desktop::getInstance().addFocusChangeListener (this);
     view.addChangeListener (this);
     session.onEditChanged = [this] { editChanged(); };
@@ -138,6 +132,7 @@ MainComponent::~MainComponent()
 {
     Updater::events().removeChangeListener (this);
     Updater::onRestartRequested = nullptr;
+    PluginWindow::songKeys = nullptr;
     juce::Desktop::getInstance().removeFocusChangeListener (this);
     view.removeChangeListener (this);
     session.onEditChanged = nullptr;
@@ -300,6 +295,26 @@ void MainComponent::timerCallback()
     }
 
     view.follow = settings.getBoolValue ("follow", true);
+    if (settings.getBoolValue ("autoUpdate", true) && Updater::thisBuild() > 0)
+    {
+        // left open for days: look for a new version every four hours
+        const auto now = juce::Time::getMillisecondCounter();
+        if (lastUpdateLook == 0) lastUpdateLook = now;
+        if (now - lastUpdateLook > 4u * 3600u * 1000u)
+        {
+            lastUpdateLook = now;
+            Updater::start (false);
+        }
+    }
+    if (rollWindow != nullptr)
+    {
+        // the piano roll window's title follows the part it shows
+        auto* c = roll.getClip();
+        auto name = c != nullptr && c->getTrack() != nullptr ? c->getTrack()->getName() : juce::String ("no part");
+        auto title = juce::String::fromUTF8 ("Piano roll \xc2\xb7 ") + name + "  -  " + APP_NAME;
+        if (rollWindow->getName() != title) rollWindow->setName (title);
+    }
+
     if (setTitle)
         setTitle (session.getTitle() + (session.hasUnsavedChanges() ? " *" : "") + "  -  " + APP_NAME
                   + (session.pluginsOff ? "  (plugins off: safe start)" : ""));
@@ -420,15 +435,36 @@ bool MainComponent::startAudioIfNeeded()
 void MainComponent::offerUpdateRestart()
 {
     auto st = Updater::status();
-    if (st.state != Updater::State::installed || st.build == updatePrompted)
+    const bool installed = st.state == Updater::State::installed, blocked = st.state == Updater::State::cantInstall;
+    if ((! installed && ! blocked) || st.build == updatePrompted)
         return;
-    // not in the middle of something: a take, a dialog
-    if (session.transport().isRecording() || Dialogs::isDialogOpen() || juce::ModalComponentManager::getInstance()->getNumModalComponents() > 0)
+    if (blocked && settings.getIntValue ("updateNoticeBuild", -1) == st.build)
+        return;                                       // told about this one already (it stays on the Updates page)
+    // not in the middle of something: playing, a take, a dialog
+    if (session.transport().isPlaying() || session.transport().isRecording() || Dialogs::isDialogOpen()
+        || juce::ModalComponentManager::getInstance()->getNumModalComponents() > 0)
     {
         juce::Timer::callAfterDelay (3000, [safe = juce::Component::SafePointer<MainComponent> (this)] { if (safe != nullptr) safe->offerUpdateRestart(); });
         return;
     }
     updatePrompted = st.build;
+    if (blocked)
+    {
+        settings.setValue ("updateNoticeBuild", st.build);
+        // a new version is out but can't be put in place here (a folder Windows protects, say): say so once
+        auto o = juce::MessageBoxOptions().withIconType (juce::MessageBoxIconType::InfoIcon)
+                                          .withTitle ("A new version is out")
+                                          .withMessage ("Build " + juce::String (st.build) + " of " + APP_NAME + " is ready, but it couldn't be installed by itself:\n"
+                                                        + st.message + "\n\nDownload it from its page and unzip it over this one.")
+                                          .withButton ("Open the download page")
+                                          .withButton ("Later")
+                                          .withAssociatedComponent (this);
+        juce::AlertWindow::showAsync (o, [url = st.pageUrl] (int r)
+        {
+            if (r == 1) juce::URL (url.isNotEmpty() ? url : "https://github.com/Extricl4/DAW/releases/latest").launchInDefaultBrowser();
+        });
+        return;
+    }
     auto opts = juce::MessageBoxOptions().withIconType (juce::MessageBoxIconType::InfoIcon)
                                          .withTitle ("Update installed")
                                          .withMessage ("Build " + juce::String (st.build) + " of " + APP_NAME + " is installed.\n\n"
@@ -573,12 +609,16 @@ namespace
             setContentNonOwned (&r, false);
             setResizable (true, false);
             setResizeLimits (640, 360, 16000, 16000);
+            tips = std::make_unique<juce::TooltipWindow> (this, 600);     // its buttons' tips (the main window's don't reach here)
+            tips->setOpaque (false);
         }
         ~RollWindow() override
         {
             props.setValue ("rollWindow", getWindowStateAsString());     // where it was, and if it filled the screen
+            tips.reset();
             setContentNonOwned (nullptr, false);
         }
+        std::unique_ptr<juce::TooltipWindow> tips;
         void closeButtonPressed() override { juce::MessageManager::callAsync ([f = onClose] { f(); }); }
         std::function<void()> onClose;
         juce::PropertiesFile& props;

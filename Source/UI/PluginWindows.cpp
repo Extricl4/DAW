@@ -69,6 +69,7 @@ PluginWindow::PluginWindow (te::Plugin& p)
     : juce::DocumentWindow (p.getName(), Theme::panel, 0, true),
       plugin (p)
 {
+    tips.setOpaque (false);
     setUsingNativeTitleBar (false);
     setTitleBarHeight (0);
     for (auto* b : { &power, &pin, &close })
@@ -92,6 +93,17 @@ PluginWindow::PluginWindow (te::Plugin& p)
     recreateEditor();
     auto pos = plugin.windowState->lastWindowBounds.has_value() ? plugin.windowState->lastWindowBounds->getPosition()
                                                                 : plugin.windowState->choosePositionForPluginWindow();
+    {
+        // where it was last time may be on a screen that's gone now: its title bar must be reachable to move it
+        auto& displays = juce::Desktop::getInstance().getDisplays();
+        auto onScreen = displays.getRectangleList (true);
+        onScreen.clipTo (juce::Rectangle<int> (pos.x, pos.y, getWidth(), Content::barH));
+        if (onScreen.getBounds().getWidth() < 120 || onScreen.getBounds().getHeight() < Content::barH / 2)
+            if (auto* d = displays.getPrimaryDisplay())
+                pos = d->userArea.getCentre() - juce::Point<int> (getWidth() / 2, juce::jmin (getHeight(), d->userArea.getHeight()) / 2);
+        if (auto* d = displays.getDisplayForPoint (pos))
+            pos.y = juce::jmax (pos.y, d->userArea.getY());          // never above the top of the screen
+    }
     setTopLeftPosition (pos);
     setVisible (true);
     storeBounds = true;

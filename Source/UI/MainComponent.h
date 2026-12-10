@@ -56,6 +56,7 @@ private:
     juce::uint32 checkSoundAt = 0;                  // a moment after Play: is sound flowing? (0 = nothing to check)
     bool wasActive = true, noSoundShown = false;
     int updatePrompted = -1;                        // the build "Restart now?" was asked about
+    juce::uint32 lastUpdateLook = 0;
     void restartIntoUpdate();                       // asks to save, then closes; the new version opens the same project
     void offerUpdateRestart();
     juce::uint32 lastAutoRetry = 0;

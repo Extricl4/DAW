@@ -2,6 +2,7 @@
 // Prints PASS/FAIL lines (also written to ObsidianDAW-uitest.txt in the temp folder) and quits with 0 when all pass.
 #include "MainComponent.h"
 #include "Core/HitFinder.h"
+#include "PluginWindows.h"
 
 class UITest : private juce::Timer
 {
@@ -169,6 +170,50 @@ private:
                        && std::abs (right->getPosition().getStart().inSeconds() - (third - Lanes::hitLead)) < 1.0e-6,
                        "splitting near a hit cuts just before it");
                 mc.view.tool = ViewState::Tool::select;
+
+                // A plugin window in front: space still plays and stops the song.
+                mc.addPluginByKey ("builtin:reverb", track());
+                for (auto* p : track()->pluginList.getPlugins())
+                    if (p->getPluginType() == te::ReverbPlugin::xmlTypeName)
+                    {
+                        p->windowState->lastWindowBounds = juce::Rectangle<int> (9000, -4000, 500, 300);   // on a screen that's gone
+                        p->showWindowExplicitly();
+                    }
+                ticks = 0;
+                stage = 4;
+                break;
+            }
+            case 4:
+            {
+                PluginWindow* w = nullptr;
+                for (int i = 0; i < juce::TopLevelWindow::getNumTopLevelWindows(); ++i)
+                    if (auto* p = dynamic_cast<PluginWindow*> (juce::TopLevelWindow::getTopLevelWindow (i))) w = p;
+                if (w == nullptr)
+                {
+                    if (ticks > 60) { check (false, "a plugin's window opens"); finish(); }
+                    break;
+                }
+                {
+                    auto area = juce::Desktop::getInstance().getDisplays().getRectangleList (true);
+                    area.clipTo (w->getBounds().withHeight (34));
+                    check (area.getBounds().getWidth() >= 120 && area.getBounds().getHeight() >= 17,
+                           "a plugin window last seen on a screen that's gone opens where it can be reached (" + w->getBounds().toString() + ")");
+                }
+                // Ctrl+Z there undoes adding that very plugin: its window goes with it, safely
+                w->keyPressed (juce::KeyPress ('z', juce::ModifierKeys::commandModifier, 0));
+                ticks = 0;
+                stage = 5;
+                break;
+            }
+            case 5:
+            {
+                if (ticks < 10) break;
+                bool reverb = false, window = false;
+                for (auto* p : track()->pluginList.getPlugins())
+                    reverb |= p->getPluginType() == te::ReverbPlugin::xmlTypeName;
+                for (int i = 0; i < juce::TopLevelWindow::getNumTopLevelWindows(); ++i)
+                    window |= dynamic_cast<PluginWindow*> (juce::TopLevelWindow::getTopLevelWindow (i)) != nullptr;
+                check (! reverb && ! window, "Ctrl+Z in a plugin window undoes the song's last step (here: adding that plugin, whose window closes)");
                 finish();
                 break;
             }
