@@ -70,6 +70,7 @@ target_sources(${APP_NAME} PRIVATE
     Source/Core/HitFinder.cpp
     Source/Core/WavePeaks.cpp
     Source/UI/Waveform.cpp
+    Source/UI/UITest.cpp
     Source/Core/SelfTest.cpp
     Source/UI/Theme.cpp
     Source/UI/Arrangement.cpp

@@ -34,6 +34,7 @@ public:
 private:
     friend class StressTest;
     friend class Bench;
+    friend class UITest;
     Session& session;
     juce::PropertiesFile& settings;
     ViewState view { session };

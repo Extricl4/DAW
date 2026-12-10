@@ -78,6 +78,7 @@ public:
     void mouseDrag (const juce::MouseEvent&) override;
     void mouseUp (const juce::MouseEvent&) override;
     void mouseDoubleClick (const juce::MouseEvent&) override;
+    void mouseExit (const juce::MouseEvent&) override;
 
     bool isInterestedInFileDrag (const juce::StringArray&) override;
     void fileDragMove (const juce::StringArray&, int x, int y) override;
@@ -130,6 +131,20 @@ private:
     bool fits (te::Clip&, te::AudioTrack&) const;
     void updatePreviews();
     void commit();
+
+    // Snapping to hits (the attacks in audio), with the grid on:
+    //  - moving an audio clip: the hit nearest to where you grabbed it lands on the grid (else the clip's start does)
+    //  - cropping and splitting near a hit: the cut goes just before it, so the attack stays whole
+    friend class UITest;
+    static constexpr double hitLead = 0.003;            // seconds between a cut and the hit after it
+    static constexpr int grabRange = 60, cutRange = 10; // how near (pixels) a hit must be to be used
+    double snapAnchor = -1.0;                           // moving: the beat of the hit that lands on the grid (-1 = none)
+    double snapMark = -1.0;                             // a hit being snapped, drawn as a line while dragging (-1 = none)
+    double splitMark = -1.0;                            // split tool: where a click would cut (-1 = none)
+    std::vector<double> hitBeats (te::Clip&) const;     // the clip's hits, as beats in the song
+    double hitNear (te::Clip&, int x, int maxPx) const; // beat of the hit nearest to x, or -1
+    double cutBeat (te::Clip*, int x, double& hitUsed) const;   // where a cut at x goes (hitUsed: the hit it went before, or -1)
+    void setMark (double& mark, double beat);           // moves a marker line, repainting only where it was and is
 };
 
 // The whole timeline area: ruler, lanes, playhead and scroll bars.
@@ -142,6 +157,7 @@ class ArrangeView : public juce::Component,
     ViewState& view;                // first, so the members below can use it while being built
     friend class Bench;
     friend class StressTest;
+    friend class UITest;
 
 public:
     explicit ArrangeView (ViewState&);

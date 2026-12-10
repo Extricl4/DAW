@@ -6,6 +6,7 @@
 int runSelfTest (te::Engine&, juce::PropertiesFile&);
 void startStressTest (MainComponent&, Session&, const juce::String& commandLine);
 void startBench (MainComponent&, Session&);
+void startUITest (MainComponent&, Session&);
 void makeDemoProject (Session&);
 
 namespace
@@ -163,7 +164,7 @@ public:
             session->newProject();
             makeDemoProject (*session);
         }
-        else if (commandLine.contains ("--stress") || commandLine.contains ("--bench"))
+        else if (commandLine.contains ("--stress") || commandLine.contains ("--bench") || commandLine.contains ("--uitest"))
         {
             session->newProject();
         }
@@ -212,6 +213,9 @@ public:
 
         if (commandLine.contains ("--bench") && window->main != nullptr)
             startBench (*window->main, *session);
+
+        if (commandLine.contains ("--uitest") && window->main != nullptr)
+            startUITest (*window->main, *session);
 
         if (commandLine.contains ("--stress") && window->main != nullptr)
             startStressTest (*window->main, *session, commandLine);

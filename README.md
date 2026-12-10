@@ -26,6 +26,7 @@ Later builds only recompile what changed. The app is `build\MyDAW_artefacts\Rele
 `MyDAW.exe --selftest` checks the engine side and prints PASS/FAIL lines. `MyDAW.exe --demo` opens a small project with audio, MIDI and an FX track.
 `MyDAW.exe --stress=3000` makes thousands of random edits with the whole app running, to find crashes (add `--seed=N` to repeat a run,
 and `--mouse` to also drag, click and scroll in every editor with random tools and modifier keys).
+`MyDAW.exe --uitest` drags, crops and splits clips in the real window and checks where they end up.
 `MyDAW.exe --crashtest` crashes on purpose after 2.5 seconds, to check the crash report and the backup.
 
 ## Sound and recording quality
@@ -69,6 +70,9 @@ and `--mouse` to also drag, click and scroll in every editor with random tools a
   - **Hit markers:** select an audio track and a thin dotted line sits on every hit (each pick attack, each drum hit), so you
     can line the playing up with the bars and grid. Only on the selected track; the audio editor shows them too. Each file
     is analysed once in the background (a fraction of a second per take) and remembered.
+  - **Snap to hits** (with snap on): grab an audio clip near a hit and drag it: that hit lands on the grid (a blue line shows
+    which). Grabbed away from the hits, the clip's start snaps as usual. Cropping or splitting near a hit cuts 3 ms before it,
+    so the attack stays whole (the split tool shows where it will cut).
 - **Audio editor tab:** one clip, large.
   - Crop the clip, or slide the audio inside it.
   - Fades in four shapes, clip volume, normalize and reverse.

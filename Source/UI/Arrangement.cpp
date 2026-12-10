@@ -430,9 +430,63 @@ void Lanes::releaseEdit()
     clipViews.clear();
 }
 
+std::vector<double> Lanes::hitBeats (te::Clip& c) const
+{
+    std::vector<double> beats;
+    auto* w = dynamic_cast<te::WaveAudioClip*> (&c);
+    if (w == nullptr || view.session.hits == nullptr || std::abs (w->getSpeedRatio() - 1.0) > 1.0e-6)
+        return beats;
+    auto hits = view.session.hits->hitsFor (w->getPlaybackFile().getFile());
+    if (hits == nullptr)
+        return beats;                       // not known yet (it starts finding them)
+    auto pos = w->getPosition();
+    const double off = pos.getOffset().inSeconds(), len = pos.getLength().inSeconds(), start = pos.getStart().inSeconds();
+    for (auto h : *hits)
+        if (h >= off && h <= off + len)
+            beats.push_back (view.toBeat (te::TimePosition::fromSeconds (start + h - off)));
+    return beats;
+}
+
+double Lanes::hitNear (te::Clip& c, int x, int maxPx) const
+{
+    double best = -1.0, bestDist = maxPx + 0.5;
+    for (auto b : hitBeats (c))
+        if (auto d = std::abs (view.beatToX (b) - x); d < bestDist) { bestDist = d; best = b; }
+    return best;
+}
+
+double Lanes::cutBeat (te::Clip* c, int x, double& hitUsed) const
+{
+    hitUsed = -1.0;
+    if (view.snap && c != nullptr)
+        if (auto h = hitNear (*c, x, cutRange); h >= 0.0)
+        {
+            hitUsed = h;
+            auto t = view.toTime (h) - te::TimeDuration::fromSeconds (hitLead);
+            return juce::jmax (0.0, view.toBeat (juce::jmax (te::TimePosition(), t)));
+        }
+    return view.snapBeat (view.xToBeat (x));
+}
+
+void Lanes::setMark (double& mark, double beat)
+{
+    if (mark == beat) return;
+    for (auto b : { mark, beat })
+        if (b >= 0.0)
+            repaint ((int) std::floor (view.beatToX (b)) - 2, 0, 5, getHeight());
+    mark = beat;
+}
+
+void Lanes::mouseExit (const juce::MouseEvent&)
+{
+    setMark (splitMark, -1.0);
+}
+
 void Lanes::cancelDrag()
 {
     for (auto* cv : clipViews) cv->preview = {};
+    snapAnchor = -1.0;
+    setMark (snapMark, -1.0);
     mode = Mode::none;
     dragLane = {};
     dragPoint = -1;
@@ -749,6 +803,18 @@ void Lanes::paintOverChildren (juce::Graphics& g)
         g.setColour (Theme::blue);
         g.drawRect (band, 1);
     }
+
+    // a hit being snapped (blue), and where the split tool would cut (white)
+    auto line = [&] (double beat, juce::Colour c)
+    {
+        const int x = (int) std::floor (view.beatToX (beat));
+        g.setColour (c.withAlpha (0.25f));
+        g.fillRect (x - 1, 0, 3, getHeight());
+        g.setColour (c);
+        g.fillRect (x, 0, 1, getHeight());
+    };
+    if (snapMark >= 0.0) line (snapMark, Theme::blue);
+    if (splitMark >= 0.0 && view.tool == ViewState::Tool::split && mode == Mode::none) line (splitMark, Theme::text);
 }
 
 Lanes::Hit Lanes::hitTest (juce::Point<int> p) const
@@ -786,9 +852,16 @@ void Lanes::mouseMove (const juce::MouseEvent& e)
         return;
     }
     auto hit = hitTest (e.getPosition());
+    if (view.tool != ViewState::Tool::split) setMark (splitMark, -1.0);
     switch (view.tool)
     {
-        case ViewState::Tool::split: setMouseCursor (hit.clip ? MC::IBeamCursor : MC::NormalCursor); return;
+        case ViewState::Tool::split:
+        {
+            setMouseCursor (hit.clip ? MC::IBeamCursor : MC::NormalCursor);
+            double unused;
+            setMark (splitMark, hit.clip != nullptr ? cutBeat (hit.clip, e.x, unused) : -1.0);
+            return;
+        }
         case ViewState::Tool::erase: setMouseCursor (hit.clip ? MC::PointingHandCursor : MC::NormalCursor); return;
         case ViewState::Tool::draw:
             if (hit.clip == nullptr) { auto* t = trackAt (e.y); setMouseCursor (t && Session::kindOf (*t) == TrackKind::instrument ? MC::CrosshairCursor : MC::NormalCursor); return; }
@@ -858,7 +931,8 @@ void Lanes::mouseDown (const juce::MouseEvent& e)
 
     if (view.tool == ViewState::Tool::split && hit.clip != nullptr)
     {
-        auto at = view.toTime (view.snapBeat (downBeat));
+        double unused;
+        auto at = view.toTime (cutBeat (hit.clip, downPos.x, unused));
         auto list = view.isSelected (*hit.clip) ? view.selectedClipList() : juce::Array<te::Clip*> { hit.clip };
         view.session.mark ("Split");
         view.session.splitAt (list, at);
@@ -902,6 +976,8 @@ void Lanes::mouseDown (const juce::MouseEvent& e)
         view.selectedClips = { hit.clip->itemID };
         view.changed();
     }
+    else if (view.snap)
+        snapAnchor = hitNear (*hit.clip, downPos.x, grabRange);     // the attack you grabbed it by
 }
 
 void Lanes::mouseDrag (const juce::MouseEvent& e)
@@ -964,8 +1040,18 @@ void Lanes::mouseDrag (const juce::MouseEvent& e)
 
     if (mode == Mode::move)
     {
-        deltaBeats = view.snapBeat (s0 + (beat - downBeat)) - s0;
-        if (s0 + deltaBeats < 0) deltaBeats = -s0;
+        if (view.snap && snapAnchor < 0.0)
+            snapAnchor = hitNear (*grabbed, downPos.x, grabRange);  // the hits may have only just been found
+        double mark = -1.0;
+        if (view.snap && snapAnchor >= 0.0)
+        {
+            mark = view.snapBeat (snapAnchor + (beat - downBeat));   // the hit lands on the grid
+            deltaBeats = mark - snapAnchor;
+        }
+        else
+            deltaBeats = view.snapBeat (s0 + (beat - downBeat)) - s0;
+        if (s0 + deltaBeats < 0) { deltaBeats = -s0; mark = -1.0; }
+        setMark (snapMark, mark);
         auto tracks = view.session.tracks();
         int from = tracks.indexOf (dynamic_cast<te::AudioTrack*> (grabbed->getTrack()));
         int to = view.trackIndexAt (e.y);
@@ -986,14 +1072,20 @@ void Lanes::mouseDrag (const juce::MouseEvent& e)
             double lo = 0.0;
             if (auto* w = dynamic_cast<te::WaveAudioClip*> (grabbed.get()))
                 lo = view.toBeat (w->getPosition().getStartOfSource());         // can't crop past the start of the file
-            deltaBeats = juce::jlimit (juce::jmin (juce::jmax (0.0, lo), s0), juce::jmax (s0, e0 - minLen), view.snapBeat (beat)) - s0;   // never before 0 or the file start
+            double used;
+            const auto want = cutBeat (grabbed.get(), e.x, used);
+            deltaBeats = juce::jlimit (juce::jmin (juce::jmax (0.0, lo), s0), juce::jmax (s0, e0 - minLen), want) - s0;   // never before 0 or the file start
+            setMark (snapMark, std::abs (s0 + deltaBeats - want) < 1.0e-9 ? used : -1.0);
         }
         else
         {
             double hi = 1.0e9;
             if (auto* w = dynamic_cast<te::WaveAudioClip*> (grabbed.get()))
                 hi = view.toBeat (w->getPosition().getStartOfSource() + w->getSourceLength());   // or past its end
-            deltaBeats = juce::jlimit (juce::jmin (e0, s0 + minLen), juce::jmax (e0, hi), view.snapBeat (beat)) - e0;
+            double used;
+            const auto want = cutBeat (grabbed.get(), e.x, used);
+            deltaBeats = juce::jlimit (juce::jmin (e0, s0 + minLen), juce::jmax (e0, hi), want) - e0;
+            setMark (snapMark, std::abs (e0 + deltaBeats - want) < 1.0e-9 ? used : -1.0);
         }
     }
     else if (mode == Mode::fadeIn || mode == Mode::fadeOut)

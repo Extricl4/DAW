@@ -58,6 +58,15 @@ jobs:
             throw "self-test failed (exit code $($p.ExitCode))"
           }
 
+      - name: UI test (dragging, cropping and splitting clips in the real window)
+        shell: pwsh
+        run: |
+          $exe = "build\MyDAW_artefacts\Release\MyDAW.exe"
+          $p = Start-Process -FilePath $exe -ArgumentList "--uitest" -PassThru
+          if (-not $p.WaitForExit(300000)) { Stop-Process -Id $p.Id -Force; throw "UI test timed out" }
+          Get-Content "$env:TEMP\MyDAW-uitest.txt" -ErrorAction SilentlyContinue
+          if ($p.ExitCode -ne 0) { throw "UI test failed (exit code $($p.ExitCode))" }
+
       - name: Stress test (random edits with the whole app running)
         shell: pwsh
         continue-on-error: true
