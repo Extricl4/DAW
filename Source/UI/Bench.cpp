@@ -213,7 +213,6 @@ private:
             }
         row ("  of which: placing the clips", timeIt (10, [&] { v.scrollBeats = (beats += 0.5); lanes.repaint(); lanes.layoutClips(); }));
         row ("  redraw, nothing changed", timeIt (10, [&] { snap (lanes, lanes.getLocalBounds()); }));
-        row ("header meters, one tick (all tracks)", timeIt (50, [&] { for (auto* h : mc.headers.getChildren()) if (auto* th = dynamic_cast<TrackHeader*> (h)) th->tickMeter(); }));
     }
 
     void timerCallback() override

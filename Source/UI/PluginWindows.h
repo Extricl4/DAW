@@ -1,5 +1,6 @@
 #pragma once
 #include "Theme.h"
+#include "Widgets.h"
 
 // Knobs for the built-in effects, which have no screen of their own.
 class GenericPluginEditor : public te::Plugin::EditorComponent, private juce::Timer
@@ -20,8 +21,8 @@ private:
     void timerCallback() override;
 };
 
-// A floating window showing one plugin. The title is just the plugin's name; a slim bar on top has
-// the latency, bypass and "stay on top".
+// A floating window showing one plugin (.pwin): a 34 px title bar with the plugin's icon and name, its CPU and
+// latency, on / off, keep on top and close; the plugin's own screen below.
 class PluginWindow : public juce::DocumentWindow, private juce::Timer
 {
 public:
@@ -36,16 +37,24 @@ private:
     {
         explicit Content (PluginWindow& w) : owner (w) {}
         void paint (juce::Graphics&) override;
+        void paintOverChildren (juce::Graphics&) override;
         void resized() override;
         void childBoundsChanged (juce::Component*) override;
+        void mouseDown (const juce::MouseEvent&) override;
+        void mouseDrag (const juce::MouseEvent&) override;
         PluginWindow& owner;
-        static constexpr int barH = 30;
+        juce::ComponentDragger dragger;
+        static constexpr int barH = 34;
     };
     te::Plugin& plugin;
     std::unique_ptr<te::Plugin::EditorComponent> editor;
     Content content { *this };
-    juce::TextButton power { "On" }, pin { "Pin" };
-    juce::String latency;
+    DButton power { DButton::Kind::ib, {}, Theme::Icons::power }, pin { DButton::Kind::ib, {}, Theme::Icons::pin },
+            close { DButton::Kind::ib, {}, Theme::Icons::x };
+    juce::String info;
+    const char* icon = Theme::Icons::utility;
+    bool front = false;
+    void activeWindowStatusChanged() override       { front = isActiveWindow(); content.repaint(); }
     bool storeBounds = false;
     void timerCallback() override;
 };
@@ -74,6 +83,9 @@ public:
     te::Edit* getCurrentlyFocusedEdit() override    { return currentEdit ? currentEdit() : nullptr; }
     te::Edit* getLastFocusedEdit() override         { return getCurrentlyFocusedEdit(); }
     void runTaskWithProgressBar (te::ThreadPoolJobWithProgress&) override;     // exports, freezing: runs the job with a progress window
+    // while set, jobs report their progress here (the export dialog's own bar) instead of opening a window
+    static inline std::function<void (double)> progressSink;
+    static inline bool rendering = false;            // a render is running (the app waits for it inside this call)
     // the engine's warnings ("can't record...") open after the engine has finished what it was doing, never inside it
     void showWarningAlert (const juce::String& title, const juce::String& message) override   { Theme::notify (title, message); }
     void showWarningMessage (const juce::String& message) override                            { Theme::notify (APP_NAME, message); }

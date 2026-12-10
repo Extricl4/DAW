@@ -1,4 +1,5 @@
 #include "PluginWindows.h"
+#include "Browser.h"
 
 GenericPluginEditor::GenericPluginEditor (te::Plugin& p) : plugin (&p)
 {
@@ -65,20 +66,28 @@ void GenericPluginEditor::timerCallback()
 
 //==============================================================================
 PluginWindow::PluginWindow (te::Plugin& p)
-    : juce::DocumentWindow (p.getName(), Theme::panel, juce::DocumentWindow::closeButton, true),
+    : juce::DocumentWindow (p.getName(), Theme::panel, 0, true),
       plugin (p)
 {
-    setUsingNativeTitleBar (true);
-    content.addAndMakeVisible (power);
-    content.addAndMakeVisible (pin);
-    power.setClickingTogglesState (true);
-    pin.setClickingTogglesState (true);
-    power.setToggleState (plugin.isEnabled(), juce::dontSendNotification);
-    power.setTooltip ("On / bypass");
+    setUsingNativeTitleBar (false);
+    setTitleBarHeight (0);
+    for (auto* b : { &power, &pin, &close })
+        content.addAndMakeVisible (b);
+    power.iconSize = 14.0f;  power.iconStroke = 2.4f;
+    pin.iconSize = 14.0f;
+    close.iconSize = 14.0f;
+    power.setTooltip ("On / off");
     pin.setTooltip ("Keep this window on top");
-    power.onClick = [this] { plugin.edit.getUndoManager().beginNewTransaction ("Bypass"); plugin.setEnabled (power.getToggleState()); };
-    pin.setToggleState (true, juce::dontSendNotification);
-    pin.onClick = [this] { setAlwaysOnTop (pin.getToggleState()); };
+    close.setTooltip ("Close");
+    power.onClick = [this] { plugin.edit.getUndoManager().beginNewTransaction ("Bypass"); plugin.setEnabled (! plugin.isEnabled()); timerCallback(); };
+    pin.setPressed (true);
+    pin.onClick = [this] { pin.setPressed (! pin.isPressed()); setAlwaysOnTop (pin.isPressed()); };
+    close.onClick = [this] { plugin.windowState->closeWindowExplicitly(); };
+    if (auto* ext = dynamic_cast<te::ExternalPlugin*> (&plugin))
+    {
+        auto kind = PluginKinds::of (ext->desc);
+        icon = kind.icon;
+    }
     setAlwaysOnTop (true);                      // plugin windows float above the main window
     recreateEditor();
     auto pos = plugin.windowState->lastWindowBounds.has_value() ? plugin.windowState->lastWindowBounds->getPosition()
@@ -86,6 +95,7 @@ PluginWindow::PluginWindow (te::Plugin& p)
     setTopLeftPosition (pos);
     setVisible (true);
     storeBounds = true;
+    timerCallback();
     startTimerHz (2);
 }
 
@@ -107,7 +117,7 @@ void PluginWindow::recreateEditor()
     if (editor == nullptr)
         return;
     content.addAndMakeVisible (*editor);
-    content.setSize (juce::jmax (300, editor->getWidth()), editor->getHeight() + Content::barH);
+    content.setSize (juce::jmax (320, editor->getWidth() + 2), editor->getHeight() + Content::barH + 1);
     setContentNonOwned (&content, true);
     setResizable (editor->allowWindowResizing(), false);
 }
@@ -115,38 +125,72 @@ void PluginWindow::recreateEditor()
 void PluginWindow::Content::paint (juce::Graphics& g)
 {
     g.fillAll (Theme::panel);
+    // .wtitle: icon, name, then the CPU and latency
     auto bar = getLocalBounds().removeFromTop (barH);
-    g.setColour (Theme::bar);
+    g.setColour (Theme::ruler);
     g.fillRect (bar);
-    g.setColour (Theme::dim);
-    g.setFont (Theme::mono (11.0f));
-    g.drawText (owner.latency, bar.reduced (10, 0).withTrimmedRight (110), juce::Justification::centredLeft, false);
+    g.setColour (Theme::edge);
+    g.fillRect (bar.removeFromBottom (1));
+    bar.removeFromLeft (12);
+    const auto fg = owner.front ? Theme::text : Theme::dim;
+    Theme::icon (g, owner.icon, bar.removeFromLeft (14).withSizeKeepingCentre (14, 14).toFloat(), fg);
+    bar.removeFromLeft (8);
+    bar.removeFromRight (getWidth() - owner.power.getX() + 4);
+    g.setColour (Theme::mute);
+    g.setFont (Theme::mono (11.0f, 500));
+    const int iw = juce::GlyphArrangement::getStringWidthInt (Theme::mono (11.0f, 500), owner.info) + 4;
+    g.drawText (owner.info, bar.removeFromRight (iw), juce::Justification::centredRight, false);
+    g.setColour (fg);
+    g.setFont (Theme::font (12.5f, 600));
+    g.drawText (owner.plugin.getName(), bar, juce::Justification::centredLeft, true);
+}
+
+void PluginWindow::Content::paintOverChildren (juce::Graphics& g)
+{
+    // a lighter edge on the window in front
+    g.setColour (owner.front ? juce::Colour (0xff6a6e74) : juce::Colour (0xff4a4d52));
+    g.drawRect (getLocalBounds(), 1);
 }
 
 void PluginWindow::Content::resized()
 {
-    auto r = getLocalBounds();
-    auto bar = r.removeFromTop (barH).reduced (6, 4);
-    owner.pin.setBounds (bar.removeFromRight (46));
-    bar.removeFromRight (4);
-    owner.power.setBounds (bar.removeFromRight (46));
+    auto r = getLocalBounds().reduced (1, 0);
+    auto bar = r.removeFromTop (barH).withTrimmedBottom (1).withTrimmedRight (4);
+    owner.close.setBounds (bar.removeFromRight (28).withSizeKeepingCentre (28, 26));
+    bar.removeFromRight (2);
+    owner.pin.setBounds (bar.removeFromRight (28).withSizeKeepingCentre (28, 26));
+    bar.removeFromRight (2);
+    owner.power.setBounds (bar.removeFromRight (28).withSizeKeepingCentre (28, 26));
     if (owner.editor != nullptr)
         owner.editor->setBounds (r.withSize (owner.editor->getWidth(), owner.editor->getHeight()).withX ((getWidth() - owner.editor->getWidth()) / 2));
+}
+
+void PluginWindow::Content::mouseDown (const juce::MouseEvent& e)
+{
+    if (e.y < barH) dragger.startDraggingComponent (&owner, e.getEventRelativeTo (&owner));
+}
+
+void PluginWindow::Content::mouseDrag (const juce::MouseEvent& e)
+{
+    if (e.mouseDownPosition.y < barH) dragger.dragComponent (&owner, e.getEventRelativeTo (&owner), nullptr);
 }
 
 void PluginWindow::Content::childBoundsChanged (juce::Component* c)
 {
     // the plugin resized its own screen: fit the window to it
     if (c == owner.editor.get())
-        setSize (juce::jmax (300, c->getWidth()), c->getHeight() + barH);
+        setSize (juce::jmax (320, c->getWidth() + 2), c->getHeight() + barH + 1);
 }
 
 void PluginWindow::timerCallback()
 {
+    // "CPU 1.2% · 0.0 ms" (.pwi), and the power button: blue when on, grey when off (.pwr)
     auto ms = plugin.getLatencySeconds() * 1000.0;
-    auto text = ms > 0.05 ? "Latency " + juce::String (ms, 1) + " ms" : juce::String();
-    if (text != latency) { latency = text; content.repaint(); }
-    if (power.getToggleState() != plugin.isEnabled()) power.setToggleState (plugin.isEnabled(), juce::dontSendNotification);
+    auto text = "CPU " + juce::String (plugin.getCpuUsage() * 100.0, 1) + juce::String::fromUTF8 ("% \xc2\xb7 ") + juce::String (ms, 1) + " ms";
+    if (text != info) { info = text; content.repaint(); }
+    const bool on = plugin.isEnabled();
+    power.tone = DButton::Tone::pw;
+    if (power.isPressed() != on) power.setPressed (on);
 }
 
 void PluginWindow::moved()
@@ -204,6 +248,22 @@ void AppUIBehaviour::runTaskWithProgressBar (te::ThreadPoolJobWithProgress& job)
     };
 
     Worker worker (job);
+    const juce::ScopedValueSetter<bool> busy (rendering, true);
+    if (auto sink = AppUIBehaviour::progressSink)
+    {
+        // the export dialog shows the progress itself; nothing else in the app may run meanwhile
+        juce::Component blocker;
+        blocker.enterModalState (false);
+        worker.startThread();
+        while (! worker.finished)
+        {
+            juce::MessageManager::getInstance()->runDispatchLoopUntil (15);
+            sink (worker.progress);
+        }
+        worker.stopThread (-1);
+        blocker.exitModalState (0);
+        return;
+    }
     TaskProgressWindow window (job.getJobName(), worker.progress);
     window.onCancel = [&worker] { worker.signalThreadShouldExit(); };
     window.enterModalState (true);

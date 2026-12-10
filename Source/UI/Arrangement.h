@@ -28,7 +28,7 @@ public:
     void mouseDrag (const juce::MouseEvent&) override;
     void mouseUp (const juce::MouseEvent&) override;
     void mouseMove (const juce::MouseEvent&) override;
-    static constexpr int loopH = 16, barsBottom = 40, height = 58;    // loop strip, bar numbers, then the tempo row
+    static constexpr int loopH = 22, barsBottom = 22, height = 40;    // bar numbers with the loop strip over them, then the tempo row
 private:
     ViewState& view;
     enum class Drag { none, scrub, loopNew, loopA, loopB, loopMove } drag = Drag::none;

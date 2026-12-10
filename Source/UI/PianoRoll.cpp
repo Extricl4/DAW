@@ -13,26 +13,72 @@ PianoRoll::PianoRoll (ViewState& v) : view (v), vblank (this, [this]
     headBeat = b;
     repaint (oldX - 1, g.getY() - rulerH, 3, g.getHeight() + rulerH);
     repaint (newX - 1, g.getY() - rulerH, 3, g.getHeight() + rulerH);
+    if (view.session.transport().isPlaying()) repaint (0, g.getY(), keyW, g.getHeight());     // keys light up as notes play
 })
 {
     setOpaque (true);
     setWantsKeyboardFocus (true);
-    for (auto* b : { &selTool, &drawTool, &eraseTool, &hearBtn, &popBtn })
-        addAndMakeVisible (b);
-    popBtn.setTooltip ("Open the piano roll in its own window (or put it back)");
+    for (auto& t : tools) addAndMakeVisible (t);
+    for (auto* c : std::initializer_list<juce::Component*> { &snapBtn, &gridBox, &hearBtn, &lenBox, &quantizeBtn, &popBtn })
+        addAndMakeVisible (c);
+
+    const char* tips[] = { "Cursor: click to select, drag notes to move them, drag the right edge to resize, drag empty space to select several",
+                           "Pencil: click to add a note, drag to set its length",
+                           "Eraser: click or drag over notes to delete them" };
+    for (int i = 0; i < 3; ++i)
+    {
+        tools[i].setTooltip (tips[i]);
+        tools[i].onClick = [this, i]
+        {
+            tool = (Tool) i;
+            for (int k = 0; k < 3; ++k) tools[k].setPressed (k == i);
+        };
+    }
+    tools[0].setPressed (true);
+    snapBtn.setTooltip ("Snap notes to grid");
+    snapBtn.setPressed (rollSnap);
+    snapBtn.onClick = [this] { rollSnap = ! rollSnap; snapBtn.setPressed (rollSnap); repaint(); };
+    Theme::setKind (gridBox, "gsel");
+    gridBox.setTooltip ("Piano roll grid");
+    gridBox.addItemList ({ "1/4", "1/8", "1/16", "1/32", "1/64", "1/8 T", "1/16 T", "1/32 T" }, 1);
+    gridBox.setSelectedItemIndex (2, juce::dontSendNotification);
+    gridBox.onChange = [this]
+    {
+        const double v[] = { 1.0, 0.5, 0.25, 0.125, 0.0625, 1.0 / 3.0, 1.0 / 6.0, 1.0 / 12.0 };
+        rollGrid = v[juce::jlimit (0, 7, gridBox.getSelectedItemIndex())];
+        repaint();
+    };
+    hearBtn.setTooltip ("Monitor: hear notes when you click, draw, move or play them");
+    hearBtn.setPressed (hear);
+    hearBtn.onClick = [this] { hear = ! hear; hearBtn.setPressed (hear); };
+    Theme::setKind (lenBox, "fsel");
+    lenBox.addItemList ({ "Grid", "1/1", "1/2", "1/4", "1/8", "1/16", "1/32" }, 1);
+    lenBox.setSelectedItemIndex (0, juce::dontSendNotification);
+    lenBox.onChange = [this]
+    {
+        const double v[] = { 0.0, 4.0, 2.0, 1.0, 0.5, 0.25, 0.125 };
+        noteLen = v[juce::jlimit (0, 6, lenBox.getSelectedItemIndex())];
+    };
+    quantizeBtn.setTooltip ("Move note starts to the nearest grid line (Q)");
+    quantizeBtn.onClick = [this] { quantize(); };
+    popBtn.iconStroke = 2.2f;
+    popBtn.setTooltip ("Open in its own window");
     popBtn.onClick = [this] { if (onPopOut) onPopOut(); };
-    selTool.setTooltip ("Cursor: select, move and resize notes");
-    drawTool.setTooltip ("Pencil: click to add a note, drag to set its length");
-    eraseTool.setTooltip ("Eraser: click or drag over notes to remove them");
-    hearBtn.setTooltip ("Hear notes while editing");
-    auto setTool = [this] (Tool t) { tool = t; selTool.setLit (t == Tool::select); drawTool.setLit (t == Tool::draw); eraseTool.setLit (t == Tool::erase); };
-    selTool.onClick = [setTool] { setTool (Tool::select); };
-    drawTool.onClick = [setTool] { setTool (Tool::draw); };
-    eraseTool.onClick = [setTool] { setTool (Tool::erase); };
-    hearBtn.onClick = [this] { hear = ! hear; hearBtn.setLit (hear); };
-    setTool (Tool::select);
-    hearBtn.setLit (hear);
     view.addChangeListener (this);
+}
+
+void PianoRoll::setBig (bool b)
+{
+    // .roll.big: 22 px rows, 96 px keys, a 26 px ruler, a 90 px velocity row
+    big = b;
+    rowH = b ? 22 : 16;
+    keyW = b ? 96 : 72;
+    rulerH = b ? 26 : 22;
+    velH = b ? 90 : 64;
+    popBtn.setVisible (! b);
+    if (clip != nullptr) needsFit = true;
+    resized();
+    repaint();
 }
 
 PianoRoll::~PianoRoll()
@@ -56,10 +102,15 @@ void PianoRoll::setClip (te::MidiClip* c)
 
 void PianoRoll::fit()
 {
+    // the design: from the bar the part starts in, at least 4 bars (8 in its own window), the whole part in view
     auto g = gridArea();
-    auto len = clip->getLengthInBeats().inBeats();
-    zoom = juce::jlimit (8.0, 400.0, (g.getWidth() - 20) / juce::jmax (1.0, len));
-    scroll = clip->getStartBeat().inBeats() - contentStart();
+    const double cs = contentStart();
+    const double first = view.barStart (clip->getStartBeat().inBeats() + 1e-6);
+    double end = first;
+    for (int n = 0; n < 64 && (n < (big ? 8 : 4) || end < clip->getEndBeat().inBeats() - 1e-6); ++n)
+        end += view.barLength (end + 1e-6);
+    zoom = juce::jlimit (8.0, 600.0, g.getWidth() / juce::jmax (1.0, end - first));
+    scroll = first - cs;
     auto range = clip->getSequence().getNoteNumberRange();
     const int rows = juce::jmax (1, g.getHeight() / rowH);
     auto centre = clip->getSequence().getNumNotes() > 0 ? (range.getStart() + range.getEnd()) / 2 : 54;
@@ -73,12 +124,13 @@ double PianoRoll::contentStart() const
 
 juce::Rectangle<int> PianoRoll::gridArea() const
 {
-    return getLocalBounds().withTrimmedTop (barH + rulerH).withTrimmedLeft (keyW).withTrimmedBottom (velH + 4);
+    return getLocalBounds().withTrimmedTop (barH + rulerH).withTrimmedLeft (keyW).withTrimmedBottom (velH);
 }
 
 juce::Rectangle<int> PianoRoll::velArea() const
 {
-    return getLocalBounds().removeFromBottom (velH).withTrimmedLeft (keyW);
+    // .vlane: 8 px from the top of the velocity row, 4 from the bottom
+    return getLocalBounds().removeFromBottom (velH).withTrimmedLeft (keyW).withTrimmedTop (1 + 8).withTrimmedBottom (4);
 }
 
 PianoRoll::FastSelection::FastSelection (const PianoRoll& r) : roll (r)
@@ -166,15 +218,29 @@ void PianoRoll::play (int note, int vel)
 void PianoRoll::resized()
 {
     if (needsFit && clip != nullptr && gridArea().getWidth() > 100) { fit(); needsFit = false; }
-    auto r = getLocalBounds().removeFromTop (barH).reduced (8, 6);
-    for (auto* b : { &selTool, &drawTool, &eraseTool })
-    {
-        b->setBounds (r.removeFromLeft (26));
-        r.removeFromLeft (2);
-    }
-    r.removeFromLeft (10);
-    hearBtn.setBounds (r.removeFromLeft (26));
-    popBtn.setBounds (r.removeFromRight (26));
+
+    // the toolbar (.cbar): [tools] [snap grid] hear | Note length [..] Quantize ... [pop out]
+    auto r = getLocalBounds().removeFromTop (barH - 1).reduced (8, 0);
+    const int cy = r.getCentreY();
+    int x = r.getX();
+    toolGrp = { x, cy - 14, 2 + 3 * 28 + 2 * 2 + 2, 28 };
+    x += 2;
+    for (auto& t : tools) { t.setBounds (x, cy - 12, 28, 24); x += 30; }
+    x += 8;
+    const int gw = juce::GlyphArrangement::getStringWidthInt (Theme::font (12.0f), "1/32 T") + 4 + 16;
+    snapGrp = { x, cy - 14, 2 + 28 + 2 + gw + 2, 28 };
+    x += 2;
+    snapBtn.setBounds (x, cy - 12, 28, 24);  x += 30;
+    gridBox.setBounds (x, cy - 12, gw, 24);  x += gw + 2 + 8;
+    hearBtn.setBounds (x, cy - 15, 30, 30);  x += 30 + 8;
+    sepX = x;                                x += 1 + 8;
+    const int lw = juce::GlyphArrangement::getStringWidthInt (Theme::font (12.0f), "Note length");
+    lenLabel = { x, cy - 10, lw, 20 };       x += lw + 6;
+    const int fw = juce::GlyphArrangement::getStringWidthInt (Theme::font (12.0f), "Grid") + 16 + 22;
+    lenBox.setBounds (x, cy - 13, fw, 26);   x += fw + 8;
+    const int qw = juce::GlyphArrangement::getStringWidthInt (Theme::font (12.0f), "Quantize") + 22;
+    quantizeBtn.setBounds (x, cy - 13, qw, 26);
+    popBtn.setBounds (r.getRight() - 28, cy - 13, 28, 26);
 }
 
 void PianoRoll::quantize()
@@ -184,114 +250,254 @@ void PianoRoll::quantize()
     if (list.isEmpty()) for (auto* n : clip->getSequence().getNotes()) list.add (n);
     if (list.isEmpty()) return;
     view.session.mark ("Quantize");
-    auto g = view.grid > 0 ? view.grid : 0.25;
+    auto g = rollGrid;
     for (auto* n : list)
         n->setStartAndLength (te::BeatPosition::fromBeats (std::round (n->getStartBeat().inBeats() / g) * g), n->getLengthBeats(), um());
+}
+
+int PianoRoll::keyAt (juce::Point<int> p) const
+{
+    // black keys reach 60% across; past them the white key below or above wins
+    int n = yToNote (p.y);
+    if (isBlack (n) && p.x > keyW * 0.6)
+    {
+        const int y = noteToY (n);
+        n += (p.y - y < rowH / 2) ? 1 : -1;
+    }
+    return juce::jlimit (0, 127, n);
+}
+
+void PianoRoll::paintKeys (juce::Graphics& g)
+{
+    // .kb: white keys reach halfway into the black rows next to them; black keys are 60% wide, on top
+    auto grid = gridArea();
+    std::set<int> lit;
+    if (litKey >= 0) lit.insert (litKey);
+    if (view.session.transport().isPlaying() && clip != nullptr)
+    {
+        auto now = view.toBeat (view.session.transport().getPosition()) - contentStart();
+        auto cs = clip->getStartBeat().inBeats() - contentStart(), ce = clip->getEndBeat().inBeats() - contentStart();
+        if (now >= cs && now < ce)
+            for (auto* n : clip->getSequence().getNotes())
+                if (n->getStartBeat().inBeats() <= now && now < n->getEndBeat().inBeats()) lit.insert (n->getNoteNumber());
+    }
+
+    g.setColour (juce::Colour (0xff0b0c0d));
+    g.fillRect (0, grid.getY(), keyW, grid.getHeight());
+    const int lowest = juce::jmax (0, yToNote (grid.getBottom()) - 1);
+    auto white = [&] (int n)
+    {
+        float y = (float) noteToY (n), h = (float) rowH;
+        if (n < 127 && isBlack (n + 1)) { y -= rowH * 0.5f; h += rowH * 0.5f; }
+        if (n > 0 && isBlack (n - 1))   h += rowH * 0.5f;
+        auto r = juce::Rectangle<float> (0.0f, y, (float) keyW, h);
+        const bool on = lit.count (n) > 0;
+        juce::Path shape;
+        shape.addRoundedRectangle (r.getX(), r.getY(), r.getWidth(), r.getHeight(), 4.0f, 4.0f, false, true, false, true);
+        juce::ColourGradient grad (on ? juce::Colour (0xffb8333a) : juce::Colour (0xffb9bcc0), r.getX(), 0, on ? juce::Colour (0xffdf4247) : juce::Colour (0xffcfd2d5), r.getRight(), 0, false);
+        if (on)  { grad.addColour (0.22, Theme::rec); grad.addColour (0.70, juce::Colour (0xffea5459)); }
+        else     { grad.addColour (0.16, juce::Colour (0xffe4e6e8)); grad.addColour (0.62, juce::Colour (0xfff6f7f8)); grad.addColour (0.93, juce::Colour (0xffeceef0)); }
+        g.setGradientFill (grad);
+        g.fillPath (shape);
+        g.setColour (juce::Colour (0xff8b8e93));
+        g.fillRect (r.withTop (r.getBottom() - 1.0f).withTrimmedRight (2.0f));
+        if (n % 12 == 0)
+        {
+            // C labels (C4 = middle C): bottom right
+            g.setColour (on ? juce::Colour (0xffffe1e2) : juce::Colour (0xff6b6e73));
+            g.setFont (Theme::font (big ? 10.5f : 9.0f, 700));
+            g.drawText ("C" + juce::String (n / 12 - 1), r.withTrimmedRight (6.0f).withTrimmedBottom (big ? 5.0f : 3.0f).withTop (r.getBottom() - 16.0f),
+                        juce::Justification::bottomRight, false);
+        }
+    };
+    for (int n = topNote + 1; n >= lowest; --n)
+        if (n <= 127 && ! isBlack (n)) white (n);
+    for (int n = topNote + 1; n >= lowest; --n)
+    {
+        if (n > 127 || ! isBlack (n)) continue;
+        auto r = juce::Rectangle<float> (0.0f, noteToY (n) + rowH * 0.08f, keyW * 0.6f, rowH * 0.84f);
+        const bool on = lit.count (n) > 0;
+        g.setColour (juce::Colours::black.withAlpha (0.6f));
+        g.fillRoundedRectangle (r.translated (1.0f, 1.0f), 3.0f);
+        juce::ColourGradient grad (on ? juce::Colour (0xff7e1a1f) : juce::Colour (0xff0b0c0d), r.getX(), 0, on ? juce::Colour (0xffa82a2f) : juce::Colour (0xff1a1b1d), r.getRight(), 0, false);
+        if (on)  { grad.addColour (0.55, juce::Colour (0xffc9353a)); grad.addColour (0.88, Theme::rec); }
+        else     { grad.addColour (0.52, juce::Colour (0xff232528)); grad.addColour (0.86, juce::Colour (0xff3a3d42)); }
+        juce::Path shape;
+        shape.addRoundedRectangle (r.getX(), r.getY(), r.getWidth(), r.getHeight(), 3.0f, 3.0f, false, true, false, true);
+        g.setGradientFill (grad);
+        g.fillPath (shape);
+        g.setColour (juce::Colours::white.withAlpha (0.07f));
+        g.fillRect (r.withHeight (1.0f).withTrimmedRight (3.0f));
+    }
+    // the keys' edge and their shadow on the grid
+    g.setColour (juce::Colour (0xff0b0c0d));
+    g.fillRect (keyW - 1, grid.getY(), 1, grid.getHeight());
+    for (int i = 0; i < 6; ++i)
+    {
+        g.setColour (juce::Colours::black.withAlpha (0.35f * (1.0f - i / 6.0f) * 0.5f));
+        g.fillRect (keyW + i, grid.getY(), 1, grid.getHeight());
+    }
 }
 
 void PianoRoll::paint (juce::Graphics& g)
 {
     g.fillAll (Theme::panel);
-    auto grid = gridArea();
-    g.setColour (Theme::line);
+
+    // toolbar (.cbar)
+    g.setColour (juce::Colour (0xff2a2b2e));
+    g.fillRect (0, 0, getWidth(), barH);
+    g.setColour (Theme::edge);
     g.fillRect (0, barH - 1, getWidth(), 1);
+    paintGroup (g, toolGrp, 6.0f);
+    paintGroup (g, snapGrp, 6.0f);
+    paintSep (g, { sepX, 0, 1, barH });
+    g.setColour (Theme::dim);
+    g.setFont (Theme::font (12.0f));
+    g.drawText ("Note length", lenLabel, juce::Justification::centredLeft, false);
 
     if (clip == nullptr)
         return;                                  // nothing open: an empty editor, no text
 
-    // ---- rows and keyboard
+    auto grid = gridArea();
+    const double cs = contentStart();
+
+    // ---- lanes (.rlanes): white-key rows #26272a, black-key rows #202123, a brighter line under each C
     g.saveState();
-    g.reduceClipRegion (grid.withLeft (0));
+    g.reduceClipRegion (grid);
     for (int n = topNote; noteToY (n) < grid.getBottom() && n >= 0; --n)
     {
         auto y = noteToY (n);
-        g.setColour (isBlack (n) ? juce::Colour (0xff1c1d1f) : juce::Colour (0xff222326));
+        g.setColour (isBlack (n) ? juce::Colour (0xff202123) : juce::Colour (0xff26272a));
         g.fillRect (grid.getX(), y, grid.getWidth(), rowH);
-        g.setColour (n % 12 == 0 ? Theme::line2 : juce::Colour (0xff2a2c2f));
+        g.setColour (n % 12 == 0 ? juce::Colour (0xff46494e) : juce::Colour (0xff2a2c2f));
         g.fillRect (grid.getX(), y + rowH - 1, grid.getWidth(), 1);
-
-        // keys
-        auto key = juce::Rectangle<int> (0, y, keyW, rowH);
-        g.setColour (isBlack (n) ? juce::Colour (0xff17181a) : juce::Colour (0xffd8dadd));
-        g.fillRect (key.withTrimmedBottom (1));
-        if (n % 12 == 0)
-        {
-            g.setColour (Theme::dark);
-            g.setFont (Theme::ui (10.0f, true));
-            g.drawText ("C" + juce::String (n / 12 - 2), key.withTrimmedRight (4), juce::Justification::centredRight, false);
-        }
     }
-    g.restoreState();
 
-    // ---- beat grid and the clip's extent
-    g.saveState();
-    g.reduceClipRegion (grid.withTop (grid.getY() - rulerH));
-    const double first = std::floor (xToBeat (grid.getX())), last = xToBeat (grid.getRight());
-    const double cs = contentStart();
-    const double st = step();
-    for (double b = std::floor (first / st) * st; b <= last; b += st)
+    // ---- grid lines (.vl): bars #5b5f65, beats #393c41, the grid #2e3034 (sixteenths when snap is off)
+    const double first = xToBeat (grid.getX()), last = xToBeat (grid.getRight());
+    const double sub = rollSnap ? step() : 0.25;
+    if (sub * zoom >= 3.0)
+        for (double b = std::floor (first / sub) * sub; b <= last; b += sub)
+        {
+            g.setColour (juce::Colour (0xff2e3034));
+            g.fillRect (beatToX (b), grid.getY(), 1, grid.getHeight());
+        }
+    for (double b = std::floor (first); b <= last; b += 1.0)
     {
         auto editBeat = cs + b;
         const bool bar = std::abs (editBeat - view.barStart (editBeat + 1e-6)) < 1e-6;
-        const bool beat = std::abs (b - std::round (b)) < 1e-6;
-        g.setColour (bar ? juce::Colour (0xff4a4d52) : beat ? juce::Colour (0xff303236) : juce::Colour (0xff27292c));
+        g.setColour (bar ? juce::Colour (0xff5b5f65) : juce::Colour (0xff393c41));
         g.fillRect (beatToX (b), grid.getY(), 1, grid.getHeight());
-        if (bar)
-        {
-            g.setColour (Theme::text);
-            g.setFont (Theme::ui (11.0f, true));
-            auto barNo = view.tempo().toBarsAndBeats (view.toTime (editBeat)).bars + 1;
-            g.drawText (juce::String (barNo), beatToX (b) + 4, grid.getY() - rulerH, 40, rulerH, juce::Justification::centredLeft, false);
-        }
     }
-    // shade outside the clip
-    auto cStart = clip->getStartBeat().inBeats() - cs, cEnd = clip->getEndBeat().inBeats() - cs;
-    g.setColour (juce::Colour (0x66000000));
-    g.fillRect (juce::Rectangle<int>::leftTopRightBottom (grid.getX(), grid.getY(), juce::jmax (grid.getX(), beatToX (cStart)), grid.getBottom()));
-    g.fillRect (juce::Rectangle<int>::leftTopRightBottom (juce::jmin (grid.getRight(), beatToX (cEnd)), grid.getY(), grid.getRight(), grid.getBottom()));
 
-    // ---- notes: record red, brighter when louder
+    // outside the part (.rout)
+    auto cStart = clip->getStartBeat().inBeats() - cs, cEnd = clip->getEndBeat().inBeats() - cs;
+    g.setColour (juce::Colour (0x8008090a));
+    g.fillRect (juce::Rectangle<int>::leftTopRightBottom (grid.getX(), grid.getY(), juce::jlimit (grid.getX(), grid.getRight(), beatToX (cStart)), grid.getBottom()));
+    g.fillRect (juce::Rectangle<int>::leftTopRightBottom (juce::jlimit (grid.getX(), grid.getRight(), beatToX (cEnd)), grid.getY(), grid.getRight(), grid.getBottom()));
+
+    // ---- notes (.note): red, a lighter top, a dark red edge; selected: white edge; softer when quieter
     FastSelection fast (*this);
     for (auto* n : clip->getSequence().getNotes())
     {
-        auto r = noteRect (*n);
-        if (! r.intersects (grid)) continue;
-        auto a = 0.45f + 0.55f * n->getVelocity() / 127.0f;
-        g.setColour (Theme::rec.withAlpha (a));
-        g.fillRect (r);
-        if (isSel (*n))
-        {
-            g.setColour (juce::Colours::white);
-            g.drawRect (r, 1);
-        }
+        auto r = noteRect (*n).toFloat();
+        if (! r.intersects (grid.toFloat())) continue;
+        const bool sel = isSel (*n);
+        const float op = 0.4f + 0.6f * n->getVelocity() / 127.0f;
+        g.setColour (juce::Colours::black.withAlpha (0.5f * op));
+        g.fillRoundedRectangle (r.translated (0.0f, 1.0f), 3.0f);
+        juce::ColourGradient grad (sel ? juce::Colour (0xfff2666a) : juce::Colour (0xffea5257), 0, r.getY(),
+                                   sel ? juce::Colour (0xffe8494e) : Theme::rec, 0, r.getBottom(), false);
+        grad.multiplyOpacity (op);
+        g.setGradientFill (grad);
+        g.fillRoundedRectangle (r, 3.0f);
+        g.setColour (juce::Colours::white.withAlpha (0.25f * op));
+        g.fillRect (r.reduced (2.0f, 0.0f).withY (r.getY() + 1.0f).withHeight (1.0f));
+        g.setColour ((sel ? juce::Colours::white : juce::Colour (0xff8f2226)).withMultipliedAlpha (op));
+        g.drawRoundedRectangle (r.reduced (0.5f), 3.0f, 1.0f);
     }
     if (mode == Mode::box || mode == Mode::erase)
     {
-        g.setColour (Theme::blue.withAlpha (0.15f));
+        // .band
+        g.setColour (juce::Colour (0x1f9fd0ff));
         g.fillRect (band);
         g.setColour (Theme::blue);
         g.drawRect (band, 1);
     }
-
-    // playhead
-    auto hx = beatToX (view.toBeat (view.session.transport().getPosition()) - cs);
-    g.setColour (juce::Colours::white);
-    g.fillRect (hx, grid.getY() - rulerH, 1, grid.getHeight() + rulerH);
     g.restoreState();
 
-    // ---- velocity lane
-    auto va = velArea();
-    g.setColour (Theme::well);
-    g.fillRect (va);
+    // ---- ruler (.rruler): bar numbers, a line at each bar
+    auto ruler = juce::Rectangle<int> (grid.getX(), barH, grid.getWidth(), rulerH);
+    g.setColour (Theme::ruler);
+    g.fillRect (ruler.withX (0).withWidth (getWidth()));
+    g.setColour (Theme::rulerLine);
+    g.fillRect (0, ruler.getBottom() - 1, getWidth(), 1);
     g.saveState();
-    g.reduceClipRegion (va);
+    g.reduceClipRegion (ruler.withTrimmedBottom (1));
+    int lastLabel = -100000;
+    for (double b = std::floor (first); b <= last; b += 1.0)
+    {
+        auto editBeat = cs + b;
+        if (std::abs (editBeat - view.barStart (editBeat + 1e-6)) > 1e-6) continue;
+        const int x = beatToX (b);
+        g.setColour (juce::Colour (0xff8d9197));
+        g.fillRect (x, ruler.getY(), 1, ruler.getHeight() - 1);
+        if (x - lastLabel >= 30)
+        {
+            auto barNo = view.tempo().toBarsAndBeats (view.toTime (editBeat)).bars + 1;
+            g.setColour (Theme::white);
+            g.setFont (Theme::font (11.0f, 700));
+            g.drawText (juce::String (barNo), x + 6, ruler.getY(), 60, ruler.getHeight() - 1, juce::Justification::centredLeft, false);
+            lastLabel = x;
+        }
+    }
+    g.restoreState();
+
+    // the keys, and the empty corner above them (.rcap)
+    g.saveState();
+    g.reduceClipRegion (juce::Rectangle<int> (0, grid.getY(), keyW + 6, grid.getHeight()));
+    paintKeys (g);
+    g.restoreState();
+    g.setColour (Theme::ruler);
+    g.fillRect (0, barH, keyW, rulerH - 1);
+    g.setColour (juce::Colour (0xff0b0c0d));
+    g.fillRect (keyW - 1, barH, 1, rulerH - 1);
+
+    // playhead (.rhead)
+    auto hx = beatToX (view.toBeat (view.session.transport().getPosition()) - cs);
+    if (hx >= grid.getX() && hx < grid.getRight())
+    {
+        g.setColour (Theme::white);
+        g.fillRect (hx, grid.getY() - rulerH, 1, grid.getHeight() + rulerH);
+    }
+
+    // ---- velocity row (.vrow): "VELOCITY", quarter lines, a red stalk with a cap per note
+    auto row = getLocalBounds().removeFromBottom (velH);
+    g.setColour (juce::Colour (0xff1d1e21));
+    g.fillRect (row);
+    g.setColour (Theme::edge);
+    g.fillRect (row.removeFromTop (1));
+    auto cap = row.removeFromLeft (keyW);
+    g.setColour (juce::Colour (0xff0b0c0d));
+    g.fillRect (cap.removeFromRight (1));
+    g.setColour (Theme::mute);
+    g.setFont (Theme::font (9.5f, 700).withExtraKerningFactor (0.05f));
+    g.drawText ("VELOCITY", cap.reduced (8, 6), juce::Justification::topLeft, false);
+    auto va = velArea();
+    for (int q = 1; q <= 4; ++q)
+    {
+        g.setColour (juce::Colour (0xff2a2c2f));
+        g.fillRect (va.getX(), va.getBottom() - (int) std::round (va.getHeight() * q / 4.0), va.getWidth(), 1);
+    }
+    g.saveState();
+    g.reduceClipRegion (va.withTop (va.getY() - 3));
     for (auto* n : clip->getSequence().getNotes())
     {
-        auto r = noteRect (*n);
-        auto h = (int) std::round ((va.getHeight() - 6) * n->getVelocity() / 127.0);
-        g.setColour (isSel (*n) ? Theme::text : Theme::rec);
-        g.fillRect (r.getX(), va.getBottom() - h, 3, h);
-        g.fillRect (r.getX(), va.getBottom() - h, juce::jmin (r.getWidth(), 10), 2);
+        auto x = (float) noteRect (*n).getX();
+        auto h = (float) va.getHeight() * n->getVelocity() / 127.0f;
+        g.setColour (isSel (*n) ? juce::Colour (0xffff9497) : Theme::rec);
+        g.fillRoundedRectangle (juce::Rectangle<float> (x - 1.0f, va.getBottom() - h, 3.0f, h), 1.0f);
+        g.fillRoundedRectangle (juce::Rectangle<float> (x - 3.0f, va.getBottom() - h - 2.0f, 7.0f, 3.0f), 1.5f);
     }
     g.restoreState();
 }
@@ -319,17 +525,19 @@ void PianoRoll::mouseDown (const juce::MouseEvent& e)
     downBeat = xToBeat (e.x);
     auto& seq = clip->getSequence();
 
-    if (velArea().contains (downPos))
+    if (getLocalBounds().removeFromBottom (velH).withTrimmedLeft (keyW).contains (downPos))
     {
         view.session.mark ("Velocity");
         mode = Mode::velocity;
         mouseDrag (e);
         return;
     }
-    if (e.x < keyW && e.y >= gridArea().getY())                   // click a key to hear it
+    if (e.x < keyW && e.y >= gridArea().getY() && e.y < gridArea().getBottom())   // click a key to hear it
     {
         lastHeard = -1;
-        play (yToNote (e.y));
+        litKey = keyAt (e.getPosition());
+        play (litKey);
+        repaint (0, gridArea().getY(), keyW, gridArea().getHeight());
         return;
     }
     if (! gridArea().contains (downPos)) return;
@@ -349,13 +557,13 @@ void PianoRoll::mouseDown (const juce::MouseEvent& e)
     if (n == nullptr && tool == Tool::draw)
     {
         view.session.mark ("Add note");
-        auto start = juce::jmax (0.0, view.snap ? std::floor (downBeat / step()) * step() : downBeat);
+        auto start = juce::jmax (0.0, rollSnap ? std::floor (downBeat / step()) * step() : downBeat);
         auto pitch = juce::jlimit (0, 127, yToNote (e.y));
-        if (auto* added = seq.addNote (pitch, te::BeatPosition::fromBeats (start), te::BeatDuration::fromBeats (lastLen), 100, 0, um()))
+        if (auto* added = seq.addNote (pitch, te::BeatPosition::fromBeats (start), te::BeatDuration::fromBeats (newNoteLength()), 100, 0, um()))
         {
             selected = { added->state };
             grabbed = added->state;
-            grabStart = start; grabLen = lastLen; grabPitch = pitch;
+            grabStart = start; grabLen = newNoteLength(); grabPitch = pitch;
             mode = Mode::resize;
             play (pitch);
         }
@@ -408,7 +616,7 @@ void PianoRoll::mouseDrag (const juce::MouseEvent& e)
     if (mode == Mode::velocity)
     {
         auto va = velArea();
-        auto vel = juce::jlimit (1, 127, (int) std::round ((va.getBottom() - e.y) / (double) (va.getHeight() - 6) * 127.0));
+        auto vel = juce::jlimit (1, 127, (int) std::round ((va.getBottom() - e.y) / (double) va.getHeight() * 127.0));
         // with notes selected, only those change; otherwise the notes under the mouse
         auto list = selectedNotes();
         if (list.isEmpty())
@@ -439,7 +647,7 @@ void PianoRoll::mouseDrag (const juce::MouseEvent& e)
         }
         case Mode::resize:
         {
-            auto end = view.snap ? std::max (grabStart + step(), snap (beat)) : juce::jmax (grabStart + 1.0 / 64.0, beat);
+            auto end = rollSnap ? std::max (grabStart + step(), snap (beat)) : juce::jmax (grabStart + 1.0 / 64.0, beat);
             dLen = end - (grabStart + grabLen);
             break;
         }
@@ -468,6 +676,7 @@ void PianoRoll::mouseDrag (const juce::MouseEvent& e)
 
 void PianoRoll::mouseUp (const juce::MouseEvent&)
 {
+    if (litKey >= 0) { litKey = -1; repaint (0, gridArea().getY(), keyW, gridArea().getHeight()); }
     if (clip != nullptr && dragged)
     {
         if (mode == Mode::move && (dBeat != 0.0 || dPitch != 0))
@@ -511,7 +720,7 @@ void PianoRoll::mouseDoubleClick (const juce::MouseEvent& e)
     }
     view.session.mark ("Add note");
     auto start = juce::jmax (0.0, std::floor (xToBeat (e.x) / step()) * step());      // notes never start before the clip
-    if (auto* added = seq.addNote (juce::jlimit (0, 127, yToNote (e.y)), te::BeatPosition::fromBeats (start), te::BeatDuration::fromBeats (lastLen), 100, 0, um()))
+    if (auto* added = seq.addNote (juce::jlimit (0, 127, yToNote (e.y)), te::BeatPosition::fromBeats (start), te::BeatDuration::fromBeats (newNoteLength()), 100, 0, um()))
         selected = { added->state };
 }
 

@@ -1,4 +1,4 @@
-# MyDAW - a light personal DAW built on JUCE + Tracktion Engine.
+# Obsidian DAW - a light personal DAW built on JUCE + Tracktion Engine.
 #
 # Windows:  cmake -B build -G "Visual Studio 17 2022" -A x64
 #           cmake --build build --config Release
@@ -10,8 +10,11 @@
 
 cmake_minimum_required(VERSION 3.22)
 
-set(APP_NAME "MyDAW" CACHE STRING "Name of the app (window title, settings folder, exe name)")
-project(${APP_NAME} VERSION 0.1.0 LANGUAGES C CXX)
+set(APP_DISPLAY "Obsidian DAW")      # the name you see: window title, exe, settings and projects folders
+# the GitHub build number (CI passes it; Settings > Updates compares it with the newest release)
+set(APP_BUILD_NUMBER "$ENV{BUILD_NUMBER}" CACHE STRING "")
+set(APP_TARGET ObsidianDAW)           # the build's own name for it (no spaces)
+project(${APP_TARGET} VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -56,14 +59,21 @@ add_subdirectory(${JUCE_DIR} juce_build)
 add_subdirectory(${TE_DIR}/modules tracktion_build)
 
 # ---------------------------------------------------------------- the app
-juce_add_gui_app(${APP_NAME}
-    PRODUCT_NAME ${APP_NAME}
+juce_add_gui_app(${APP_TARGET}
+    PRODUCT_NAME "${APP_DISPLAY}"
     COMPANY_NAME "Personal"
-    BUNDLE_ID "com.personal.mydaw"
+    BUNDLE_ID "com.personal.obsidiandaw"
+    ICON_BIG "${CMAKE_CURRENT_SOURCE_DIR}/Resources/obsidian-icon.png"
     MICROPHONE_PERMISSION_ENABLED TRUE)
-juce_generate_juce_header(${APP_NAME})
+juce_generate_juce_header(${APP_TARGET})
 
-target_sources(${APP_NAME} PRIVATE
+# the design's fonts (Inter and Roboto Mono, both SIL Open Font License) and the Obsidian gem
+juce_add_binary_data(AppAssets SOURCES
+    Resources/inter-400.ttf Resources/inter-500.ttf Resources/inter-600.ttf Resources/inter-700.ttf
+    Resources/roboto-mono-400.ttf Resources/roboto-mono-500.ttf Resources/roboto-mono-600.ttf
+    Resources/obsidian-icon.png)
+
+target_sources(${APP_TARGET} PRIVATE
     Source/Main.cpp
     Source/Core/Session.cpp
     Source/Core/AudioSetup.cpp
@@ -73,6 +83,7 @@ target_sources(${APP_NAME} PRIVATE
     Source/UI/UITest.cpp
     Source/Core/SelfTest.cpp
     Source/UI/Theme.cpp
+    Source/UI/Widgets.cpp
     Source/UI/Arrangement.cpp
     Source/UI/TrackHeaders.cpp
     Source/UI/PianoRoll.cpp
@@ -85,10 +96,11 @@ target_sources(${APP_NAME} PRIVATE
     Source/UI/MainComponent.cpp
     Source/UI/StressTest.cpp
     Source/UI/Bench.cpp)
-target_include_directories(${APP_NAME} PRIVATE Source)
+target_include_directories(${APP_TARGET} PRIVATE Source)
 
-target_compile_definitions(${APP_NAME} PRIVATE
-    APP_NAME="${APP_NAME}"
+target_compile_definitions(${APP_TARGET} PRIVATE
+    APP_NAME="${APP_DISPLAY}"
+    APP_BUILD="${APP_BUILD_NUMBER}"
     JUCE_PLUGINHOST_VST3=1
     JUCE_PLUGINHOST_AU=0
     JUCE_PLUGINHOST_LADSPA=0
@@ -111,15 +123,16 @@ if (WIN32)
     mydaw_get_asio_sdk(ASIO_COMMON)
     if (ASIO_COMMON)
         message(STATUS "ASIO: on (${ASIO_COMMON})")
-        target_compile_definitions(${APP_NAME} PRIVATE JUCE_ASIO=1 MYDAW_HAS_ASIO=1)
-        target_include_directories(${APP_NAME} PRIVATE "${ASIO_COMMON}")
+        target_compile_definitions(${APP_TARGET} PRIVATE JUCE_ASIO=1 MYDAW_HAS_ASIO=1)
+        target_include_directories(${APP_TARGET} PRIVATE "${ASIO_COMMON}")
     else()
         message(WARNING "ASIO: off - the SDK couldn't be downloaded, so only Windows audio (WASAPI) is built in. "
                         "Connect to the internet and run the first cmake command again to get ASIO.")
     endif()
 endif()
 
-target_link_libraries(${APP_NAME} PRIVATE
+target_link_libraries(${APP_TARGET} PRIVATE
+    AppAssets
     tracktion::tracktion_core
     tracktion::tracktion_engine
     tracktion::tracktion_graph
@@ -131,20 +144,20 @@ target_link_libraries(${APP_NAME} PRIVATE
 # Windows: keep debug symbols (a .pdb next to the .exe) so a crash report names the functions involved.
 # It doesn't make the program any slower.
 if (MSVC)
-    target_compile_options(${APP_NAME} PRIVATE /Z7 /bigobj /utf-8)
-    target_link_options(${APP_NAME} PRIVATE /DEBUG /OPT:REF /OPT:ICF)
+    target_compile_options(${APP_TARGET} PRIVATE /Z7 /bigobj /utf-8)
+    target_link_options(${APP_TARGET} PRIVATE /DEBUG /OPT:REF /OPT:ICF)
 endif()
 
 # Optional: -DMYDAW_ASAN=ON builds with AddressSanitizer (finds memory errors while testing; slower).
 option(MYDAW_ASAN "Build with AddressSanitizer" OFF)
 if (MYDAW_ASAN AND NOT MSVC)
-    target_compile_options(${APP_NAME} PRIVATE -fsanitize=address -fno-omit-frame-pointer)
-    target_link_options(${APP_NAME} PRIVATE -fsanitize=address)
+    target_compile_options(${APP_TARGET} PRIVATE -fsanitize=address -fno-omit-frame-pointer)
+    target_link_options(${APP_TARGET} PRIVATE -fsanitize=address)
 endif()
 
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_link_libraries(${APP_NAME} PRIVATE "-latomic")
+    target_link_libraries(${APP_TARGET} PRIVATE "-latomic")
 endif()
 if (CMAKE_CXX_COMPILER_ID MATCHES "GNU")
-    target_compile_options(${APP_NAME} PRIVATE -Wno-unknown-pragmas)
+    target_compile_options(${APP_TARGET} PRIVATE -Wno-unknown-pragmas)
 endif()

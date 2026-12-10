@@ -179,8 +179,12 @@ bool Session::saveAs (const juce::File& newFile)
 
 void Session::timerCallback()
 {
-    // A backup next to the project, written without touching the "unsaved changes" state.
-    if (settings.getBoolValue ("autosave", true) && editPtr != nullptr && ! editPtr->isRendering()
+    // A backup next to the project, written without touching the "unsaved changes" state (Settings > General > Autosave).
+    const int every = settings.getIntValue ("autosaveMinutes", 5);
+    if (every <= 0 || ++minutesSinceBackup < every)
+        return;
+    minutesSinceBackup = 0;
+    if (editPtr != nullptr && ! editPtr->isRendering()
         && editPtr->hasChangedSinceSaved() && file != juce::File())
         te::EditFileOperations (*editPtr).writeToFile (file.withFileExtension ("autosave" + juce::String (te::editFileSuffix)), false);
 }
@@ -208,11 +212,12 @@ te::AudioTrack* Session::addTrack (TrackKind kind, int insertIndex, juce::String
 
     if (name.isEmpty())
     {
+        // the first free "Audio N" (the design's rule)
+        const juce::String base = kind == TrackKind::instrument ? "Instrument " : kind == TrackKind::fx ? "FX " : "Audio ";
+        auto taken = [&] (const juce::String& nm) { for (auto* x : all) if (x->getName() == nm) return true; return false; };
         int n = 1;
-        for (auto* x : all)
-            if (kindOf (*x) == kind)
-                ++n;
-        name = (kind == TrackKind::instrument ? "Instrument " : kind == TrackKind::fx ? "FX " : "Audio ") + juce::String (n);
+        while (taken (base + juce::String (n))) ++n;
+        name = base + juce::String (n);
     }
 
     t->setName (name);
@@ -420,6 +425,66 @@ void Session::setInput (te::AudioTrack& t, int index)
     editPtr->restartPlayback();
 }
 
+static int firstChannelOf (te::InputDeviceInstance* inst)
+{
+    if (inst != nullptr)
+        if (auto* w = dynamic_cast<te::WaveInputDevice*> (&inst->getInputDevice()); w != nullptr && ! w->getChannels().empty())
+            return (int) w->getChannels()[0].indexInDevice;
+    return -1;
+}
+
+bool Session::isStereoInput (te::AudioTrack& t) const
+{
+    if (kindOf (t) != TrackKind::audio)
+        return true;
+    if (auto* inst = instanceOn (t))
+        if (auto* w = dynamic_cast<te::WaveInputDevice*> (&inst->getInputDevice()))
+            return w->isStereoPair();
+    return false;
+}
+
+void Session::setStereoInput (te::AudioTrack& t, bool stereo)
+{
+    if (kindOf (t) != TrackKind::audio || isStereoInput (t) == stereo)
+        return;
+    if (instanceOn (t) == nullptr)
+        setInput (t, 0);
+    const int chan = firstChannelOf (instanceOn (t));
+    if (chan < 0)
+        return;
+    const int pair = chan & ~1;
+
+    // Pairs are the interface's channels 1+2, 3+4...: every track on those two channels moves with it.
+    struct Was { te::EditItemID id; int chan; bool armed; };
+    std::vector<Was> users;
+    for (auto* tr : tracks())
+        if (auto c = firstChannelOf (instanceOn (*tr)); c >= 0 && (c & ~1) == pair)
+            users.push_back ({ tr->itemID, c, isArmed (*tr) });
+
+    if (transport().isRecording())
+        transport().stop (false, false);
+    auto& dm = engine.getDeviceManager();
+    dm.setDeviceInChannelStereo (pair, stereo);
+    dm.dispatchPendingUpdates();                     // the inputs are rebuilt now, not later
+
+    auto list = instances (TrackKind::audio);
+    auto indexFor = [&] (int channel)
+    {
+        for (int i = 0; i < list.size(); ++i)
+            if (auto* w = dynamic_cast<te::WaveInputDevice*> (&list[i]->getInputDevice()))
+                for (auto& c : w->getChannels())
+                    if ((int) c.indexInDevice == channel) return i;
+        return -1;
+    };
+    for (auto& u : users)
+        if (auto* tr = dynamic_cast<te::AudioTrack*> (te::findTrackForID (*editPtr, u.id)))
+        {
+            setInput (*tr, indexFor (stereo ? pair : u.chan));
+            if (u.armed) setArmed (*tr, true);
+        }
+    sendChangeMessage();
+}
+
 te::InputDevice* Session::armedInput (te::AudioTrack& t) const
 {
     if (auto* inst = instanceOn (t); inst != nullptr && inst->isRecordingEnabled (t.itemID))
@@ -467,8 +532,16 @@ void Session::setMonitoring (te::AudioTrack& t, bool on)
     sendChangeMessage();
 }
 
+void Session::refreshLiveMidi()
+{
+    routeLiveMidiTo (dynamic_cast<te::AudioTrack*> (te::findTrackForID (*editPtr, liveMidiTrack)));
+}
+
 void Session::routeLiveMidiTo (te::AudioTrack* target)
 {
+    liveMidiTrack = target != nullptr ? target->itemID : te::EditItemID();
+    if (! settings.getBoolValue ("midiThru", true))
+        target = nullptr;                            // only armed tracks hear the keyboard
     for (auto* inst : instances (TrackKind::instrument))
     {
         for (auto id : inst->getTargets())
@@ -533,6 +606,20 @@ te::Plugin::Ptr Session::insert (te::AudioTrack& t, te::Plugin::Ptr p, int index
 te::Plugin::Ptr Session::addPlugin (te::AudioTrack& t, const juce::PluginDescription& d, int index)
 {
     return insert (t, editPtr->getPluginCache().createNewPlugin (te::ExternalPlugin::xmlTypeName, d), index);
+}
+
+te::Plugin::Ptr Session::addMasterPlugin (const juce::PluginDescription& d, int index)
+{
+    auto p = editPtr->getPluginCache().createNewPlugin (te::ExternalPlugin::xmlTypeName, d);
+    if (p == nullptr) return {};
+    auto& list = editPtr->getMasterPluginList();
+    juce::Array<te::Plugin*> mine;
+    for (auto* x : list.getPlugins())
+        if (dynamic_cast<te::VolumeAndPanPlugin*> (x) == nullptr && dynamic_cast<te::LevelMeterPlugin*> (x) == nullptr)
+            mine.add (x);
+    int at = index < 0 || index >= mine.size() ? (mine.isEmpty() ? list.size() : list.indexOf (mine.getLast()) + 1) : list.indexOf (mine[index]);
+    list.insertPlugin (p, juce::jmax (0, at), nullptr);
+    return p;
 }
 
 te::Plugin::Ptr Session::addBuiltIn (te::AudioTrack& t, const juce::String& xmlType, int index)

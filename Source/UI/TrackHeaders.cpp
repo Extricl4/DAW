@@ -1,38 +1,89 @@
 #include "TrackHeaders.h"
 #include "Arrangement.h"
 
+using namespace Theme;
+
+namespace
+{
+    const char* kindIcon (TrackKind k)
+    {
+        return k == TrackKind::instrument ? Icons::inst : k == TrackKind::fx ? Icons::fx : Icons::audio;
+    }
+    // the lane's shape button: Smooth (a curve), Straight (a line), Steps
+    const char* shapeIcon (ViewState::Shape s)
+    {
+        return s == ViewState::Shape::smooth ? "M1 13C8 13 8 3 15 3" : s == ViewState::Shape::steps ? "M1 13H8V3H15" : "M1 13L15 3";
+    }
+}
+
 TrackHeader::TrackHeader (ViewState& v, te::AudioTrack& t) : track (&t), view (v)
 {
-    for (auto* b : { &mute, &solo, &arm, &mon, &autoBtn })
+    setInterceptsMouseClicks (true, true);
+    for (auto* b : { &mute, &solo, &autoBtn, &arm, &mon, &channels })
         addAndMakeVisible (b);
+    autoBtn.iconSize = 12.0f; autoBtn.iconStroke = 2.4f;
+    mon.iconSize = 11.0f; mon.iconStroke = 2.4f;
+    mute.setTooltip ("Mute (M)");
+    solo.setTooltip ("Solo (S)");
     autoBtn.setTooltip ("Show automation");
+    arm.setTooltip ("Record arm");
+    mon.setTooltip ("Monitor input");
+
+    mute.onClick = [this] { view.session.mark ("Mute"); track->setMute (! track->isMuted (false)); refresh (number); };
+    solo.onClick = [this] { view.session.mark ("Solo"); track->setSolo (! track->isSolo (false)); refresh (number); };
+    arm.onClick  = [this] { view.session.setArmed (*track, ! view.session.isArmed (*track)); refresh (number); };
+    mon.onClick  = [this] { view.session.setMonitoring (*track, ! view.session.isMonitoring (*track)); refresh (number); };
+    channels.onClick = [this] { view.session.setStereoInput (*track, ! view.session.isStereoInput (*track)); refresh (number); };
     autoBtn.onClick = [this]
     {
         if (view.showsAuto (*track)) view.autoShown.erase (track->itemID);
         else view.autoShown.insert (track->itemID);
         view.changed();
     };
-    addChildComponent (autoParam);
-    addChildComponent (autoValue);
-    addChildComponent (autoShape);
-    autoShape.setTooltip ("How the lane moves between points");
-    autoShape.onClick = [this]
+
+    addAndMakeVisible (name);
+    name.setFont (font (12.5f, 500));
+    name.setColour (juce::Label::textColourId, text);
+    name.setBorderSize ({});
+    name.setMinimumHorizontalScale (1.0f);
+    name.setInterceptsMouseClicks (false, false);       // a click selects the track; a double-click renames (below)
+    name.onEditorShow = [this] { if (auto* e = name.getCurrentTextEditor()) { setKind (*e, "rn"); e->setFont (font (12.5f, 500)); e->setColour (juce::TextEditor::textColourId, juce::Colours::white); e->setIndents (5, 3); } };
+    name.onTextChange = [this]
     {
-        juce::PopupMenu m;
-        auto now = view.shapeOf (*track);
-        for (auto s : { ViewState::Shape::straight, ViewState::Shape::smooth, ViewState::Shape::steps })
-            m.addItem (ViewState::shapeName (s), true, s == now, [safe = juce::Component::SafePointer<TrackHeader> (this), s]
-            {
-                if (safe == nullptr) return;
-                safe->view.session.mark ("Automation shape");
-                safe->view.setShape (*safe->track, s);
-                safe->refresh (safe->number);
-            });
-        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&autoShape));
+        auto n = name.getText().trim();
+        if (n.isNotEmpty() && n != track->getName()) { view.session.mark ("Rename track"); track->setName (n); }
+        name.setText (track->getName(), juce::dontSendNotification);
     };
-    autoValue.setFont (Theme::mono (11.0f));
-    autoValue.setJustificationType (juce::Justification::centredRight);
-    autoValue.setColour (juce::Label::textColourId, Theme::soft);
+
+    for (auto* w : { &vol, &pan })
+        addAndMakeVisible (w);
+    vol.slider.setRange (-60.0, 6.0, 0.01);
+    vol.slider.setDoubleClickReturnValue (true, 0.0);
+    vol.setTooltip ("Volume");
+    pan.slider.setRange (-1.0, 1.0, 0.01);
+    pan.slider.setDoubleClickReturnValue (true, 0.0);
+    vol.slider.onDragStart = [this] { view.session.mark ("Volume"); };
+    pan.slider.onDragStart = [this] { view.session.mark ("Pan"); };
+    vol.slider.onValueChange = [this]
+    {
+        if (auto* vp = track->getVolumePlugin()) vp->setVolumeDb ((float) vol.slider.getValue());
+        if (vol.slider.isMouseButtonDown() && onVolumeTip)
+        {
+            auto thumb = vol.slider.getPositionOfValue (vol.slider.getValue());
+            onVolumeTip (*track, (float) vol.slider.getValue(), getParentComponent()->getLocalPoint (&vol.slider, juce::Point<int> ((int) thumb + 8, 8)));
+        }
+    };
+    vol.slider.onDragEnd = [this] { if (onVolumeTipEnd) onVolumeTipEnd(); };
+    pan.slider.onValueChange = [this]
+    {
+        if (auto* vp = track->getVolumePlugin()) vp->setPan ((float) pan.slider.getValue());
+        pan.setTag (Fmt::pan (pan.slider.getValue()));
+        pan.setTooltip ("Pan " + Fmt::pan (pan.slider.getValue()) + " (double-click for centre)");
+    };
+
+    // automation row
+    addChildComponent (autoParam);
+    setKind (autoParam, "fsel");
     autoParam.onChange = [this]
     {
         if (auto p = params[autoParam.getSelectedItemIndex()])
@@ -41,72 +92,64 @@ TrackHeader::TrackHeader (ViewState& v, te::AudioTrack& t) : track (&t), view (v
             view.changed();
         }
     };
-    mute.setTooltip ("Mute (M)");
-    solo.setTooltip ("Solo (S)");
-    arm.setTooltip ("Record-arm");
-    mon.setTooltip ("Monitor: hear the input");
+    addChildComponent (autoRead);
+    autoRead.setTooltip ("Read: follow this line when playing");
+    autoRead.onClick = [this]
+    {
+        if (auto* p = view.autoParamOf (*track))
+        {
+            auto& c = p->getCurve();
+            c.bypass = ! c.bypass.get();
+            refresh (number);
+        }
+    };
+    addChildComponent (autoShape);
+    autoShape.iconSize = 14.0f; autoShape.iconStroke = 1.8f * 24.0f / 16.0f;
+    autoShape.onClick = [this]
+    {
+        auto next = view.shapeOf (*track) == ViewState::Shape::smooth ? ViewState::Shape::straight
+                  : view.shapeOf (*track) == ViewState::Shape::straight ? ViewState::Shape::steps : ViewState::Shape::smooth;
+        view.session.mark ("Automation shape");
+        view.setShape (*track, next);
+        refresh (number);
+    };
+}
 
-    mute.onClick = [this] { view.session.mark ("Mute"); track->setMute (! track->isMuted (false)); refresh (number); };
-    solo.onClick = [this] { view.session.mark ("Solo"); track->setSolo (! track->isSolo (false)); refresh (number); };
-    arm.onClick  = [this] { view.session.setArmed (*track, ! view.session.isArmed (*track)); refresh (number); };
-    mon.onClick  = [this] { view.session.setMonitoring (*track, ! view.session.isMonitoring (*track)); refresh (number); };
-
-    addAndMakeVisible (name);
-    name.setFont (Theme::ui (13.0f, true));
-    name.setColour (juce::Label::textColourId, Theme::text);
-    name.setEditable (false, true, false);
-    name.setInterceptsMouseClicks (false, false);       // a single click selects the track; a double-click renames (handled below)
-    name.onTextChange = [this] { view.session.mark ("Rename track"); track->setName (name.getText().trim().isEmpty() ? track->getName() : name.getText().trim()); };
-
-    addChildComponent (instrument);
-    instrument.onClick = [this] { if (onInstrumentClick) onInstrumentClick (*track); };
-
-    Faders::setupVolume (vol, false);
-    Faders::setupPan (pan, false);
-    addAndMakeVisible (vol);
-    addAndMakeVisible (pan);
-    vol.onDragStart = [this] { view.session.mark ("Volume"); };
-    pan.onDragStart = [this] { view.session.mark ("Pan"); };
-    vol.onValueChange = [this] { if (auto* vp = track->getVolumePlugin()) vp->setVolumeDb ((float) vol.getValue()); };
-    pan.onValueChange = [this] { if (auto* vp = track->getVolumePlugin()) vp->setPan ((float) pan.getValue()); };
-
-    if (auto* lm = track->getLevelMeterPlugin())
-        meter.attach (*lm);
+void TrackHeader::startRename()
+{
+    name.showEditor();
 }
 
 void TrackHeader::refresh (int n)
 {
     number = n;
-    const bool inst = Session::kindOf (*track) == TrackKind::instrument;
-    mute.setLit (track->isMuted (false));
-    solo.setLit (track->isSolo (false));
-    arm.setLit (view.session.isArmed (*track));
-    mon.setLit (view.session.isMonitoring (*track));
-    const bool fx = Session::kindOf (*track) == TrackKind::fx;
-    mon.setVisible (! inst && ! fx && ! compact());
-    arm.setVisible (! fx);
-    instrument.setVisible (inst && ! compact());
-    if (inst)
-    {
-        auto* p = view.session.instrumentOf (*track);
-        instrument.setButtonText (p != nullptr ? p->getName() : juce::String ("Instrument..."));
-    }
+    const auto kind = Session::kindOf (*track);
+    const bool fx = kind == TrackKind::fx;
+    mute.setPressed (track->isMuted (false));
+    solo.setPressed (track->isSolo (false));
+    arm.setPressed (view.session.isArmed (*track));
+    mon.setPressed (view.session.isMonitoring (*track));
+    channels.stereo = view.session.isStereoInput (*track);
+    channels.repaint();
+    channels.setTooltip (channels.stereo ? "Stereo (click for mono)" : "Mono (click for stereo)");
+    arm.setVisible (! fx && ! compact());
+    mon.setVisible (! fx && ! compact());
+    channels.setVisible (kind == TrackKind::audio && ! compact());
+    pan.setVisible (! fx && ! compact());
     if (! name.isBeingEdited())
         name.setText (track->getName(), juce::dontSendNotification);
+    name.setTooltip ("Double-click to rename");
     if (auto* vp = track->getVolumePlugin())
     {
-        if (! vol.isMouseButtonDown()) vol.setValue (vp->getVolumeDb(), juce::dontSendNotification);
-        if (! pan.isMouseButtonDown()) pan.setValue (vp->getPan(), juce::dontSendNotification);
+        if (! vol.slider.isMouseButtonDown()) vol.slider.setValue (vp->getVolumeDb(), juce::dontSendNotification);
+        if (! pan.slider.isMouseButtonDown()) pan.slider.setValue (vp->getPan(), juce::dontSendNotification);
     }
-    if (auto* lm = track->getLevelMeterPlugin())
-        meter.attach (*lm);
+    pan.setTag (Fmt::pan (pan.slider.getValue()));
 
     const bool showAuto = view.showsAuto (*track);
-    autoBtn.setLit (showAuto);
-    autoParam.setVisible (showAuto);
-    autoValue.setVisible (showAuto);
-    autoShape.setVisible (showAuto);
-    autoShape.setButtonText (ViewState::shapeName (view.shapeOf (*track)));
+    autoBtn.setPressed (showAuto);
+    for (juce::Component* c : { (juce::Component*) &autoParam, (juce::Component*) &autoRead, (juce::Component*) &autoShape })
+        c->setVisible (showAuto);
     if (showAuto)
     {
         params.clear();
@@ -116,133 +159,122 @@ void TrackHeader::refresh (int n)
         auto* current = view.autoParamOf (*track);
         for (int i = 0; i < params.size(); ++i)
         {
-            auto label = view.session.paramName (*params[i]) + (params[i]->hasAutomationPoints() ? "  *" : "");
-            autoParam.addItem (label, i + 1);
+            autoParam.addItem (view.session.paramName (*params[i]), i + 1);
             if (params[i].get() == current) autoParam.setSelectedItemIndex (i, juce::dontSendNotification);
         }
-        autoValue.setText (current != nullptr ? current->getCurrentValueAsString() : juce::String(), juce::dontSendNotification);
+        autoRead.setPressed (current != nullptr && ! current->getCurve().bypass.get());
+        auto shape = view.shapeOf (*track);
+        autoShape.iconPath = shapeIcon (shape);
+        autoShape.setTooltip (juce::String (shape == ViewState::Shape::smooth ? "Smooth curves" : shape == ViewState::Shape::steps ? "Steps" : "Straight lines")
+                              + " (click to change)");
+        autoShape.repaint();
+        autoValue = current != nullptr ? current->getCurrentValueAsString() : juce::String();
     }
     resized();
     repaint();
 }
 
-bool TrackHeader::tickMeter()
+void TrackHeader::tick()
 {
-    // faders and the automation value follow the automation while playing
+    // the faders and the automation value follow the automation while playing
     if (auto* vp = track->getVolumePlugin())
     {
         auto v = vp->getVolumeDb(), p = vp->getPan();
-        if (std::abs (v - shownVol) > 0.01f && ! vol.isMouseButtonDown()) { shownVol = v; vol.setValue (v, juce::dontSendNotification); }
-        if (std::abs (p - shownPan) > 0.001f && ! pan.isMouseButtonDown()) { shownPan = p; pan.setValue (p, juce::dontSendNotification); }
+        if (std::abs (v - shownVol) > 0.01f && ! vol.slider.isMouseButtonDown()) { shownVol = v; vol.slider.setValue (v, juce::dontSendNotification); }
+        if (std::abs (p - shownPan) > 0.001f && ! pan.slider.isMouseButtonDown()) { shownPan = p; pan.slider.setValue (p, juce::dontSendNotification); pan.setTag (Fmt::pan (p)); }
     }
-    if (autoValue.isVisible())
+    if (view.showsAuto (*track))
         if (auto* p = view.autoParamOf (*track))
-            autoValue.setText (p->getCurrentValueAsString(), juce::dontSendNotification);
-    const bool inMoved = input.update (view.session.armedInput (*track));
-    const bool outMoved = meter.update();
-    if (inMoved || (outMoved && ! input.active())) { repaint (meterArea); return true; }
-    return false;
+            if (auto s = p->getCurrentValueAsString(); s != autoValue)
+            {
+                autoValue = s;
+                repaint (getLocalBounds().withTrimmedTop (view.heightOf (*track)));
+            }
+}
+
+// the two rows of controls (.r): 8 px from the top, 22 then 20 px tall, 8 px apart; centred when compact
+juce::Rectangle<int> TrackHeader::row (int which) const
+{
+    const int h = view.heightOf (*track);
+    if (compact())
+        return { 10, (h - 1 - 22) / 2, getWidth() - 20, 22 };
+    return which == 0 ? juce::Rectangle<int> (10, 8, getWidth() - 20, 22) : juce::Rectangle<int> (10, 38, getWidth() - 20, 20);
 }
 
 void TrackHeader::resized()
 {
-    auto main = getLocalBounds().withHeight (view.heightOf (*track));
+    auto centred = [] (juce::Rectangle<int> r, int w, int h) { return r.withWidth (w).withSizeKeepingCentre (w, h); };
+    auto r1 = row (0);
+    r1.removeFromLeft (14 + 4 + 16 + 4);              // icon and number
+    mute.setBounds (centred (r1.removeFromLeft (22), 22, 20)); r1.removeFromLeft (4);
+    solo.setBounds (centred (r1.removeFromLeft (22), 22, 20)); r1.removeFromLeft (4);
+    autoBtn.setBounds (centred (r1.removeFromLeft (22), 22, 20)); r1.removeFromLeft (4);
+    vol.setBounds (centred (r1.removeFromRight (124), 124, 20));
+    r1.removeFromRight (4);
+    nameArea = r1;
+    name.setBounds (r1);
+
+    auto r2 = row (1);
+    r2.removeFromLeft (34 + 4);
+    arm.setBounds (centred (r2.removeFromLeft (22), 22, 20)); r2.removeFromLeft (4);
+    mon.setBounds (centred (r2.removeFromLeft (22), 22, 20)); r2.removeFromLeft (4);
+    channels.setBounds (centred (r2.removeFromLeft (22), 22, 20));
+    pan.setBounds (centred (r2.removeFromRight (124), 124, 20));
+
     if (view.showsAuto (*track))
     {
-        auto a = getLocalBounds().withTrimmedTop (main.getHeight()).reduced (8, 0).withTrimmedLeft (20);
-        auto row = a.withSizeKeepingCentre (a.getWidth(), 22);
-        autoValue.setBounds (row.removeFromRight (64));
-        row.removeFromRight (4);
-        autoShape.setBounds (row.removeFromRight (66));
-        row.removeFromRight (4);
-        autoParam.setBounds (row.withWidth (juce::jmin (row.getWidth(), 170)));
+        // .arow: 56 px, the indent, the lane icon, the setting, R, the shape, and the value at the right
+        auto a = getLocalBounds().withTrimmedTop (view.heightOf (*track)).withTrimmedBottom (1).reduced (10, 0);
+        a.removeFromLeft (34 + 6 + 13 + 6);
+        autoParam.setBounds (a.removeFromLeft (150).withSizeKeepingCentre (150, 26)); a.removeFromLeft (6);
+        autoRead.setBounds (a.removeFromLeft (22).withSizeKeepingCentre (22, 20)); a.removeFromLeft (6);
+        autoShape.setBounds (a.removeFromLeft (22).withSizeKeepingCentre (22, 20));
     }
-    auto r = main.reduced (6, 0).withTrimmedRight (6);
-    meterArea = main.removeFromRight (6).reduced (1, 4);
-    const int bh = 20, bw = 22;
-    auto place = [] (juce::Component& c, juce::Rectangle<int>& row, int w) { c.setBounds (row.removeFromLeft (w)); row.removeFromLeft (4); };
-
-    if (compact())
-    {
-        auto row = r.withSizeKeepingCentre (r.getWidth(), bh);
-        row.removeFromLeft (20);
-        place (mute, row, bw);
-        place (solo, row, bw);
-        place (autoBtn, row, bw);
-        place (arm, row, bw);
-        vol.setBounds (row.removeFromRight (juce::jmin (100, row.getWidth() / 2)));
-        name.setBounds (row);
-        pan.setBounds ({});
-        instrument.setBounds ({});
-        mon.setBounds ({});
-        return;
-    }
-
-    auto row1 = juce::Rectangle<int> (r.getX(), juce::jmax (4, r.getHeight() / 2 - bh - 3), r.getWidth(), bh);
-    auto row2 = row1.translated (0, bh + 6);
-    row1.removeFromLeft (20);
-    row2.removeFromLeft (20);
-    place (mute, row1, bw);
-    place (solo, row1, bw);
-    place (autoBtn, row1, bw);
-    vol.setBounds (row1.removeFromRight (110));
-    row1.removeFromRight (6);
-    name.setBounds (row1);
-
-    place (arm, row2, bw);
-    pan.setBounds (row2.removeFromRight (110));
-    row2.removeFromRight (6);
-    if (Session::kindOf (*track) == TrackKind::instrument)
-        instrument.setBounds (row2.withWidth (juce::jmin (row2.getWidth(), 150)));
-    else
-        place (mon, row2, bw);
 }
 
 void TrackHeader::paint (juce::Graphics& g)
 {
-    const bool sel = track->itemID == view.selectedTrack;
-    g.fillAll (sel ? juce::Colour (0xff2d2f33) : Theme::panel);
-    if (sel)
-    {
-        g.setColour (Theme::blue);
-        g.fillRect (0, 0, 2, getHeight());
-    }
-    g.setColour (Theme::dim);
+    const int h = view.heightOf (*track);
+    const bool picked = track->itemID == view.selectedTrack;
+    auto main = getLocalBounds().withHeight (h);
+    g.setColour (picked ? sel : (number % 2 == 0 ? rail2 : rail));
+    g.fillRect (main);
+    g.setColour (line2);
+    g.fillRect (main.removeFromBottom (1));
+
+    // the kind of track and its number
+    auto r1 = row (0);
+    icon (g, kindIcon (Session::kindOf (*track)), r1.removeFromLeft (14).withSizeKeepingCentre (14, 14).toFloat(), dim);
+    r1.removeFromLeft (4);
+    g.setColour (Theme::mute);
     g.setFont (Theme::mono (11.0f));
-    const int mh = view.heightOf (*track);
-    auto numArea = juce::Rectangle<int> (6, compact() ? 0 : juce::jmax (4, mh / 2 - 23), 18, compact() ? mh : 20);
-    g.drawText (juce::String (number), numArea, juce::Justification::centred, false);
-    (input.active() ? input.meter : meter).draw (g, meterArea.toFloat());   // armed: what comes in
+    g.drawText (juce::String (number), r1.removeFromLeft (16), juce::Justification::centred, false);
+
     if (view.showsAuto (*track))
     {
+        auto a = getLocalBounds().withTrimmedTop (h);
         g.setColour (juce::Colour (0xff1d1e20));
-        g.fillRect (0, mh, getWidth(), getHeight() - mh);
-        g.setColour (Theme::line);
-        g.fillRect (0, mh, getWidth(), 1);
+        g.fillRect (a);
+        g.setColour (line2);
+        g.fillRect (a.removeFromBottom (1));
+        auto in = a.reduced (10, 0);
+        in.removeFromLeft (34 + 6);
+        icon (g, Icons::autoLine, in.removeFromLeft (13).withSizeKeepingCentre (13, 13).toFloat(), dim, 2.2f);
+        g.setColour (soft);
+        g.setFont (Theme::mono (11.0f, 500));
+        g.drawText (autoValue, in, juce::Justification::centredRight, true);
     }
-    g.setColour (Theme::line);
-    g.fillRect (0, getHeight() - 1, getWidth(), 1);
-}
-
-void TrackHeader::mouseMove (const juce::MouseEvent& e)
-{
-    setMouseCursor (e.y >= getHeight() - 4 ? juce::MouseCursor::UpDownResizeCursor : juce::MouseCursor::NormalCursor);
 }
 
 void TrackHeader::mouseDown (const juce::MouseEvent& e)
 {
-    resizeFrom = -1;
     if (e.mods.isPopupMenu())
     {
+        view.selectTrack (track.get());
         if (onMenu) onMenu (e, *track);
         return;
     }
-    if (e.y >= getHeight() - 4)           // the line under a track: drag to make that track taller or shorter
-    {
-        resizeFrom = view.heightOf (*track);   // the line under the whole row resizes the track itself
-        return;
-    }
-    if (e.getNumberOfClicks() >= 2 && name.getBounds().contains (e.getPosition()))
+    if (e.getNumberOfClicks() >= 2 && nameArea.contains (e.getPosition()))
     {
         name.showEditor();
         return;
@@ -250,21 +282,10 @@ void TrackHeader::mouseDown (const juce::MouseEvent& e)
     view.selectTrack (track.get());
 }
 
-void TrackHeader::mouseDrag (const juce::MouseEvent& e)
-{
-    if (resizeFrom > 0)
-        view.setHeight (*track, resizeFrom + e.getDistanceFromDragStartY());
-}
-
-void TrackHeader::mouseUp (const juce::MouseEvent&)  { resizeFrom = -1; }
-
 //==============================================================================
 TrackHeaders::TrackHeaders (ViewState& v) : view (v)
 {
     setOpaque (true);
-    addAndMakeVisible (add);
-    add.setTooltip ("Add a track");
-    add.onClick = [this] { if (onAddTrack) onAddTrack(); };
     view.addChangeListener (this);
     view.session.addChangeListener (this);
     startTimerHz (30);
@@ -299,6 +320,13 @@ void TrackHeaders::valueTreePropertyChanged (juce::ValueTree& t, const juce::Ide
     triggerAsyncUpdate();
 }
 
+void TrackHeaders::renameTrack (te::AudioTrack& t)
+{
+    for (auto* h : headers)
+        if (h->track.get() == &t)
+            h->startRename();
+}
+
 void TrackHeaders::rebuild()
 {
     auto tracks = view.session.tracks();
@@ -312,7 +340,14 @@ void TrackHeaders::rebuild()
         {
             h = new TrackHeader (view, *t);
             h->onMenu = [this] (const juce::MouseEvent& e, te::AudioTrack& tr) { if (onMenu) onMenu (e, &tr); };
-            h->onInstrumentClick = [this] (te::AudioTrack& tr) { if (onInstrumentClick) onInstrumentClick (tr); };
+            h->onVolumeTip = [this] (te::AudioTrack&, float db, juce::Point<int> at)
+            {
+                auto old = tip;
+                tip = { true, at, Fmt::db (db, 2) + " dB" };
+                repaint (juce::Rectangle<int> (old.at.x, old.at.y - 11, 80, 23));
+                repaint (juce::Rectangle<int> (at.x, at.y - 11, 80, 23));
+            };
+            h->onVolumeTipEnd = [this] { tip.on = false; repaint(); };
             addAndMakeVisible (h);
         }
         next.add (h);
@@ -326,7 +361,7 @@ void TrackHeaders::rebuild()
 
 void TrackHeaders::layout()
 {
-    int y = -view.scrollY;
+    int y = capH - view.scrollY;
     for (auto* h : headers)
     {
         auto th = view.rowHeight (*h->track);
@@ -336,20 +371,52 @@ void TrackHeaders::layout()
             h->setBounds (b);
             h->refresh (headers.indexOf (h) + 1);
         }
-        h->setVisible (y + th > 0 && y < getHeight());
+        h->setVisible (y + th > capH && y < getHeight());
         y += th;
     }
-    add.setBounds (8, y + 8, 26, 22);
 }
 
 void TrackHeaders::paint (juce::Graphics& g)
 {
-    g.fillAll (juce::Colour (0xff1b1c1e));
+    g.fillAll (rail);
+}
+
+void TrackHeaders::paintOverChildren (juce::Graphics& g)
+{
+    // the cap: level with the ruler, the same colour, the same line under it
+    g.setColour (ruler);
+    g.fillRect (0, 0, getWidth(), capH);
+    g.setColour (rulerLine);
+    g.fillRect (0, capH - 1, getWidth(), 1);
+
+    // the volume bubble while dragging a track's volume
+    if (tip.on)
+    {
+        juce::Path p;
+        auto o = tip.at.toFloat().translated (0.0f, -11.0f);
+        p.startNewSubPath (o.x + 0.5f, o.y + 11.0f);
+        p.lineTo (o.x + 7.5f, o.y + 0.5f);
+        p.lineTo (o.x + 73.5f, o.y + 0.5f);
+        p.quadraticTo (o.x + 77.5f, o.y + 0.5f, o.x + 77.5f, o.y + 4.5f);
+        p.lineTo (o.x + 77.5f, o.y + 17.5f);
+        p.quadraticTo (o.x + 77.5f, o.y + 21.5f, o.x + 73.5f, o.y + 21.5f);
+        p.lineTo (o.x + 7.5f, o.y + 21.5f);
+        p.closeSubPath();
+        g.setColour (juce::Colours::black.withAlpha (0.35f));
+        g.fillPath (p, juce::AffineTransform::translation (0.0f, 3.0f));
+        g.setColour (ctl);
+        g.fillPath (p);
+        g.setColour (juce::Colour (0xff5f6267));
+        g.strokePath (p, juce::PathStrokeType (1.0f));
+        g.setColour (white);
+        g.setFont (Theme::mono (11.0f));
+        g.drawText (tip.text, juce::Rectangle<float> (o.x + 7.0f, o.y, 71.0f, 22.0f), juce::Justification::centred, false);
+    }
 }
 
 void TrackHeaders::mouseDown (const juce::MouseEvent& e)
 {
-    if (e.mods.isPopupMenu() && onMenu)
+    if (e.mods.isPopupMenu() && onMenu && e.y > capH)
         onMenu (e, nullptr);
 }
 
@@ -363,12 +430,12 @@ void TrackHeaders::itemDropped (const SourceDetails& d)
 {
     if (onPluginDropped)
         onPluginDropped (d.description.toString().fromFirstOccurrenceOf ("plugin:", false, false),
-                         view.session.tracks()[view.trackIndexAt (d.localPosition.y)]);
+                         view.session.tracks()[view.trackIndexAt (d.localPosition.y - capH)]);
 }
 
 void TrackHeaders::timerCallback()
 {
     for (auto* h : headers)
         if (h->isVisible())
-            h->tickMeter();
+            h->tick();
 }

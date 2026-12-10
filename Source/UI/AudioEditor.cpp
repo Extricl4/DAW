@@ -4,9 +4,10 @@
 
 namespace
 {
-    const char* shapeNames[] = { "Straight", "Fast start", "Slow start", "Smooth" };
-    const te::AudioFadeCurve::Type shapeTypes[] = { te::AudioFadeCurve::linear, te::AudioFadeCurve::convex, te::AudioFadeCurve::concave, te::AudioFadeCurve::sCurve };
-    int shapeIndex (te::AudioFadeCurve::Type t)     { for (int i = 0; i < 4; ++i) if (shapeTypes[i] == t) return i; return 0; }
+    // the design's order: Smooth, Straight, Slow start, Fast start
+    const char* shapeNames[] = { "Smooth", "Straight", "Slow start", "Fast start" };
+    const te::AudioFadeCurve::Type shapeTypes[] = { te::AudioFadeCurve::sCurve, te::AudioFadeCurve::linear, te::AudioFadeCurve::concave, te::AudioFadeCurve::convex };
+    int shapeIndex (te::AudioFadeCurve::Type t)     { for (int i = 0; i < 4; ++i) if (shapeTypes[i] == t) return i; return 1; }
 }
 
 AudioEditor::AudioEditor (ViewState& v) : view (v), vblank (this, [this]
@@ -22,23 +23,20 @@ AudioEditor::AudioEditor (ViewState& v) : view (v), vblank (this, [this]
 })
 {
     setOpaque (true);
-    for (auto* c : std::initializer_list<juce::Component*> { &name, &info, &gain, &normalize, &reverse, &fadeInShape, &fadeOutShape, &fadeInLabel, &fadeOutLabel })
+    for (auto* c : std::initializer_list<juce::Component*> { &gain, &normalize, &reverse, &fadeInShape, &fadeOutShape })
         addChildComponent (c);
-    name.setFont (Theme::ui (13.0f, true));
-    info.setFont (Theme::mono (11.0f));
-    info.setJustificationType (juce::Justification::centredRight);
-    info.setColour (juce::Label::textColourId, Theme::soft);
-    for (auto* l : { &fadeInLabel, &fadeOutLabel }) { l->setColour (juce::Label::textColourId, Theme::dim); l->setFont (Theme::ui (12.0f)); }
 
-    gain.setSliderStyle (juce::Slider::LinearHorizontal);
-    gain.setTextBoxStyle (juce::Slider::TextBoxRight, false, 64, 20);
-    gain.setRange (-24.0, 12.0, 0.1);
-    gain.setDoubleClickReturnValue (true, 0.0);
-    gain.textFromValueFunction = [] (double v) { return (v > 0 ? "+" : "") + juce::String (v, 1) + " dB"; };
-    gain.valueFromTextFunction = [] (const juce::String& t) { return t.getDoubleValue(); };
+    gain.setTag ("Vol");
+    gain.slider.setRange (-24.0, 12.0, 0.1);
+    gain.slider.setDoubleClickReturnValue (true, 0.0);
     gain.setTooltip ("Clip volume. Double-click for 0 dB");
-    gain.onDragStart = [this] { view.session.mark ("Clip volume"); };
-    gain.onValueChange = [this] { if (clip != nullptr) clip->setGainDB ((float) gain.getValue()); };
+    gain.slider.setTooltip ("Clip volume. Double-click for 0 dB");
+    gain.slider.onDragStart = [this] { view.session.mark ("Clip volume"); };
+    gain.slider.onValueChange = [this]
+    {
+        if (clip != nullptr) clip->setGainDB ((float) gain.slider.getValue());
+        repaint (gainText);
+    };
 
     normalize.setTooltip ("Turn the clip up until its loudest point is just under 0 dB");
     normalize.onClick = [this]
@@ -47,15 +45,17 @@ AudioEditor::AudioEditor (ViewState& v) : view (v), vblank (this, [this]
         measurePeak();
         if (peakDb <= -99.0f) return;
         view.session.mark ("Normalize");
-        clip->setGainDB (juce::jlimit (-24.0f, 24.0f, -0.1f - peakDb));
+        clip->setGainDB (juce::jlimit (-24.0f, 12.0f, -0.1f - peakDb));
         updateInfo();
     };
-    reverse.setClickingTogglesState (false);
     reverse.setTooltip ("Play the clip backwards");
     reverse.onClick = [this] { if (clip != nullptr) { view.session.mark ("Reverse"); clip->setIsReversed (! clip->getIsReversed()); updateInfo(); } };
 
     for (auto* cb : { &fadeInShape, &fadeOutShape })
+    {
+        Theme::setKind (*cb, "fsel");
         for (int i = 0; i < 4; ++i) cb->addItem (shapeNames[i], i + 1);
+    }
     fadeInShape.onChange = [this] { if (clip != nullptr) { view.session.mark ("Fade shape"); clip->setFadeInType (shapeTypes[juce::jmax (0, fadeInShape.getSelectedItemIndex())]); } };
     fadeOutShape.onChange = [this] { if (clip != nullptr) { view.session.mark ("Fade shape"); clip->setFadeOutType (shapeTypes[juce::jmax (0, fadeOutShape.getSelectedItemIndex())]); } };
 }
@@ -75,7 +75,8 @@ void AudioEditor::setClip (te::WaveAudioClip* c)
     if (watched.isValid()) watched.addListener (this);
     if (c != nullptr)
         measurePeak();
-    for (auto* ch : getChildren()) ch->setVisible (c != nullptr);
+    for (auto* ch : std::initializer_list<juce::Component*> { &gain, &normalize, &reverse, &fadeInShape, &fadeOutShape })
+        ch->setVisible (c != nullptr);
     updateInfo();
     resized();
     repaint();
@@ -109,135 +110,223 @@ void AudioEditor::measurePeak()
 void AudioEditor::updateInfo()
 {
     if (clip == nullptr) return;
-    name.setText (clip->getName(), juce::dontSendNotification);
-    if (! gain.isMouseButtonDown()) gain.setValue (clip->getGainDB(), juce::dontSendNotification);
-    reverse.setToggleState (clip->getIsReversed(), juce::dontSendNotification);
+    nameText = clip->getName();
+    if (! gain.slider.isMouseButtonDown()) gain.slider.setValue (clip->getGainDB(), juce::dontSendNotification);
+    reverse.setPressed (clip->getIsReversed());
     fadeInShape.setSelectedItemIndex (shapeIndex (clip->getFadeInType()), juce::dontSendNotification);
     fadeOutShape.setSelectedItemIndex (shapeIndex (clip->getFadeOutType()), juce::dontSendNotification);
-    if (tip.isNotEmpty()) { info.setText (tip, juce::dontSendNotification); return; }
     auto pos = clip->getPosition();
     auto bar = view.tempo().toBarsAndBeats (pos.getStart()).bars + 1;
     auto pk = peakDb + clip->getGainDB();
-    info.setText ("Length " + juce::String (pos.getLength().inSeconds(), 2) + " s  -  starts at bar " + juce::String (bar)
-                  + "  -  peak " + (peakDb > -99.0f ? juce::String (pk, 1) + " dB" : juce::String ("-inf")), juce::dontSendNotification);
-    info.setColour (juce::Label::textColourId, pk > 0.05f ? Theme::rec : Theme::soft);
+    infoRed = tip.isEmpty() && peakDb > -99.0f && pk > 0.05f;
+    infoText = tip.isNotEmpty() ? tip
+             : juce::String::fromUTF8 ("Length ") + juce::String (pos.getLength().inSeconds(), 2) + juce::String::fromUTF8 (" s \xc2\xb7 starts at bar ") + juce::String (bar)
+               + juce::String::fromUTF8 (" \xc2\xb7 peak ") + (peakDb > -99.0f ? Fmt::signedNum (pk, 1) + " dB" : Fmt::db (-100.0, 1));
+    repaint();
 }
 
 void AudioEditor::resized()
 {
-    auto r = getLocalBounds().removeFromTop (34).reduced (10, 6);
-    name.setBounds (r.removeFromLeft (160));
-    r.removeFromLeft (6);
-    gain.setBounds (r.removeFromLeft (200));
-    r.removeFromLeft (8);
-    normalize.setBounds (r.removeFromLeft (84));
-    r.removeFromLeft (4);
-    reverse.setBounds (r.removeFromLeft (74));
-    r.removeFromLeft (12);
-    fadeInLabel.setBounds (r.removeFromLeft (52));
-    fadeInShape.setBounds (r.removeFromLeft (100));
-    r.removeFromLeft (8);
-    fadeOutLabel.setBounds (r.removeFromLeft (60));
-    fadeOutShape.setBounds (r.removeFromLeft (100));
-    r.removeFromLeft (8);
-    info.setBounds (r);
+    // .cbar, 8 px between things
+    auto r = getLocalBounds().removeFromTop (barH - 1).reduced (8, 0);
+    const int cy = r.getCentreY();
+    int x = r.getX();
+    seps.clear();
+    const int nw = juce::jmin (180, juce::GlyphArrangement::getStringWidthInt (Theme::font (12.0f, 600), nameText) + 2);
+    nameArea = { x, cy - 10, nw, 20 };                x += nw + 8;
+    x += 4; seps.push_back (x); x += 1 + 4 + 8;
+    gain.setBounds (x, cy - 10, 150, 20);              x += 150 + 8;
+    gainText = { x, cy - 10, 56, 20 };                 x += 56 + 8;
+    const int bw1 = juce::GlyphArrangement::getStringWidthInt (Theme::font (12.0f), "Normalize") + 22;
+    normalize.setBounds (x, cy - 13, bw1, 26);         x += bw1 + 8;
+    const int bw2 = juce::GlyphArrangement::getStringWidthInt (Theme::font (12.0f), "Reverse") + 22;
+    reverse.setBounds (x, cy - 13, bw2, 26);           x += bw2 + 8;
+    x += 4; seps.push_back (x); x += 1 + 4 + 8;
+    const int sw = juce::GlyphArrangement::getStringWidthInt (Theme::font (12.0f), "Slow start") + 16 + 22;
+    const int l1 = juce::GlyphArrangement::getStringWidthInt (Theme::font (12.0f), "Fade in");
+    fadeInLabel = { x, cy - 10, l1, 20 };              x += l1 + 6;
+    fadeInShape.setBounds (x, cy - 13, sw, 26);        x += sw + 8;
+    const int l2 = juce::GlyphArrangement::getStringWidthInt (Theme::font (12.0f), "Fade out");
+    fadeOutLabel = { x, cy - 10, l2, 20 };             x += l2 + 6;
+    fadeOutShape.setBounds (x, cy - 13, sw, 26);       x += sw + 8;
+    infoArea = juce::Rectangle<int>::leftTopRightBottom (x, cy - 10, r.getRight(), cy + 10);
 }
 
 void AudioEditor::paint (juce::Graphics& g)
 {
     g.fillAll (Theme::panel);
-    g.setColour (Theme::line);
-    g.fillRect (0, 33, getWidth(), 1);
+    g.setColour (juce::Colour (0xff2a2b2e));
+    g.fillRect (0, 0, getWidth(), barH);
+    g.setColour (Theme::edge);
+    g.fillRect (0, barH - 1, getWidth(), 1);
     if (clip == nullptr || view.session.peaks == nullptr) return;
+
+    // ---- toolbar text
+    g.setColour (Theme::text);
+    g.setFont (Theme::font (12.0f, 600));
+    g.drawText (nameText, nameArea, juce::Justification::centredLeft, true);
+    for (auto x : seps) paintSep (g, { x, 0, 1, barH });
+    g.setColour (Theme::soft);
+    g.setFont (Theme::mono (11.0f, 500));
+    g.drawText (Fmt::signedNum (gain.slider.getValue(), 1) + " dB", gainText, juce::Justification::centredLeft, false);
+    g.setColour (Theme::dim);
+    g.setFont (Theme::font (12.0f));
+    g.drawText ("Fade in", fadeInLabel, juce::Justification::centredLeft, false);
+    g.drawText ("Fade out", fadeOutLabel, juce::Justification::centredLeft, false);
+    g.setColour (infoRed ? Theme::rec : Theme::mute);
+    g.setFont (Theme::mono (11.0f, 500));
+    g.drawText (infoText, infoArea, juce::Justification::centredRight, true);
 
     auto b = body();
     auto pos = clip->getPosition();
     const double off = pos.getOffset().inSeconds(), len = pos.getLength().inSeconds(), total = fileLen();
+    const auto file = clip->getPlaybackFile().getFile();
+    const float gainLin = juce::Decibels::decibelsToGain (clip->getGainDB());
+    const bool two = clip->getAudioFile().getNumChannels() > 1;
 
-    // seconds ruler
-    auto ruler = juce::Rectangle<int> (b.getX(), 34, b.getWidth(), 18);
-    double step = 0.05;
-    for (double s : { 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0 }) if (total / step > 12) step = s;
-    g.setFont (Theme::mono (10.0f));
-    for (double s = 0; s < total * 0.97; s += step)
+    // ---- seconds ruler (.edrul)
+    auto ruler = rulerArea();
+    g.setColour (juce::Colour (0xff3a3d42));
+    g.fillRect (ruler.removeFromBottom (1));
+    double step = 60.0;
+    for (double s : { 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0 }) if (total / s <= 12) { step = s; break; }
+    g.setFont (Theme::mono (10.0f, 500));
+    for (double s = 0; s <= total * 0.95; s += step)
     {
         auto x = secToX (s);
         g.setColour (juce::Colour (0xff6a6e74));
-        g.fillRect (x, ruler.getY() + 4, 1, 14);
+        g.fillRect (x, ruler.getY() + 2, 1, ruler.getHeight() - 2);
         g.setColour (Theme::dim);
-        g.drawText (juce::String ((int) s / 60) + ":" + juce::String (std::fmod (s, 60.0), step < 1.0 ? 2 : 0).paddedLeft ('0', step < 1.0 ? 5 : 2),
-                    x + 4, ruler.getY(), 70, 16, juce::Justification::centredLeft, false);
+        auto secs = std::fmod (s, 60.0);
+        g.drawText (juce::String ((int) (s / 60)) + ":" + (secs < 10 ? "0" : "") + juce::String (secs, step < 1.0 ? 2 : 0),
+                    x + 4, ruler.getY(), 80, ruler.getHeight() - 2, juce::Justification::bottomLeft, false);
     }
 
+    // ---- the wave box (.edw)
     g.setColour (juce::Colour (0xff17181a));
     g.fillRoundedRectangle (b.toFloat(), 6.0f);
+    g.saveState();
+    juce::Path box;
+    box.addRoundedRectangle (b.toFloat(), 6.0f);
+    g.reduceClipRegion (box);
 
-    // the whole file dim, the part that plays bright, each with a dotted line on every hit (attack)
-    const auto file = clip->getPlaybackFile().getFile();
-    const float gain = juce::Decibels::decibelsToGain (clip->getGainDB());
-    auto waveArea = b.reduced (0, 4);
+    // level lines (.edgrid) at -6, -12 (-18 for one channel) dB, labelled at the left (.edglab)
+    {
+        const bool full = Waveform::fullerWaves;
+        struct Ch { float centre, amp; const char* name; };
+        std::vector<Ch> chans = two ? std::vector<Ch> { { 0.25f, 0.225f, "L" }, { 0.75f, 0.225f, "R" } } : std::vector<Ch> { { 0.5f, 0.46f, "" } };
+        g.setFont (Theme::mono (9.0f, 500));
+        for (auto& ch : chans)
+        {
+            for (int db : two ? std::vector<int> { -6, -12 } : std::vector<int> { -6, -12, -18 })
+            {
+                auto a = std::pow (10.0f, db / 20.0f);
+                auto y = (full ? std::pow (a, 0.72f) : a) * ch.amp;
+                for (float yy : { ch.centre - y, ch.centre + y })
+                {
+                    g.setColour (juce::Colour (0xff30353b));
+                    g.fillRect ((float) b.getX(), b.getY() + yy * b.getHeight(), (float) b.getWidth(), 1.0f);
+                }
+                g.setColour (juce::Colour (0xff5f666f));
+                g.drawText (Fmt::signedNum (db, 0), b.getX() + 4, (int) (b.getY() + (ch.centre - y) * b.getHeight()) - 6, 30, 12, juce::Justification::centredLeft, false);
+            }
+            if (*ch.name)
+            {
+                g.setColour (juce::Colour (0xff5f666f));
+                g.drawText (ch.name, b.getX() + 4, (int) (b.getY() + ch.centre * b.getHeight()) - 6, 30, 12, juce::Justification::centredLeft, false);
+            }
+        }
+    }
+
+    Waveform::Style st;
+    st.split = true;
+    st.fuller = Waveform::fullerWaves;
+    st.height = two ? 0.9f : 0.92f;
+
+    // the whole file, faint (.edfull)
     auto reg = juce::Rectangle<int>::leftTopRightBottom (secToX (off), b.getY(), secToX (off + len), b.getBottom());
-    auto hits = view.session.hits != nullptr ? view.session.hits->hitsFor (file) : nullptr;
     {
         juce::Graphics::ScopedSaveState outside (g);
         g.excludeClipRegion (reg);
-        Waveform::draw (g, waveArea, *view.session.peaks, file, 0.0, total, gain, Waveform::Look::normal().withAlpha (0.35f));
-        if (hits != nullptr) Waveform::drawHits (g, b.reduced (0, 2), *hits, 0.0, total, Theme::hit.withMultipliedAlpha (0.35f));
+        auto faint = st;
+        faint.wave = Theme::wave.withMultipliedAlpha (0.26f);
+        faint.mid = Theme::waveMid.withMultipliedAlpha (0.26f);
+        Waveform::draw (g, b, *view.session.peaks, file, 0.0, total, gainLin, faint);
     }
-    g.setColour (juce::Colour (0xd0282c31));
+
+    // the part that plays (.edreg): a lighter box with its waveform, fades and handles
+    g.setColour (juce::Colour (0xd1282c31));
     g.fillRect (reg);
     g.saveState();
     g.reduceClipRegion (reg);
-    if (! Waveform::draw (g, waveArea, *view.session.peaks, file, 0.0, total, gain, Waveform::Look::selected()))
+    auto lit = st;
+    lit.gainAt = [this, off] (double fileSec) { return Waveform::fadeGain (*clip, fileSec - off); };
+    if (! Waveform::draw (g, b, *view.session.peaks, file, 0.0, total, gainLin, lit))
     {
-        g.setColour (Waveform::Look::normal().centre);
-        g.fillRect (reg.getX(), waveArea.getCentreY(), reg.getWidth(), 1);
+        g.setColour (Theme::waveMid);
+        g.fillRect (reg.getX(), b.getCentreY(), reg.getWidth(), 1);
     }
-    if (hits != nullptr) Waveform::drawHits (g, b.reduced (0, 2), *hits, 0.0, total, Theme::hit);
+    if (auto hits = view.session.hits != nullptr ? view.session.hits->hitsFor (file) : nullptr)
+        Waveform::drawHits (g, b, *hits, 0.0, total, Theme::hit);
 
-    // fades
-    const double pxs = b.getWidth() / total;
-    auto fi = clip->getFadeIn().inSeconds() * pxs, fo = clip->getFadeOut().inSeconds() * pxs;
-    auto curve = [&] (bool in, double w) -> juce::Path
+    // fades (.fades): shaded above the curve, the curve as a white line
+    const double fi = juce::jmin (clip->getFadeIn().inSeconds(), len), fo = juce::jmin (clip->getFadeOut().inSeconds(), len - fi);
+    auto regF = reg.toFloat();
+    auto curve = [&] (double a, double c)
     {
         juce::Path p;
-        auto type = in ? clip->getFadeInType() : clip->getFadeOutType();
-        const int steps = 32;
-        for (int i = 0; i <= steps; ++i)
+        for (int k = 0; k <= 20; ++k)
         {
-            float u = i / (float) steps, gn = 1.0f;
-            switch (type)
-            {
-                case te::AudioFadeCurve::convex:  gn = std::sin (u * juce::MathConstants<float>::halfPi); break;
-                case te::AudioFadeCurve::concave: gn = 1.0f - std::cos (u * juce::MathConstants<float>::halfPi); break;
-                case te::AudioFadeCurve::sCurve:  gn = 0.5f - 0.5f * std::cos (u * juce::MathConstants<float>::pi); break;
-                default:                          gn = u; break;
-            }
-            auto x = in ? reg.getX() + u * (float) w : reg.getRight() - u * (float) w;
-            auto y = reg.getBottom() - gn * reg.getHeight();
-            if (i == 0) p.startNewSubPath ((float) x, (float) y); else p.lineTo ((float) x, (float) y);
+            const double t = a + (c - a) * k / 20.0;
+            const float x = regF.getX() + (float) (t / juce::jmax (0.001, len)) * regF.getWidth();
+            const float y = regF.getY() + (1.0f - Waveform::fadeGain (*clip, t)) * regF.getHeight();
+            if (k == 0) p.startNewSubPath (x, y); else p.lineTo (x, y);
         }
         return p;
     };
-    g.setColour (juce::Colours::white.withAlpha (0.9f));
-    if (fi > 0.5) g.strokePath (curve (true, fi), juce::PathStrokeType (1.5f));
-    if (fo > 0.5) g.strokePath (curve (false, fo), juce::PathStrokeType (1.5f));
+    for (int side = 0; side < 2; ++side)
+    {
+        const bool in = side == 0;
+        if ((in ? fi : fo) <= 0) continue;
+        auto line = in ? curve (0.0, fi) : curve (len - fo, len);
+        auto shade = line;
+        const float xa = regF.getX() + (float) ((in ? 0.0 : len - fo) / len) * regF.getWidth();
+        const float xb = regF.getX() + (float) ((in ? fi : len) / len) * regF.getWidth();
+        shade.lineTo (in ? xb : xb, regF.getY());
+        shade.lineTo (in ? xa : xa, regF.getY());
+        shade.closeSubPath();
+        g.setColour (juce::Colour (0x800a0b0c));
+        g.fillPath (shade);
+        g.setColour (Theme::white);
+        g.strokePath (line, juce::PathStrokeType (1.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    }
     g.restoreState();
+    g.setColour (juce::Colour (0xff4a4e55));
+    g.drawRect (reg, 1);
 
-    // crop handles and fade handles
+    // crop handles (.edh): a 2 px blue line at each end; fade handles (.efh): small squares at the top
     g.setColour (Theme::blue);
-    g.fillRect (reg.getX(), reg.getY(), 2, reg.getHeight());
-    g.fillRect (reg.getRight() - 2, reg.getY(), 2, reg.getHeight());
-    g.setColour (Theme::text);
-    g.drawRect (juce::Rectangle<float> ((float) (reg.getX() + fi) - 5.0f, (float) reg.getY() + 4.0f, 10.0f, 10.0f), 1.5f);
-    g.drawRect (juce::Rectangle<float> ((float) (reg.getRight() - fo) - 5.0f, (float) reg.getY() + 4.0f, 10.0f, 10.0f), 1.5f);
+    g.fillRect (reg.getX() - 1, reg.getY(), 2, reg.getHeight());
+    g.fillRect (reg.getRight() - 1, reg.getY(), 2, reg.getHeight());
+    const double pxs = b.getWidth() / total;
+    for (auto hx : { reg.getX() + fi * pxs, reg.getRight() - fo * pxs })
+    {
+        auto sq = juce::Rectangle<float> (11.0f, 11.0f).withCentre ({ (float) hx, (float) reg.getY() + 4.0f + 5.5f });
+        g.setColour (juce::Colour (0xff1f2124));
+        g.fillRoundedRectangle (sq, 2.0f);
+        g.setColour (Theme::white);
+        g.drawRoundedRectangle (sq.reduced (0.75f), 2.0f, 1.5f);
+    }
 
-    // playhead
+    // playhead (.edhead)
     if (headSec >= 0 && headSec <= total)
     {
-        g.setColour (juce::Colours::white);
+        g.setColour (Theme::white);
         g.fillRect (secToX (headSec), b.getY(), 1, b.getHeight());
     }
+    g.restoreState();
+    g.setColour (juce::Colour (0xff2c2e32));
+    g.drawRoundedRectangle (b.toFloat().reduced (0.5f), 6.0f, 1.0f);
 }
 
 void AudioEditor::mouseMove (const juce::MouseEvent& e)
@@ -254,7 +343,9 @@ void AudioEditor::mouseMove (const juce::MouseEvent& e)
 void AudioEditor::mouseDown (const juce::MouseEvent& e)
 {
     mode = Mode::none;
-    if (clip == nullptr || ! body().expanded (8, 0).contains (e.getPosition())) return;
+    if (clip == nullptr) return;
+    if (rulerArea().contains (e.getPosition())) { seeking = true; seekTo (e.x); return; }
+    if (! body().expanded (8, 0).contains (e.getPosition())) return;
     startPos = clip->getPosition();
     grabSec = xToSec (e.x);
     startOff = startPos.getOffset().inSeconds();
@@ -265,6 +356,7 @@ void AudioEditor::mouseDown (const juce::MouseEvent& e)
 
     if (e.y < b.getY() + 20 && std::abs (e.x - fiX) <= 8)       mode = Mode::fadeIn;
     else if (e.y < b.getY() + 20 && std::abs (e.x - foX) <= 8)  mode = Mode::fadeOut;
+    else if (rulerArea().contains (e.getPosition()))            { seekTo (e.x); return; }
     else if (std::abs (e.x - x0) <= 6)                          mode = Mode::trimStart;
     else if (std::abs (e.x - x1) <= 6)                          mode = Mode::trimEnd;
     else if (e.x > x0 && e.x < x1)                              mode = Mode::slip;
@@ -272,8 +364,18 @@ void AudioEditor::mouseDown (const juce::MouseEvent& e)
         view.session.mark ("Edit clip");
 }
 
+void AudioEditor::seekTo (int x)
+{
+    // the ruler moves the playhead (the file's time, placed where the clip puts it)
+    if (clip == nullptr) return;
+    auto pos = clip->getPosition();
+    auto t = pos.getStart() - pos.getOffset() + te::TimeDuration::fromSeconds (juce::jlimit (0.0, fileLen(), xToSec (x)));
+    view.session.transport().setPosition (juce::jmax (te::TimePosition(), t));
+}
+
 void AudioEditor::mouseDrag (const juce::MouseEvent& e)
 {
+    if (seeking) { seekTo (e.x); return; }
     if (clip == nullptr || mode == Mode::none) return;
     const double d = xToSec (e.x) - grabSec, total = fileLen();
     const double len = startPos.getLength().inSeconds();
@@ -286,14 +388,14 @@ void AudioEditor::mouseDrag (const juce::MouseEvent& e)
             auto dd = juce::jlimit (-startOff, juce::jmax (-startOff, len - 0.01), d);
             dd = juce::jmax (dd, -startPos.getStart().inSeconds());
             clip->setStart (startPos.getStart() + te::TimeDuration::fromSeconds (dd), true, false);
-            tip = "Start cropped - length " + secs (len - dd);
+            tip = juce::String::fromUTF8 ("Start cropped \xc2\xb7 length ") + secs (len - dd);
             break;
         }
         case Mode::trimEnd:
         {
             auto dd = juce::jlimit (0.01 - len, juce::jmax (0.01 - len, total - startOff - len), d);
             clip->setEnd (startPos.getEnd() + te::TimeDuration::fromSeconds (dd), true);
-            tip = "End cropped - length " + secs (len + dd);
+            tip = juce::String::fromUTF8 ("End cropped \xc2\xb7 length ") + secs (len + dd);
             break;
         }
         case Mode::slip:
@@ -323,6 +425,7 @@ void AudioEditor::mouseDrag (const juce::MouseEvent& e)
 
 void AudioEditor::mouseUp (const juce::MouseEvent&)
 {
+    seeking = false;
     mode = Mode::none;
     tip = {};
     measurePeak();

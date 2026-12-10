@@ -1,4 +1,4 @@
-// Developer checks: run "MyDAW --selftest" to exercise the engine side without the UI
+// Developer checks: run "--selftest" to exercise the engine side without the UI
 // (tracks, import, split, crop, move, undo, plugins, tempo, save/reopen, render). Prints PASS/FAIL lines.
 #include "Session.h"
 #include "HitFinder.h"
@@ -7,7 +7,7 @@
 namespace
 {
     int fails = 0;
-    juce::String report;            // also written to MyDAW-selftest.txt in the temp folder: a Windows app has no console
+    juce::String report;            // also written to ObsidianDAW-selftest.txt in the temp folder: a Windows app has no console
 
     void say (const juce::String& line)
     {
@@ -322,11 +322,11 @@ int runSelfTest (te::Engine& engine, juce::PropertiesFile& props)
     tmp.deleteRecursively();
     props.setValue ("lastProject", keepLast);
     say (fails == 0 ? "ALL PASSED" : juce::String (fails) + " FAILED");
-    juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("MyDAW-selftest.txt").replaceWithText (report);
+    juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("ObsidianDAW-selftest.txt").replaceWithText (report);
     return fails == 0 ? 0 : 1;
 }
 
-// "MyDAW --demo": a small project with real audio and MIDI, for trying the UI.
+// "--demo": a small project with real audio and MIDI, for trying the UI.
 void makeDemoProject (Session& s)
 {
     auto dir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("mydaw_demo_audio");

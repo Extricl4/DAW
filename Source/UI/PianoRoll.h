@@ -30,6 +30,7 @@ public:
     bool deleteSelected();
     void quantize();                                    // selected notes (or all) to the grid
     std::function<void()> onPopOut;                     // open in its own window / put back
+    void setBig (bool);                                 // in its own window: bigger rows and keys (.roll.big)
     std::function<bool (const juce::KeyPress&)> onOtherKey;   // play/stop etc. still work while the roll has the keyboard
 
 private:
@@ -46,13 +47,21 @@ private:
     bool needsFit = false;
 
     Tool tool = Tool::select;
-    bool hear = true;
-    SquareButton selTool { {}, SquareButton::Glyph::pointer }, drawTool { {}, SquareButton::Glyph::pencil }, eraseTool { {}, SquareButton::Glyph::eraser },
-                 hearBtn { {}, SquareButton::Glyph::speaker, Theme::blue }, popBtn { {}, SquareButton::Glyph::popout };
+    bool hear = true, big = false, rollSnap = true;
+    double rollGrid = 0.25, noteLen = 0.0;   // the roll's own grid (beats) and the length new notes get (0 = the grid)
+    DButton tools[3] { { DButton::Kind::ibGrp, {}, Theme::Icons::select }, { DButton::Kind::ibGrp, {}, Theme::Icons::pencil },
+                       { DButton::Kind::ibGrp, {}, Theme::Icons::eraser } };
+    DButton snapBtn { DButton::Kind::ibGrp, {}, Theme::Icons::snap }, hearBtn { DButton::Kind::ib, {}, Theme::Icons::monitor },
+            quantizeBtn { DButton::Kind::btn, "Quantize" }, popBtn { DButton::Kind::ibGrp, {}, Theme::Icons::popout };
+    juce::ComboBox gridBox, lenBox;
+    juce::Rectangle<int> toolGrp, snapGrp, lenLabel;
+    int sepX = 0;
+    int litKey = -1;                         // a key you're holding down with the mouse
 
     double zoom = 60.0, scroll = 0.0;        // px per beat, first beat shown
     int topNote = 84;                        // highest note at the top edge
-    static constexpr int rowH = 14, keyW = 56, barH = 34, velH = 64, rulerH = 18;
+    static constexpr int barH = 36;          // the toolbar (.cbar)
+    int rowH = 16, keyW = 72, velH = 64, rulerH = 22;
 
     juce::Array<juce::ValueTree> selected;       // notes are remembered by their state, which survives undo
     Mode mode = Mode::none;
@@ -72,8 +81,9 @@ private:
     int beatToX (double b) const               { return gridArea().getX() + (int) std::round ((b - scroll) * zoom); }
     int noteToY (int n) const                  { return gridArea().getY() + (topNote - n) * rowH; }
     int yToNote (int y) const                  { return topNote - (int) std::floor ((y - gridArea().getY()) / (double) rowH); }
-    double snap (double b) const               { return view.snap ? std::round (b / step()) * step() : b; }
-    double step() const                        { return view.grid > 0 ? view.grid : view.barLength (0); }
+    double snap (double b) const               { return rollSnap ? std::round (b / step()) * step() : b; }
+    double step() const                        { return rollGrid; }
+    double newNoteLength() const               { return noteLen > 0 ? noteLen : rollGrid; }
     juce::Rectangle<int> noteRect (te::MidiNote&) const;
     te::MidiNote* find (const juce::ValueTree&) const;
     bool isSel (const te::MidiNote& n) const   { return fastSel != nullptr ? fastSel->count (&n) > 0 : selected.contains (n.state); }
@@ -89,6 +99,8 @@ private:
         bool active = false;
     };
     juce::Array<te::MidiNote*> selectedNotes() const;
+    int keyAt (juce::Point<int>) const;        // the key under the mouse (black keys are shorter, like a real one)
+    void paintKeys (juce::Graphics&);
     te::MidiNote* noteAt (juce::Point<int>, bool& onEdge) const;
     void play (int note, int vel = 100);
     void fit();

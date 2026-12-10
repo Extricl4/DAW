@@ -1,5 +1,5 @@
-// "MyDAW --uitest": scripted checks of things done with the mouse in the timeline, run in the real window.
-// Prints PASS/FAIL lines (also written to MyDAW-uitest.txt in the temp folder) and quits with 0 when all pass.
+// "--uitest": scripted checks of things done with the mouse in the timeline, run in the real window.
+// Prints PASS/FAIL lines (also written to ObsidianDAW-uitest.txt in the temp folder) and quits with 0 when all pass.
 #include "MainComponent.h"
 #include "Core/HitFinder.h"
 
@@ -180,7 +180,7 @@ private:
     {
         stopTimer();
         say (fails == 0 ? "ALL PASSED" : juce::String (fails) + " FAILED");
-        juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("MyDAW-uitest.txt").replaceWithText (report);
+        juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("ObsidianDAW-uitest.txt").replaceWithText (report);
         juce::JUCEApplication::getInstance()->setApplicationReturnValue (fails == 0 ? 0 : 1);
         juce::MessageManager::callAsync ([this] { delete this; });
         juce::JUCEApplication::quit();

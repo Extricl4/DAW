@@ -1,100 +1,298 @@
 #pragma once
 #include "Theme.h"
 
-// Small flat button: M / S / record-arm / monitor / tools. Lit = solid colour with a dark symbol.
-class SquareButton : public juce::Component, public juce::SettableTooltipClient
+// The design's buttons, one class for all of them: which one it is decides its size, colours and states.
+//   tbtn   File / Settings           ib     icon button (30 px)        ibGrp  icon button inside a .grp box
+//   ibPanel  the three panel toggles  ibLoop loop                      sq     the small square track buttons
+//   btn    toolbar button            sbtn   dialog button (pri: light)  open   "Open" on chain cards
+//   cbtn   chain card buttons         ftab   bottom-bar tab              tpPlay / tpRec  transport
+//   met    metronome                 navi   settings section            seg    browser tab
+//   bcat   browser category          lnk    small caps link
+class DButton : public juce::Component, public juce::SettableTooltipClient
 {
 public:
-    enum class Glyph { none, dot, speaker, loop, metronome, play, stop, record, pointer, pencil, eraser, scissors, magnet, plus, minus, fit, panelRight, panelBottom, curve, pin, power, popout };
+    enum class Kind { tbtn, ib, ibGrp, ibPanel, ibLoop, sq, btn, sbtn, open, cbtn, ftab, tpPlay, tpRec, met, navi, seg, eseg, bcat, lnk };
+    enum class Tone { plain, m, s, arm, mon, au, snd, ch, pw };      // what a pressed .sq (or .cbtn) looks like
 
-    SquareButton (juce::String t = {}, Glyph g = Glyph::none, juce::Colour on = Theme::ctlHi)
-        : text (std::move (t)), glyph (g), onColour (on) { setRepaintsOnMouseActivity (true); }
+    DButton (Kind k, juce::String t = {}, const char* ic = nullptr, Tone tn = Tone::plain)
+        : kind (k), tone (tn), text (std::move (t)), iconPath (ic)
+    {
+        setRepaintsOnMouseActivity (true);
+        setWantsKeyboardFocus (false);
+        setMouseClickGrabsKeyboardFocus (false);
+    }
 
-    juce::String text;
-    Glyph glyph;
-    juce::Colour onColour;
-    bool lit = false;
-    std::function<void()> onClick, onRightClick;
+    Kind kind;
+    Tone tone;
+    juce::String text, sub;               // sub: a second line (browser items) or the count (bcat)
+    const char* iconPath = nullptr;
+    float iconSize = 15.0f, iconStroke = 2.0f;
+    bool primary = false;                 // .sbtn data-pri
+    bool stereo = false;                  // Tone::ch: two rings instead of one
+    std::function<void()> onClick, onRightClick, onDoubleClick;
 
-    void setLit (bool b)                                       { if (lit != b) { lit = b; repaint(); } }
-    void enablementChanged() override                          { setAlpha (isEnabled() ? 1.0f : 0.35f); }
+    void setPressed (bool b)              { if (pressed != b) { pressed = b; repaint(); } }
+    bool isPressed() const                { return pressed; }
+    void setLit (bool b)                  { setPressed (b); }           // older name
+    void enablementChanged() override     { repaint(); }
+
     void mouseDown (const juce::MouseEvent& e) override
     {
-        if (e.mods.isPopupMenu()) { if (onRightClick) onRightClick(); }
-        else if (onClick) onClick();
+        if (! isEnabled()) return;
+        if (e.mods.isPopupMenu()) { if (onRightClick) onRightClick(); return; }
+        down = true; repaint();
     }
+    void mouseUp (const juce::MouseEvent& e) override
+    {
+        if (! down) return;
+        down = false; repaint();
+        if (isEnabled() && getLocalBounds().contains (e.getPosition()) && ! e.mods.isPopupMenu() && onClick)
+            onClick();
+    }
+    void mouseDoubleClick (const juce::MouseEvent&) override { if (onDoubleClick) onDoubleClick(); }
 
+    void paint (juce::Graphics& g) override;
+
+    // a design pop-up menu: the title row and items with icons (colour: e.g. Theme::sOn for "remove")
+    static void addItem (juce::PopupMenu& m, int id, const juce::String& label, const char* ic = nullptr, bool enabled = true,
+                         juce::Colour colour = {}, const juce::String& keys = {});
+
+private:
+    bool pressed = false, down = false;
+};
+
+// A box like the design's .well: a tag (an icon or text such as "L80") and a thin fader (volume, pan).
+class WellSlider : public juce::Component, public juce::SettableTooltipClient
+{
+public:
+    explicit WellSlider (bool isPan = false) : pan (isPan)
+    {
+        slider.setSliderStyle (juce::Slider::LinearHorizontal);
+        slider.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
+        slider.setMouseDragSensitivity (300);
+        Theme::setKind (slider, "fader");
+        addAndMakeVisible (slider);
+    }
+    juce::Slider slider;
+    juce::String tag;                     // shown at the left; empty = the volume icon
+    int tagWidth = 30, padLeft = 2, gap = 4, padRight = 6;     // .well; in a mixer strip: 4, 24 wide, 3, 4
+    juce::Colour tagColour { 0xffb9bcc2 };
+    void setTag (const juce::String& t)   { if (tag != t) { tag = t; repaint(); } }
+    void resized() override
+    {
+        auto r = getLocalBounds().withTrimmedLeft (padLeft + tagWidth + gap).withTrimmedRight (padRight);
+        slider.setBounds (r.withSizeKeepingCentre (r.getWidth(), 16));
+    }
     void paint (juce::Graphics& g) override
     {
-        auto r = getLocalBounds().toFloat().reduced (0.5f);
-        Theme::drawFlatButton (g, r, lit, onColour, isMouseOver());
-        const auto fg = lit ? (onColour == Theme::ctlHi ? juce::Colours::white : Theme::dark) : Theme::soft;
-        g.setColour (fg);
-        if (text.isNotEmpty())
+        auto r = getLocalBounds().toFloat();
+        g.setColour (Theme::well);
+        g.fillRoundedRectangle (r, 3.0f);
+        g.setColour (Theme::cline);
+        g.drawRoundedRectangle (r.reduced (0.5f), 3.0f, 1.0f);
+        auto t = getLocalBounds().withTrimmedLeft (padLeft).withWidth (tagWidth);
+        if (tag.isEmpty() && ! pan)
         {
-            g.setFont (Theme::ui (juce::jmin (12.5f, r.getHeight() * 0.62f), true));
-            g.drawText (text, r, juce::Justification::centred, false);
-            return;
+            // the volume tag: a small rising wedge
+            juce::Path w;
+            auto c = t.getCentre().toFloat();
+            w.addTriangle (c.x - 7.0f, c.y + 4.0f, c.x + 7.0f, c.y + 4.0f, c.x + 7.0f, c.y - 4.0f);
+            g.setColour (Theme::mute);
+            g.fillPath (w);
         }
-        drawGlyph (g, r.reduced (r.getHeight() * 0.22f), fg);
+        else
+        {
+            g.setColour (tagColour);
+            g.setFont (Theme::mono (9.0f));
+            g.drawText (tag, t, juce::Justification::centred, false);
+        }
     }
+private:
+    bool pan;
+};
 
-    void drawGlyph (juce::Graphics& g, juce::Rectangle<float> r, juce::Colour fg)
+namespace Fmt
+{
+    // the design's numbers: a real minus sign, "+" for positive, −∞ for silence
+    inline juce::String signedNum (double v, int decimals)
     {
-        juce::Path p;
-        const auto cx = r.getCentreX(), cy = r.getCentreY(), s = juce::jmin (r.getWidth(), r.getHeight());
-        juce::PathStrokeType st (1.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded);
-        switch (glyph)
+        auto s = juce::String (std::abs (v), decimals);
+        return (v > 0 && s.getDoubleValue() != 0.0 ? "+" : v < 0 && s.getDoubleValue() != 0.0 ? juce::String::fromUTF8 ("\xe2\x88\x92") : juce::String()) + s;
+    }
+    inline juce::String db (double v, int decimals)  { return v <= -59.995 ? juce::String::fromUTF8 ("\xe2\x88\x92\xe2\x88\x9e") : signedNum (v, decimals); }
+    inline juce::String pan (double p)               { auto n = juce::roundToInt (p * 100); return n == 0 ? juce::String ("C") : (n < 0 ? "L" : "R") + juce::String (std::abs (n)); }
+}
+
+// A soft shadow under a rounded box, blurred once and kept as a picture (blurring it on every repaint is slow).
+struct CachedShadow
+{
+    juce::Image image;
+    juce::Rectangle<int> forBox;
+    juce::Point<int> origin;
+    void draw (juce::Graphics& g, juce::Rectangle<int> box, float corner, juce::Colour colour, int radius, juce::Point<int> offset)
+    {
+        if (box.isEmpty()) return;
+        if (box.getWidth() != forBox.getWidth() || box.getHeight() != forBox.getHeight() || image.isNull())
         {
-            case Glyph::dot:       g.fillEllipse (juce::Rectangle<float> (s * 0.62f, s * 0.62f).withCentre ({ cx, cy })); return;
-            case Glyph::record:    g.setColour (lit ? Theme::dark : Theme::rec); g.fillEllipse (juce::Rectangle<float> (s * 0.66f, s * 0.66f).withCentre ({ cx, cy })); return;
-            case Glyph::play:      p.addTriangle (cx - s * 0.32f, cy - s * 0.4f, cx - s * 0.32f, cy + s * 0.4f, cx + s * 0.42f, cy); g.fillPath (p); return;
-            case Glyph::stop:      g.fillRect (juce::Rectangle<float> (s * 0.62f, s * 0.62f).withCentre ({ cx, cy })); return;
-            case Glyph::plus:      p.startNewSubPath (cx - s * 0.4f, cy); p.lineTo (cx + s * 0.4f, cy); p.startNewSubPath (cx, cy - s * 0.4f); p.lineTo (cx, cy + s * 0.4f); break;
-            case Glyph::minus:     p.startNewSubPath (cx - s * 0.4f, cy); p.lineTo (cx + s * 0.4f, cy); break;
-            case Glyph::speaker:   p.startNewSubPath (cx - s * 0.45f, cy - s * 0.15f); p.lineTo (cx - s * 0.2f, cy - s * 0.15f); p.lineTo (cx + s * 0.1f, cy - s * 0.42f);
-                                   p.lineTo (cx + s * 0.1f, cy + s * 0.42f); p.lineTo (cx - s * 0.2f, cy + s * 0.15f); p.lineTo (cx - s * 0.45f, cy + s * 0.15f); p.closeSubPath();
-                                   g.fillPath (p); p.clear(); p.addCentredArc (cx + s * 0.12f, cy, s * 0.3f, s * 0.3f, 0, 0.6f, 2.5f, true); break;
-            case Glyph::loop:      p.addCentredArc (cx, cy, s * 0.42f, s * 0.3f, 0, 0.3f, 5.9f, true);
-                                   g.strokePath (p, st); p.clear();
-                                   p.addTriangle (cx + s * 0.08f, cy - s * 0.46f, cx + s * 0.32f, cy - s * 0.3f, cx + s * 0.06f, cy - s * 0.12f); g.fillPath (p); return;
-            case Glyph::metronome: p.startNewSubPath (cx - s * 0.32f, cy + s * 0.45f); p.lineTo (cx - s * 0.12f, cy - s * 0.45f); p.lineTo (cx + s * 0.12f, cy - s * 0.45f);
-                                   p.lineTo (cx + s * 0.32f, cy + s * 0.45f); p.closeSubPath(); p.startNewSubPath (cx, cy + s * 0.2f); p.lineTo (cx + s * 0.35f, cy - s * 0.35f); break;
-            case Glyph::pointer:   p.startNewSubPath (cx - s * 0.3f, cy - s * 0.45f); p.lineTo (cx - s * 0.3f, cy + s * 0.35f); p.lineTo (cx - s * 0.08f, cy + s * 0.12f);
-                                   p.lineTo (cx + s * 0.05f, cy + s * 0.45f); p.lineTo (cx + s * 0.16f, cy + s * 0.4f); p.lineTo (cx + s * 0.03f, cy + s * 0.08f);
-                                   p.lineTo (cx + s * 0.32f, cy + s * 0.08f); p.closeSubPath(); break;
-            case Glyph::pencil:    p.startNewSubPath (cx - s * 0.4f, cy + s * 0.42f); p.lineTo (cx - s * 0.32f, cy + s * 0.12f); p.lineTo (cx + s * 0.2f, cy - s * 0.4f);
-                                   p.lineTo (cx + s * 0.42f, cy - s * 0.18f); p.lineTo (cx - s * 0.1f, cy + s * 0.34f); p.closeSubPath(); break;
-            case Glyph::eraser:    p.addRoundedRectangle (cx - s * 0.42f, cy - s * 0.18f, s * 0.84f, s * 0.4f, 2.0f);
-                                   p.applyTransform (juce::AffineTransform::rotation (-0.6f, cx, cy)); break;
-            case Glyph::scissors:  p.addEllipse (cx - s * 0.45f, cy + s * 0.1f, s * 0.3f, s * 0.3f); p.addEllipse (cx + s * 0.15f, cy + s * 0.1f, s * 0.3f, s * 0.3f);
-                                   p.startNewSubPath (cx - s * 0.2f, cy + s * 0.15f); p.lineTo (cx + s * 0.3f, cy - s * 0.45f);
-                                   p.startNewSubPath (cx + s * 0.2f, cy + s * 0.15f); p.lineTo (cx - s * 0.3f, cy - s * 0.45f); break;
-            case Glyph::magnet:    p.startNewSubPath (cx - s * 0.35f, cy - s * 0.4f); p.lineTo (cx - s * 0.35f, cy + s * 0.05f);
-                                   p.addCentredArc (cx, cy + s * 0.05f, s * 0.35f, s * 0.35f, 0, -juce::MathConstants<float>::halfPi, juce::MathConstants<float>::halfPi, false);
-                                   p.lineTo (cx + s * 0.35f, cy - s * 0.4f); break;
-            case Glyph::fit:       p.addRectangle (cx - s * 0.42f, cy - s * 0.3f, s * 0.84f, s * 0.6f);
-                                   p.startNewSubPath (cx - s * 0.25f, cy); p.lineTo (cx + s * 0.25f, cy); break;
-            case Glyph::panelRight:
-            case Glyph::panelBottom:
-            {
-                auto box = juce::Rectangle<float> (s * 0.9f, s * 0.75f).withCentre ({ cx, cy });
-                g.drawRoundedRectangle (box, 1.5f, 1.4f);
-                g.fillRect (glyph == Glyph::panelRight ? box.withLeft (box.getRight() - box.getWidth() * 0.32f) : box.withTop (box.getBottom() - box.getHeight() * 0.38f));
-                return;
-            }
-            case Glyph::curve:     p.startNewSubPath (cx - s * 0.45f, cy + s * 0.3f); p.lineTo (cx - s * 0.1f, cy - s * 0.3f); p.lineTo (cx + s * 0.15f, cy + s * 0.1f); p.lineTo (cx + s * 0.45f, cy - s * 0.35f); break;
-            case Glyph::pin:       p.startNewSubPath (cx, cy + s * 0.48f); p.lineTo (cx, cy + s * 0.05f);
-                                   p.addRectangle (cx - s * 0.22f, cy - s * 0.45f, s * 0.44f, s * 0.35f); p.startNewSubPath (cx - s * 0.38f, cy + s * 0.05f); p.lineTo (cx + s * 0.38f, cy + s * 0.05f); break;
-            case Glyph::power:     p.addCentredArc (cx, cy + s * 0.05f, s * 0.38f, s * 0.38f, 0, 0.7f, juce::MathConstants<float>::twoPi - 0.7f, true);
-                                   p.startNewSubPath (cx, cy - s * 0.48f); p.lineTo (cx, cy - s * 0.02f); break;
-            case Glyph::popout:    p.addRectangle (cx - s * 0.42f, cy - s * 0.25f, s * 0.62f, s * 0.62f); p.startNewSubPath (cx - s * 0.05f, cy + s * 0.05f);
-                                   p.lineTo (cx + s * 0.45f, cy - s * 0.45f); p.startNewSubPath (cx + s * 0.12f, cy - s * 0.45f); p.lineTo (cx + s * 0.45f, cy - s * 0.45f); p.lineTo (cx + s * 0.45f, cy - s * 0.12f); break;
-            case Glyph::none:      return;
+            forBox = box;
+            const int pad = radius + 2;
+            image = juce::Image (juce::Image::ARGB, box.getWidth() + 2 * pad + std::abs (offset.x), box.getHeight() + 2 * pad + std::abs (offset.y), true);
+            juce::Graphics ig (image);
+            juce::Path p;
+            p.addRoundedRectangle ((float) pad + juce::jmax (0, -offset.x), (float) pad + juce::jmax (0, -offset.y), (float) box.getWidth(), (float) box.getHeight(), corner);
+            juce::DropShadow (colour, radius, offset).drawForPath (ig, p);
+            origin = { -pad - juce::jmax (0, -offset.x), -pad - juce::jmax (0, -offset.y) };
         }
-        g.strokePath (p, st);
+        g.drawImageAt (image, box.getX() + origin.x, box.getY() + origin.y);
     }
 };
+
+// The design's .pop: a box floating over the window at the mouse. A click anywhere else, or Escape, closes it.
+// Unlike a menu it can hold anything (a search box, check boxes, fields) and stays open while you use it.
+class Pop : public juce::Component
+{
+public:
+    static inline juce::Component::SafePointer<juce::Component> host;      // the main window's content (set once)
+    static inline juce::Component::SafePointer<Pop> current;
+
+    // shows `content` (its size decides the box's) under the title; returns nullptr if there's no window
+    static Pop* show (std::unique_ptr<juce::Component> content, const juce::String& title, juce::Point<int> screenPos = juce::Desktop::getMousePosition());
+    static void close()                                     { if (current != nullptr) current->dismiss(); }
+    void dismiss();
+    std::function<void()> onClose;
+
+    void paint (juce::Graphics&) override;
+    void resized() override;
+    bool keyPressed (const juce::KeyPress&) override;
+    void parentSizeChanged() override                       { dismiss(); }
+    bool hitTest (int x, int y) override                    { return getLocalBounds().reduced (margin).contains (x, y); }
+
+private:
+    static constexpr int margin = 40;                       // room for the shadow
+    Pop()                                                   { setOpaque (false); }
+    struct Catcher;
+    std::unique_ptr<juce::Component> body;
+    juce::String title;
+    bool closing = false;
+    CachedShadow shadow;
+};
+
+// .ck: a row with a check box, for lists you tick things in (sends, inputs)
+class CheckRow : public juce::Component
+{
+public:
+    CheckRow (juce::String n, bool on) : name (std::move (n)), checked (on)  { setRepaintsOnMouseActivity (true); }
+    juce::String name;
+    bool checked;
+    std::function<void (bool)> onToggle;
+    void mouseUp (const juce::MouseEvent& e) override
+    {
+        if (! getLocalBounds().contains (e.getPosition())) return;
+        checked = ! checked;
+        repaint();
+        if (onToggle) onToggle (checked);
+    }
+    void paint (juce::Graphics& g) override
+    {
+        auto r = getLocalBounds().toFloat();
+        if (isMouseOver()) { g.setColour (juce::Colour (0xff222325)); g.fillRoundedRectangle (r, 5.0f); }
+        auto box = juce::Rectangle<float> (6.0f, r.getCentreY() - 8.0f, 16.0f, 16.0f);
+        if (checked)
+        {
+            g.setColour (Theme::text);
+            g.fillRoundedRectangle (box, 4.0f);
+            Theme::icon (g, Theme::Icons::check, box.withSizeKeepingCentre (11.0f, 11.0f), Theme::dark, 3.4f);
+        }
+        else
+        {
+            g.setColour (juce::Colour (0xff55585e));
+            g.drawRoundedRectangle (box.reduced (0.75f), 4.0f, 1.5f);
+        }
+        g.setColour (checked ? Theme::text : Theme::faint);
+        g.setFont (Theme::font (12.5f));
+        g.drawText (name, r.withTrimmedLeft (32.0f).withTrimmedRight (6.0f), juce::Justification::centredLeft, true);
+    }
+};
+
+// The design's big menu row (.mi.big): an icon in a rounded box, a name, maybe a second line; ticked = chosen.
+class BigMenuItem : public juce::PopupMenu::CustomComponent
+{
+public:
+    BigMenuItem (const char* ic, juce::String n, juce::String s = {}, bool tick = false)
+        : juce::PopupMenu::CustomComponent (true), iconPath (ic), name (std::move (n)), sub (std::move (s)), ticked (tick) {}
+    void getIdealSize (int& w, int& h) override
+    {
+        w = juce::jmax (188, juce::GlyphArrangement::getStringWidthInt (Theme::font (12.5f, 500), name) + 80);
+        h = 38;
+    }
+    void paint (juce::Graphics& g) override
+    {
+        auto r = getLocalBounds().toFloat();
+        if (ticked)              { g.setColour (juce::Colour (0xff36383c)); g.fillRoundedRectangle (r, 6.0f); }
+        if (isItemHighlighted()) { g.setColour (Theme::line2); g.fillRoundedRectangle (r, 6.0f); }
+        auto box = juce::Rectangle<float> (8.0f, r.getCentreY() - 14.0f, 28.0f, 28.0f);
+        g.setColour (juce::Colour (0xff36383c));
+        g.fillRoundedRectangle (box, 7.0f);
+        if (iconPath != nullptr) Theme::icon (g, iconPath, box.withSizeKeepingCentre (15.0f, 15.0f), Theme::text);
+        auto t = r.withTrimmedLeft (46.0f).withTrimmedRight (ticked ? 28.0f : 8.0f);
+        g.setColour (Theme::text);
+        g.setFont (Theme::font (12.5f, 500));
+        if (sub.isEmpty())
+            g.drawText (name, t, juce::Justification::centredLeft, true);
+        else
+        {
+            g.drawText (name, t.withTrimmedBottom (t.getHeight() * 0.5f - 1.0f), juce::Justification::bottomLeft, true);
+            g.setColour (Theme::mute);
+            g.setFont (Theme::font (11.0f));
+            g.drawText (sub, t.withTrimmedTop (t.getHeight() * 0.5f + 1.0f), juce::Justification::topLeft, true);
+        }
+        if (ticked)
+            Theme::icon (g, Theme::Icons::check, juce::Rectangle<float> (14.0f, 14.0f).withCentre ({ r.getRight() - 16.0f, r.getCentreY() }), Theme::text, 2.6f);
+    }
+    static void add (juce::PopupMenu& m, int id, const char* ic, const juce::String& n, const juce::String& s = {}, bool tick = false)
+    {
+        juce::PopupMenu::Item it (n);
+        it.itemID = id;
+        it.customComponent = new BigMenuItem (ic, n, s, tick);
+        m.addItem (std::move (it));
+    }
+private:
+    const char* iconPath;
+    juce::String name, sub;
+    bool ticked;
+};
+
+// .sw: a small on/off switch
+class DSwitch : public juce::Component
+{
+public:
+    bool on = false;
+    std::function<void()> onChange;
+    void setOn (bool b)                   { if (on != b) { on = b; repaint(); } }
+    void mouseUp (const juce::MouseEvent& e) override { if (getLocalBounds().contains (e.getPosition())) { on = ! on; repaint(); if (onChange) onChange(); } }
+    void paint (juce::Graphics& g) override
+    {
+        auto r = juce::Rectangle<float> (32.0f, 18.0f).withCentre (getLocalBounds().toFloat().getCentre());
+        g.setColour (on ? Theme::text : Theme::line2);
+        g.fillRoundedRectangle (r, 9.0f);
+        g.setColour (on ? Theme::dark : Theme::dim);
+        g.fillEllipse (juce::Rectangle<float> (14.0f, 14.0f).withCentre ({ on ? r.getRight() - 9.0f : r.getX() + 9.0f, r.getCentreY() }));
+    }
+};
+
+// the design's .vsep: a 1 px divider in the bars
+inline void paintSep (juce::Graphics& g, juce::Rectangle<int> r, juce::Colour c = juce::Colour (0xff36383c))
+{
+    g.setColour (c);
+    g.fillRect (r.withSizeKeepingCentre (1, 18));
+}
+
+// .grp: the rounded box behind a group of buttons
+inline void paintGroup (juce::Graphics& g, juce::Rectangle<int> r, float radius = 7.0f, juce::Colour c = Theme::bg)
+{
+    g.setColour (c);
+    g.fillRoundedRectangle (r.toFloat(), radius);
+}
 
 // Watches one level measurer and turns its readings into a smoothly falling meter.
 struct LevelWatcher
@@ -138,7 +336,7 @@ struct LevelWatcher
         return moved;
     }
 
-    static float toPos (float dB)                { return dB <= -60.0f ? 0.0f : juce::jlimit (0.0f, 1.0f, std::pow ((dB + 60.0f) / 66.0f, 2.0f)); }
+    static float toPos (float dB)                { return dB <= -60.0f ? 0.0f : juce::jlimit (0.0f, 1.0f, (dB + 60.0f) / 66.0f); }
 
     // vertical meter; two bars side by side
     void draw (juce::Graphics& g, juce::Rectangle<float> r, bool vertical = true) const
@@ -215,10 +413,8 @@ namespace Faders
     {
         s.setSliderStyle (vertical ? juce::Slider::LinearVertical : juce::Slider::LinearHorizontal);
         s.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
-        s.setRange (-60.0, 6.0, 0.01);
-        s.setSkewFactorFromMidPoint (-12.0);
+        s.setRange (-60.0, 6.0, 0.01);                     // straight dB, like the design's faders
         s.setDoubleClickReturnValue (true, 0.0);
-        s.setPopupDisplayEnabled (true, true, nullptr);
         s.textFromValueFunction = [] (double v) { return v <= -59.99 ? juce::String ("-inf dB") : juce::String (v, 1) + " dB"; };
     }
     inline void setupPan (juce::Slider& s, bool rotary)
@@ -227,7 +423,6 @@ namespace Faders
         s.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
         s.setRange (-1.0, 1.0, 0.01);
         s.setDoubleClickReturnValue (true, 0.0);
-        s.setPopupDisplayEnabled (true, true, nullptr);
         s.getProperties().set ("bipolar", true);
         s.textFromValueFunction = [] (double v) { auto p = juce::roundToInt (v * 100); return p == 0 ? juce::String ("C") : (p < 0 ? "L" : "R") + juce::String (std::abs (p)); };
     }

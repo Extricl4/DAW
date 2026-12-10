@@ -49,16 +49,24 @@ void AudioSetup::applyInputPrefs (te::Engine& engine, juce::PropertiesFile& prop
 {
     auto& dm = engine.getDeviceManager();
 
-    // Single channels, so Input 1 is your guitar and Input 2 your mic. Changing one rebuilds the list,
-    // so each device is looked up again by index and never used after the change.
+    // Inputs start as single channels (Input 1 your guitar, Input 2 your mic); a track's channel button
+    // pairs two of them, and the engine remembers the pairs for each driver.
+    // Settings > Recording: the file type and quality new takes are written in
+    auto& afm = engine.getAudioFileFormatManager();
+    auto type = props.getValue ("recordFormat", "WAV");
+    auto* format = type == "AIFF" ? afm.getAiffFormat() : type == "FLAC" ? afm.getFlacFormat() : afm.getWavFormat();
+    const int wanted = props.getIntValue ("recordBits", 24);
     for (int i = 0; i < dm.getNumWaveInDevices(); ++i)
-        if (auto* w = dm.getWaveInDevice (i); w != nullptr && w->isStereoPair())
-            w->setStereoPair (false);
-
-    auto bits = props.getIntValue ("recordBits", 24) == 32 ? 32 : 24;
-    for (int i = 0; i < dm.getNumWaveInDevices(); ++i)
-        if (auto* w = dm.getWaveInDevice (i); w != nullptr && w->getBitDepth() != bits)
-            w->setBitDepth (bits);
+        if (auto* w = dm.getWaveInDevice (i))
+        {
+            if (format != nullptr && w->getOutputFormat() != format->getFormatName())
+                w->setOutputFormat (format->getFormatName());
+            // FLAC has no 32-bit float: the nearest it can do
+            auto depths = w->getAvailableBitDepths();
+            int bits = depths.contains (wanted) ? wanted : depths.contains (24) ? 24 : depths.getLast();
+            if (bits > 0 && w->getBitDepth() != bits)
+                w->setBitDepth (bits);
+        }
 }
 
 void AudioSetup::changeListenerCallback (juce::ChangeBroadcaster*)

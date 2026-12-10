@@ -3,7 +3,7 @@
 #include "Widgets.h"
 
 // Bar · beat · 16th and time, read straight from the transport every screen frame (text only repaints when it changes).
-class PositionDisplay : public juce::Component
+class PositionDisplay : public juce::Component, public juce::SettableTooltipClient
 {
 public:
     explicit PositionDisplay (ViewState&);
@@ -24,39 +24,27 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
     void refresh();
+    void setPanels (bool left, bool bottom, bool right);
 
-    std::function<void()> onFileMenu, onSettings, onUndo, onRedo, onZoomIn, onZoomOut, onZoomFit, onToggleBrowser, onToggleBottom, onAddTrack;
-    juce::TextButton file { "File" }, settings { "Settings" };
+    std::function<void()> onFileMenu, onSettings, onUndo, onRedo, onZoomIn, onZoomOut, onToggleTracks, onToggleBrowser, onToggleBottom;
+    DButton file { DButton::Kind::tbtn, "File" }, settings { DButton::Kind::tbtn, "Settings" };
 private:
     ViewState& view;
-    SquareButton undo { {}, SquareButton::Glyph::none }, redo { {}, SquareButton::Glyph::none };
-    SquareButton tools[4] { { {}, SquareButton::Glyph::pointer }, { {}, SquareButton::Glyph::pencil },
-                            { {}, SquareButton::Glyph::eraser },  { {}, SquareButton::Glyph::scissors } };
-    SquareButton snap { {}, SquareButton::Glyph::magnet, Theme::blue }, loop { {}, SquareButton::Glyph::loop, Theme::loop },
-                 zoomOut { {}, SquareButton::Glyph::minus }, zoomIn { {}, SquareButton::Glyph::plus }, zoomFit { {}, SquareButton::Glyph::fit },
-                 browserBtn { {}, SquareButton::Glyph::panelRight }, bottomBtn { {}, SquareButton::Glyph::panelBottom };
+    DButton undo { DButton::Kind::ib, {}, Theme::Icons::undo }, redo { DButton::Kind::ib, {}, Theme::Icons::redo };
+    DButton tools[4] { { DButton::Kind::ibGrp, {}, Theme::Icons::select }, { DButton::Kind::ibGrp, {}, Theme::Icons::pencil },
+                       { DButton::Kind::ibGrp, {}, Theme::Icons::eraser }, { DButton::Kind::ibGrp, {}, Theme::Icons::split } };
+    DButton snap { DButton::Kind::ibGrp, {}, Theme::Icons::snap }, loop { DButton::Kind::ibLoop, {}, Theme::Icons::loop },
+            zoomOut { DButton::Kind::ib, {}, Theme::Icons::zoomOut }, zoomIn { DButton::Kind::ib, {}, Theme::Icons::zoomIn },
+            panelTracks { DButton::Kind::ibPanel, "left" }, panelBottom { DButton::Kind::ibPanel, "bottom" }, panelBrowser { DButton::Kind::ibPanel, "right" };
     juce::ComboBox grid;
     PositionDisplay position { view };
+    juce::Rectangle<int> toolGrp, snapGrp, loopGrp;
+    std::vector<int> seps;
     void changeListenerCallback (juce::ChangeBroadcaster*) override { refresh(); }
-    void timerCallback() override;                // undo / redo: greyed when there's nothing, tooltip says what
-    juce::String lastUndo { "-" }, lastRedo { "-" };
+    void timerCallback() override;                // undo / redo: greyed when there's nothing
 };
 
-// Bottom bar: which audio device is running, at what rate and buffer. Green = your device,
-// amber = your device was busy so Windows audio stands in, red = nothing open. Click for options.
-class DeviceStatus : public juce::Component, public juce::SettableTooltipClient
-{
-public:
-    void set (int level, const juce::String& name, const juce::String& text, const juce::String& detail, bool warn = false);
-    void paint (juce::Graphics&) override;
-    void mouseUp (const juce::MouseEvent&) override  { if (onClick) onClick(); }
-    std::function<void()> onClick;
-private:
-    int level = -1;
-    bool warn = false;
-    juce::String name, text;
-};
-
+// The bottom bar (.foot): the panel tabs at the left, the transport and tempo in the middle, CPU at the right.
 class BottomBar : public juce::Component, private juce::Timer
 {
 public:
@@ -64,21 +52,20 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
     void refresh();
-    void setTab (int);
-    void metronomeMenu();                         // right-click the metronome: volume, accent, recording only, count-in
+    void setTab (int);                            // -1: the panel is hidden (no tabs shown)
 
-    std::function<void (int)> onTab;              // 0 mixer, 1 chain, 2 piano roll, 3 audio editor
+    std::function<void (int)> onTab;              // 0 mixer, 1 chain, 2 piano roll, 3 editor
     std::function<void()> onPlay, onRecord;
-    DeviceStatus device;
-    void refreshDevice();
 private:
     ViewState& view;
-    juce::TextButton tabs[4] { juce::TextButton ("Mixer"), juce::TextButton ("Chain"), juce::TextButton ("Piano roll"), juce::TextButton ("Editor") };
-    SquareButton play { {}, SquareButton::Glyph::play, juce::Colours::white }, record { {}, SquareButton::Glyph::record, Theme::rec },
-                 click { {}, SquareButton::Glyph::metronome, juce::Colours::white };
-    juce::Label bpm, sig;
+    DButton tabs[4] { { DButton::Kind::ftab, "Mixer" }, { DButton::Kind::ftab, "Chain" }, { DButton::Kind::ftab, "Piano roll" }, { DButton::Kind::ftab, "Editor" } };
+    DButton play { DButton::Kind::tpPlay }, record { DButton::Kind::tpRec }, click { DButton::Kind::met, {}, Theme::Icons::metro };
+    juce::TextEditor bpm, sig;
     float cpu = 0;
-    juce::Rectangle<int> cpuArea;
+    juce::Rectangle<int> cpuArea, transportGrp, metroGrp, bpmLabel;
+    std::vector<int> seps;
     int tab = 0;
     void timerCallback() override;
+    void commitBpm();
+    void commitSig();
 };

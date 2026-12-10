@@ -1,10 +1,11 @@
 #include "MainComponent.h"
 #include "Dialogs.h"
+#include "Waveform.h"
 #include "Core/AudioSetup.h"
 #include "Core/HitFinder.h"
 #include "Core/WavePeaks.h"
 
-static constexpr int barH = 44, headerW = 300, browserW = 250, rulerH = Ruler::height;
+static constexpr int barH = 44, headerW = 340, browserW = 260, ctrlH = 360;
 
 MainComponent::MainComponent (Session& s, juce::PropertiesFile& p) : session (s), settings (p)
 {
@@ -19,7 +20,8 @@ MainComponent::MainComponent (Session& s, juce::PropertiesFile& p) : session (s)
 
     showBrowser = settings.getBoolValue ("showBrowser", true);
     showBottom = settings.getBoolValue ("showBottom", true);
-    bottomH = settings.getIntValue ("bottomHeight", 300);
+    showTracks = settings.getBoolValue ("showTracks", true);
+    bottomH = ctrlH;
     view.follow = settings.getBoolValue ("follow", true);
 
     // ---- top bar
@@ -29,15 +31,14 @@ MainComponent::MainComponent (Session& s, juce::PropertiesFile& p) : session (s)
     top.onRedo = [this] { session.redo(); };
     top.onZoomIn = [this] { view.zoomAround (1.25, arrange.lanes.getWidth() * 0.5); };
     top.onZoomOut = [this] { view.zoomAround (0.8, arrange.lanes.getWidth() * 0.5); };
-    top.onZoomFit = [this] { arrange.zoomToFit(); };
+    top.onToggleTracks = [this] { showTracks = ! showTracks; settings.setValue ("showTracks", showTracks); resized(); };
     top.onToggleBrowser = [this] { showBrowser = ! showBrowser; settings.setValue ("showBrowser", showBrowser); resized(); };
-    top.onToggleBottom = [this] { showBottom = ! showBottom; settings.setValue ("showBottom", showBottom); resized(); };
+    top.onToggleBottom = [this] { showBottom = ! showBottom; settings.setValue ("showBottom", showBottom); setBottomTab (bottomTab); };
 
     // ---- bottom bar
-    bottom.onTab = [this] (int t) { if (showBottom && bottomTab == t) showBottom = false; else { showBottom = true; setBottomTab (t); } resized(); };
+    bottom.onTab = [this] (int t) { showBottom = true; setBottomTab (t); };
     bottom.onPlay = [this] { togglePlay(); };
     bottom.onRecord = [this] { toggleRecord(); };
-    bottom.device.onClick = [this] { deviceMenu(); };
 
     // ---- arrangement
     arrange.lanes.onOpenClip = [this] (te::Clip& c) { openClip (c); };
@@ -49,29 +50,43 @@ MainComponent::MainComponent (Session& s, juce::PropertiesFile& p) : session (s)
     };
 
     headers.onMenu = [this] (const juce::MouseEvent&, te::AudioTrack* t) { trackMenu (t); };
-    headers.onAddTrack = [this]
-    {
-        juce::PopupMenu m;
-        m.addItem ("Audio track", [this] { newTrack (TrackKind::audio); });
-        m.addItem ("Instrument track", [this] { newTrack (TrackKind::instrument); });
-        m.addItem ("FX track (for sends)", [this] { newTrack (TrackKind::fx); });
-        m.showMenuAsync ({});
-    };
-    headers.onInstrumentClick = [this] (te::AudioTrack& t)
-    {
-        view.selectTrack (&t);
-        if (auto* pl = session.instrumentOf (t)) pl->showWindowExplicitly();
-        else { showBrowser = true; browser.showInstruments (true); resized(); }
-    };
     headers.onPluginDropped = [this] (const juce::String& key, te::AudioTrack* t) { addPluginByKey (key, t); };
 
-    mixer.onMenu = [this] (const juce::MouseEvent&, te::AudioTrack& t) { trackMenu (&t); };
-    chain.onPluginDropped = [this] (const juce::String& key, te::AudioTrack* t) { addPluginByKey (key, t); };
+    mixer.onMenu = [this] (te::AudioTrack& t) { trackMenu (&t); };
+    chain.onPluginDropped = [this] (const juce::String& key, te::AudioTrack* t, int index)
+    {
+        if (t == nullptr && chain.showsMaster()) addPluginByKey (key, nullptr, index, true);
+        else                                     addPluginByKey (key, t, index);
+    };
     chain.onAddPlugin = [this] { showBrowser = true; browser.showInstruments (false); resized(); };
+    chain.onChooseInstrument = [this] (te::AudioTrack& t)
+    {
+        Pops::instruments (session.engine, t, session.instrumentOf (t), [this, id = t.itemID] (const juce::String& key)
+        {
+            if (auto* tr = trackById (id)) addPluginByKey (key, tr);
+        });
+    };
+    Pop::host = this;
+    Waveform::fullerWaves = settings.getBoolValue ("fullerWaves", true);
+    Dialogs::applyInterfaceSize (settings);
+    tooltips.setMillisecondsBeforeTipAppears (settings.getBoolValue ("tips", true) ? 600 : 3600000);
+    session.onLookChanged = [this]
+    {
+        tooltips.setMillisecondsBeforeTipAppears (settings.getBoolValue ("tips", true) ? 600 : 3600000);
+        arrange.lanes.restyleClips();
+        editor.repaint();
+        repaint();
+    };
+    if (settings.getBoolValue ("autoUpdate", true) && juce::String (APP_BUILD).isNotEmpty())
+        Dialogs::checkForUpdate ([safe = juce::Component::SafePointer<MainComponent> (this)] (int newest, juce::String)
+        {
+            if (safe != nullptr && newest > juce::String (APP_BUILD).getIntValue())
+                Theme::notify ("A new version is ready", "Build " + juce::String (newest) + " of " + APP_NAME
+                               + " is out. Settings > Updates has the download.", safe.getComponent(), false);
+        });
     roll.onPopOut = [this] { toggleRollWindow(); };
 
     browser.onAdd = [this] (const juce::String& key) { addPluginByKey (key, view.selected()); };
-    browser.onScan = [this] { openSettings (2); };
 
     roll.onOtherKey = [this] (const juce::KeyPress& k) { return keyPressed (k); };
     juce::Desktop::getInstance().addFocusChangeListener (this);
@@ -111,8 +126,7 @@ MainComponent::~MainComponent()
     if (session.hits != nullptr) session.hits->onFound = nullptr;
     if (session.peaks != nullptr) session.peaks->onReady = nullptr;
     releaseEdit();
-    if (rollWindow != nullptr) { rollWindow->setContentNonOwned (nullptr, false); rollWindow.reset(); }
-    if (settingsWindow != nullptr) delete settingsWindow.getComponent();
+    rollWindow.reset();
     juce::LookAndFeel::setDefaultLookAndFeel (nullptr);
     setLookAndFeel (nullptr);
 }
@@ -154,6 +168,7 @@ void MainComponent::editChanged()
     roll.editChanged();
     editor.editChanged();
     view.selectTrack (session.tracks().getFirst());
+    session.edit().setCountInMode ((te::Edit::CountIn) juce::jlimit (0, 2, settings.getIntValue ("countIn", 1)));   // Settings > Recording
     top.refresh();
     bottom.refresh();
     timerCallback();
@@ -202,6 +217,22 @@ void MainComponent::timerCallback()
 
     // dropouts during a take: say so when it ends (the take may have clicks in it)
     const bool rec = session.transport().isRecording();
+    if (rec && ! wasRecording)
+    {
+        clipsBeforeTake.clear();
+        for (auto* t : session.tracks()) for (auto* c : t->getClips()) clipsBeforeTake.insert (c->itemID);
+    }
+    if (! rec && wasRecording && ! settings.getBoolValue ("keepTakes", true))
+    {
+        // Settings > Recording: only the last loop take is kept
+        for (auto* t : session.tracks())
+            for (auto* c : t->getClips())
+                if (auto* w = dynamic_cast<te::WaveAudioClip*> (c); w != nullptr && clipsBeforeTake.count (c->itemID) == 0 && w->hasAnyTakes())
+                {
+                    w->setCurrentTake (w->getNumTakes (false) - 1);
+                    w->deleteAllUnusedTakes (false);
+                }
+    }
     if (session.audio != nullptr)
     {
         if (rec && ! wasRecording)
@@ -210,13 +241,14 @@ void MainComponent::timerCallback()
             if (auto n = session.audio->dropouts() - dropoutsAtRecordStart; n > 0)
                 Theme::notify ("Dropouts while recording", juce::String (n) + (n == 1 ? " dropout" : " dropouts")
                                + " happened during that take, so it may have clicks or gaps.\n"
-                                 "A larger buffer size in the driver's control panel (click the device readout at the bottom) prevents them.", this);
+                                 "A larger buffer size (Settings > Audio) prevents them.", this);
     }
     wasRecording = rec;
     view.follow = settings.getBoolValue ("follow", true);
     if (setTitle)
         setTitle (session.getTitle() + (session.hasUnsavedChanges() ? " *" : "") + "  -  " + APP_NAME
                   + (session.pluginsOff ? "  (plugins off: safe start)" : ""));
+    top.setPanels (showTracks, showBottom, showBrowser);
 }
 
 juce::Component* MainComponent::bottomPanel (int tab)
@@ -242,26 +274,19 @@ void MainComponent::setBottomTab (int t)
 void MainComponent::paint (juce::Graphics& g)
 {
     g.fillAll (Theme::bg);
-    auto corner = juce::Rectangle<int> (0, barH, headerW, rulerH);
-    g.setColour (Theme::ruler);
-    g.fillRect (corner);
-    g.setColour (juce::Colour (0xff4a4d52));
-    g.fillRect (corner.removeFromBottom (1));
     if (showBottom)
     {
-        g.setColour (Theme::line2);
-        g.fillRect (splitter.withSizeKeepingCentre (splitter.getWidth(), 1));
-    }
-    if (showBottom && bottomTab == 2 && rollWindow != nullptr)
-    {
-        auto area = splitter.withY (splitter.getBottom()).withHeight (getHeight() - barH - splitter.getBottom());
+        // .ctrl: a dark line on top of the controls panel
+        g.setColour (Theme::edge);
+        g.fillRect (splitter.getX(), splitter.getBottom() - 1, splitter.getWidth(), 1);
         g.setColour (Theme::panel);
-        g.fillRect (area);
+        g.fillRect (splitter.getX(), getHeight() - barH - 4, splitter.getWidth(), 4);     // .ctrl's 4 px at the bottom
     }
 }
 
 void MainComponent::resized()
 {
+    // the design's layout: top bar, then [tracks | arrangement] over the controls panel, the browser down the right, the bottom bar
     auto r = getLocalBounds();
     top.setBounds (r.removeFromTop (barH));
     bottom.setBounds (r.removeFromBottom (barH));
@@ -274,48 +299,37 @@ void MainComponent::resized()
     for (int i = 0; i < 4; ++i)
         if (! (i == 2 && rollWindow != nullptr))
             bottomPanel (i)->setVisible (false);
+    if (rollAway != nullptr) rollAway->setVisible (false);
     splitter = {};
     if (showBottom)
     {
-        auto h = juce::jlimit (120, juce::jmax (120, r.getHeight() - 160), bottomH);   // bottomH itself is kept as the user set it
+        auto h = juce::jlimit (160, juce::jmax (160, r.getHeight() - 120), bottomH);
         auto panel = r.removeFromBottom (h);
-        splitter = r.removeFromBottom (6);
-        if (! (bottomTab == 2 && rollWindow != nullptr))
+        splitter = panel.removeFromTop (1).withTrimmedTop (-3).withHeight (4);
+        auto* shown = (bottomTab == 2 && rollWindow != nullptr) ? rollAway.get() : bottomPanel (bottomTab);
+        if (shown != nullptr)
         {
-            auto* shown = bottomPanel (bottomTab);
-            shown->setBounds (panel);
+            shown->setBounds (panel.withTrimmedBottom (4));
             shown->setVisible (true);
         }
     }
 
-    auto left = r.removeFromLeft (headerW);
-    headers.setBounds (left.withTrimmedTop (rulerH));
+    headers.setVisible (showTracks);
+    if (showTracks)
+        headers.setBounds (r.removeFromLeft (headerW));
     arrange.setBounds (r);
+    top.setPanels (showTracks, showBottom, showBrowser);
     repaint();
 }
 
-void MainComponent::mouseMove (const juce::MouseEvent& e)
-{
-    setMouseCursor (splitter.contains (e.getPosition()) ? juce::MouseCursor::UpDownResizeCursor : juce::MouseCursor::NormalCursor);
-}
+void MainComponent::mouseMove (const juce::MouseEvent&) {}
+void MainComponent::mouseDrag (const juce::MouseEvent&) {}
 
-void MainComponent::mouseDown (const juce::MouseEvent& e)
+void MainComponent::mouseDown (const juce::MouseEvent&)
 {
-    splitStart = splitter.contains (e.getPosition()) ? juce::jmax (120, getHeight() - barH - splitter.getBottom()) : 0;
     grabKeyboardFocus();
 }
 
-void MainComponent::mouseDrag (const juce::MouseEvent& e)
-{
-    if (splitStart > 0)
-    {
-        bottomH = juce::jlimit (120, juce::jmax (120, getHeight() - 2 * barH - 160), splitStart - e.getDistanceFromDragStartY());
-        settings.setValue ("bottomHeight", bottomH);
-        resized();
-    }
-}
-
-//==============================================================================
 void MainComponent::togglePlay()
 {
     auto& tc = session.transport();
@@ -384,36 +398,136 @@ void MainComponent::openClip (te::Clip& c)
     resized();
 }
 
+namespace
+{
+    // The piano roll's own window (.win): a 34 px title bar with "Piano roll · <track>", put back and close.
+    struct RollWindow : public juce::DocumentWindow
+    {
+        struct Content : public juce::Component
+        {
+            Content (PianoRoll& r, std::function<void()> back) : roll (r), putBack (std::move (back))
+            {
+                addAndMakeVisible (roll);
+                for (auto* b : { &dock, &close }) addAndMakeVisible (b);
+                dock.iconStroke = 2.2f;
+                close.iconSize = 14.0f;
+                dock.setTooltip ("Put the piano roll back in the main window");
+                close.setTooltip ("Close (puts it back)");
+                dock.onClick = [this] { putBack(); };
+                close.onClick = [this] { putBack(); };
+            }
+            void paint (juce::Graphics& g) override
+            {
+                auto t = getLocalBounds().removeFromTop (34);
+                g.setColour (Theme::ruler);
+                g.fillRect (t);
+                g.setColour (Theme::edge);
+                g.fillRect (t.removeFromBottom (1));
+                t.removeFromLeft (12);
+                Theme::icon (g, Theme::Icons::kb, t.removeFromLeft (14).withSizeKeepingCentre (14, 14).toFloat(), Theme::text);
+                t.removeFromLeft (8);
+                g.setColour (Theme::text);
+                g.setFont (Theme::font (12.5f, 600));
+                g.drawText (juce::String::fromUTF8 ("Piano roll \xc2\xb7 ") + title, t.withTrimmedRight (70), juce::Justification::centredLeft, true);
+                g.setColour (juce::Colour (0xff55585e));
+                g.drawRect (getLocalBounds(), 1);
+            }
+            void resized() override
+            {
+                auto t = getLocalBounds().removeFromTop (33).withTrimmedRight (4);
+                close.setBounds (t.removeFromRight (28).withSizeKeepingCentre (28, 26));
+                t.removeFromRight (2);
+                dock.setBounds (t.removeFromRight (28).withSizeKeepingCentre (28, 26));
+                roll.setBounds (getLocalBounds().reduced (1).withTrimmedTop (33));
+            }
+            void mouseDown (const juce::MouseEvent& e) override  { if (e.y < 34) dragger.startDraggingComponent (getTopLevelComponent(), e.getEventRelativeTo (getTopLevelComponent())); }
+            void mouseDrag (const juce::MouseEvent& e) override  { if (e.mouseDownPosition.y < 34) dragger.dragComponent (getTopLevelComponent(), e.getEventRelativeTo (getTopLevelComponent()), nullptr); }
+            PianoRoll& roll;
+            std::function<void()> putBack;
+            juce::String title;
+            DButton dock { DButton::Kind::ib, {}, Theme::Icons::popin }, close { DButton::Kind::ib, {}, Theme::Icons::x };
+            juce::ComponentDragger dragger;
+        };
+
+        RollWindow (PianoRoll& r, std::function<void()> back)
+            : juce::DocumentWindow ("Piano roll", Theme::panel, 0), onClose (back), content (r, back)
+        {
+            setUsingNativeTitleBar (false);
+            setTitleBarHeight (0);
+            setContentNonOwned (&content, false);
+            setResizable (true, true);
+            setResizeLimits (640, 360, 4000, 3000);
+        }
+        ~RollWindow() override { setContentNonOwned (nullptr, false); }
+        void closeButtonPressed() override { juce::MessageManager::callAsync ([f = onClose] { f(); }); }
+        std::function<void()> onClose;
+        Content content;
+    };
+
+    // .poph: what the controls panel shows while the piano roll has its own window
+    struct RollAway : public juce::Component
+    {
+        DButton back { DButton::Kind::btn, "Bring it back" };
+        RollAway()  { addAndMakeVisible (back); setOpaque (true); }
+        void paint (juce::Graphics& g) override
+        {
+            g.fillAll (Theme::panel);
+            g.setColour (juce::Colour (0xff2a2b2e));
+            g.fillRect (0, 0, getWidth(), 36);
+            g.setColour (Theme::edge);
+            g.fillRect (0, 35, getWidth(), 1);
+            g.setColour (Theme::mute);
+            g.setFont (Theme::font (12.0f));
+            g.drawText ("The piano roll is open in its own window", 8, 0, getWidth() - 16, 35, juce::Justification::centredLeft, true);
+            auto body = getLocalBounds().withTrimmedTop (36);
+            const int h = 22 + 10 + 16 + 10 + 26;
+            auto r = body.withSizeKeepingCentre (body.getWidth(), h);
+            Theme::icon (g, Theme::Icons::popout, r.removeFromTop (22).withSizeKeepingCentre (22, 22).toFloat(), Theme::dim, 1.8f);
+            r.removeFromTop (10);
+            g.setColour (Theme::dim);
+            g.drawText ("The piano roll is open in its own window.", r.removeFromTop (16), juce::Justification::centred, false);
+        }
+        void resized() override
+        {
+            auto body = getLocalBounds().withTrimmedTop (36);
+            const int h = 22 + 10 + 16 + 10 + 26;
+            auto r = body.withSizeKeepingCentre (body.getWidth(), h);
+            const int w = juce::GlyphArrangement::getStringWidthInt (Theme::font (12.0f), back.text) + 22;
+            back.setBounds (r.removeFromBottom (26).withSizeKeepingCentre (w, 26));
+        }
+    };
+}
+
 void MainComponent::toggleRollWindow()
 {
     if (rollWindow != nullptr)
     {
-        rollWindow->setContentNonOwned (nullptr, false);
         rollWindow.reset();
+        roll.setBig (false);
         addAndMakeVisible (roll);
+        rollAway.reset();
         resized();
         return;
     }
-    struct RollWindow : public juce::DocumentWindow
-    {
-        RollWindow (std::function<void()> close) : juce::DocumentWindow ("Piano roll", Theme::panel, juce::DocumentWindow::allButtons), onClose (std::move (close)) {}
-        void closeButtonPressed() override { juce::MessageManager::callAsync ([f = onClose] { f(); }); }
-        std::function<void()> onClose;
-    };
     removeChildComponent (&roll);
-    rollWindow = std::make_unique<RollWindow> ([safe = juce::Component::SafePointer<MainComponent> (this)] { if (safe != nullptr) safe->toggleRollWindow(); });
-    rollWindow->setUsingNativeTitleBar (true);
-    rollWindow->setResizable (true, false);
-    roll.setSize (1100, 560);
-    rollWindow->setContentNonOwned (&roll, true);
-    rollWindow->centreWithSize (1100, 560);
-    rollWindow->setVisible (true);
+    auto back = [safe = juce::Component::SafePointer<MainComponent> (this)] { if (safe != nullptr) safe->toggleRollWindow(); };
+    auto* w = new RollWindow (roll, back);
+    rollWindow.reset (w);
+    roll.setBig (true);
+    if (auto* c = roll.getClip(); c != nullptr && c->getTrack() != nullptr) w->content.title = c->getTrack()->getName();
+    else if (auto* t = view.selected()) w->content.title = t->getName();
+    w->centreWithSize (juce::jmin (1280, getWidth() - 40), juce::jmin (736, getHeight() - 40));
+    w->setVisible (true);
+    auto away = std::make_unique<RollAway>();
+    away->back.onClick = back;
+    rollAway = std::move (away);
+    addChildComponent (*rollAway);
     resized();
 }
 
-void MainComponent::addPluginByKey (const juce::String& key, te::AudioTrack* target)
+void MainComponent::addPluginByKey (const juce::String& key, te::AudioTrack* target, int index, bool toMaster)
 {
-    const bool builtIn = Browser::isBuiltIn (key);
+    const bool builtIn = Browser::isBuiltIn (key);           // only the tests add these
     auto id = key.fromFirstOccurrenceOf (":", false, false);
     juce::PluginDescription desc;
     bool instrument = false;
@@ -428,13 +542,38 @@ void MainComponent::addPluginByKey (const juce::String& key, te::AudioTrack* tar
     else
         return;
 
-    session.mark ("Add plugin");
-    // instruments go on instrument tracks: dropping one elsewhere makes a new instrument track for it
+    session.mark (instrument ? "Instrument" : "Add effect");
+    if (toMaster && ! instrument && ! builtIn)
+    {
+        // the master's chain
+        auto pl = session.addMasterPlugin (desc, index);
+        if (auto* ext = dynamic_cast<te::ExternalPlugin*> (pl.get()); ext != nullptr && ext->getAudioPluginInstance() == nullptr)
+        {
+            ext->deleteFromParent();
+            Theme::notify ("Couldn't load " + desc.name, "The plugin didn't start. It may have been moved, uninstalled or be damaged.", this);
+        }
+        showBottom = true;
+        setBottomTab (1);
+        return;
+    }
+    // an instrument goes on the selected instrument track (replacing what's there) or on a new one named after it
     if (target == nullptr || (instrument && Session::kindOf (*target) != TrackKind::instrument))
         target = session.addTrack (instrument ? TrackKind::instrument : TrackKind::audio, -1, instrument ? (builtIn ? juce::String ("Synth") : desc.name) : juce::String());
     if (target == nullptr) return;
 
-    auto pl = builtIn ? session.addBuiltIn (*target, id) : session.addPlugin (*target, desc);
+    if (instrument && ! builtIn)
+    {
+        // a track still called "Instrument 2" (or after its old instrument) takes the new instrument's name
+        auto* old = session.instrumentOf (*target);
+        auto name = target->getName();
+        if ((name.startsWith ("Instrument ") && name.length() > 11 && name.substring (11).containsOnly ("0123456789")) || (old != nullptr && old->getName() == name))
+            target->setName (desc.name);
+    }
+
+    // the chain counts only effects; the track's list starts with its instrument
+    if (index >= 0 && ! instrument && session.instrumentOf (*target) != nullptr)
+        ++index;
+    auto pl = builtIn ? session.addBuiltIn (*target, id, instrument ? -1 : index) : session.addPlugin (*target, desc, instrument ? -1 : index);
     view.selectTrack (target);
 
     // a VST3 that won't load (missing, broken, or plugins are off): say so instead of showing nothing
@@ -445,11 +584,12 @@ void MainComponent::addPluginByKey (const juce::String& key, te::AudioTrack* tar
         Theme::notify ("Couldn't load " + name,
             session.pluginsOff ? juce::String ("Plugins are switched off for this session (safe start). Restart ") + APP_NAME + " to load them."
                                : juce::String ("The plugin didn't start. It may have been moved, uninstalled or be damaged.\n"
-                                               "Settings > Plugins > Scan for VST3 plugins updates the list."), this);
+                                               "Settings > Plugins > Scan now updates the list."), this);
         return;
     }
-    if (pl != nullptr)
-        pl->showWindowExplicitly();
+    // the design: it shows up in the chain
+    showBottom = true;
+    setBottomTab (1);
 }
 
 void MainComponent::deleteSelectedClips()
@@ -569,6 +709,8 @@ bool MainComponent::keyPressed (const juce::KeyPress& k)
     const auto cmd = mods.isCommandDown();
     const auto c = juce::CharacterFunctions::toLowerCase (k.getTextCharacter());
     const auto code = (int) juce::CharacterFunctions::toUpperCase ((juce::juce_wchar) k.getKeyCode());   // letter keys arrive in either case depending on the system
+    if (Dialogs::isDialogOpen())
+        return false;                 // the settings or export dialog is open: it gets the keys, not the song
 
     if (cmd)
     {
@@ -585,7 +727,6 @@ bool MainComponent::keyPressed (const juce::KeyPress& k)
         if (code == 'X') { copyClips (true); return true; }
         if (code == 'V') { pasteClips(); return true; }
         if (code == 'E') { Dialogs::showExport (session, this); return true; }
-        if (code == 'T') { newTrack (mods.isShiftDown() ? TrackKind::instrument : TrackKind::audio); return true; }
         if (code == ',') { openSettings(); return true; }
         return false;
     }
@@ -602,7 +743,7 @@ bool MainComponent::keyPressed (const juce::KeyPress& k)
     }
     if (k == juce::KeyPress::deleteKey || k == juce::KeyPress::backspaceKey) { deleteSelectedClips(); return true; }
     if (k == juce::KeyPress::homeKey)   { session.transport().setPosition ({}); return true; }
-    if (k == juce::KeyPress::escapeKey) { view.selectedClips.clear(); view.changed(); return true; }
+    if (k == juce::KeyPress::escapeKey) { Pop::close(); view.selectedClips.clear(); view.changed(); return true; }
 
     switch (c)
     {
@@ -610,11 +751,9 @@ bool MainComponent::keyPressed (const juce::KeyPress& k)
         case 'l': case '/': { auto& tc = session.transport(); tc.looping = ! tc.looping.get(); view.changed(); return true; }
         case 'c': { auto& e = session.edit(); e.clickTrackEnabled = ! e.clickTrackEnabled.get(); bottom.refresh(); return true; }
         case '1': case '2': case '3': case '4': view.tool = (ViewState::Tool) (c - '1'); view.changed(); return true;
-        case 'x': splitAtPlayhead(); return true;
         case 'q': quantizeSelected(); return true;
         case '+': case '=': view.zoomAround (1.25, arrange.lanes.getWidth() * 0.5); return true;
         case '-': view.zoomAround (0.8, arrange.lanes.getWidth() * 0.5); return true;
-        case 'f': arrange.zoomToFit(); return true;
         case 'm': if (auto* t = view.selected()) { session.mark ("Mute"); t->setMute (! t->isMuted (false)); } return true;
         case 's': if (auto* t = view.selected()) { session.mark ("Solo"); t->setSolo (! t->isSolo (false)); } return true;
         default: break;
@@ -637,166 +776,123 @@ te::Clip* MainComponent::clipById (te::EditItemID id) const
     return c != nullptr && c->getTrack() != nullptr ? c : nullptr;
 }
 
-void MainComponent::trackMenu (te::AudioTrack* t)
+static juce::PopupMenu::Options atMouse (int width)
+{
+    auto p = juce::Desktop::getMousePosition();
+    return juce::PopupMenu::Options().withMinimumWidth (width).withMaximumNumColumns (1).withTargetScreenArea ({ p.x, p.y, 1, 1 });
+}
+
+void MainComponent::addTrackMenu()
 {
     juce::PopupMenu m;
-    if (t != nullptr)
+    m.addSectionHeader ("Add track");
+    BigMenuItem::add (m, 1, Theme::Icons::audio, "Audio track");
+    BigMenuItem::add (m, 2, Theme::Icons::inst, "Instrument track");
+    BigMenuItem::add (m, 3, Theme::Icons::fx, "FX track");
+    m.showMenuAsync (atMouse (200), [safe = juce::Component::SafePointer<MainComponent> (this)] (int r)
     {
-        const auto id = t->itemID;
-        const auto kind = Session::kindOf (*t);
-        m.addItem ("Rename", [this, id]
-        {
-            auto* track = trackById (id);
-            if (track == nullptr) return;
-            auto* w = new juce::AlertWindow ("Rename track", {}, juce::MessageBoxIconType::NoIcon);
-            w->addTextEditor ("name", track->getName());
-            w->addButton ("OK", 1, juce::KeyPress (juce::KeyPress::returnKey));
-            w->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
-            w->enterModalState (true, juce::ModalCallbackFunction::create ([this, id, w] (int r)
-            {
-                auto name = w->getTextEditorContents ("name").trim();
-                if (auto* tr = trackById (id); tr != nullptr && r == 1 && name.isNotEmpty())
-                {
-                    session.mark ("Rename track");
-                    tr->setName (name);
-                    if (Session::kindOf (*tr) == TrackKind::fx) session.edit().setAuxBusName (session.busOf (*tr), name);
-                }
-            }), true);
-        });
-        m.addItem ("Duplicate", [this, id]
-        {
-            if (auto* tr = trackById (id)) { session.mark ("Duplicate track"); view.selectTrack (session.duplicateTrack (*tr)); }
-        });
-        m.addItem ("Delete", [this, id]
-        {
-            if (auto* tr = trackById (id))
-            {
-                session.mark ("Delete track");
-                if (roll.getClip() && roll.getClip()->getTrack() == tr) roll.setClip (nullptr);
-                if (editor.getClip() && editor.getClip()->getTrack() == tr) editor.setClip (nullptr);
-                session.deleteTrack (*tr);
-            }
-        });
-        m.addSeparator();
+        if (safe == nullptr || r == 0) return;
+        safe->newTrack (r == 1 ? TrackKind::audio : r == 2 ? TrackKind::instrument : TrackKind::fx);
+    });
+}
 
-        if (kind != TrackKind::fx)
+void MainComponent::trackMenu (te::AudioTrack* t)
+{
+    // the design's track menu: Rename, Duplicate, Remove track. Right-click below the tracks: Add track.
+    if (t == nullptr) { addTrackMenu(); return; }
+    const auto id = t->itemID;
+    juce::PopupMenu m;
+    m.addSectionHeader (t->getName());
+    DButton::addItem (m, 1, "Rename", Theme::Icons::edit);
+    DButton::addItem (m, 2, "Duplicate", Theme::Icons::duplicate);
+    m.addSeparator();
+    DButton::addItem (m, 3, "Remove track", Theme::Icons::trash, true, Theme::sOn);
+    m.showMenuAsync (atMouse (200), [safe = juce::Component::SafePointer<MainComponent> (this), id] (int r)
+    {
+        if (safe == nullptr) return;
+        auto* tr = safe->trackById (id);
+        if (tr == nullptr) return;
+        auto& s = safe->session;
+        if (r == 1)
+            safe->headers.renameTrack (*tr);
+        else if (r == 2)
         {
-            juce::PopupMenu inputs;
-            auto names = session.inputNames (kind);
-            auto current = session.inputIndex (*t);
-            inputs.addItem ("None", true, current < 0, [this, id] { if (auto* tr = trackById (id)) session.setInput (*tr, -1); });
-            for (int i = 0; i < names.size(); ++i)
-                inputs.addItem (names[i], true, i == current, [this, id, i] { if (auto* tr = trackById (id)) session.setInput (*tr, i); });
-            m.addSubMenu ("Input", inputs);
-
-            juce::PopupMenu sends;
-            for (auto* fx : session.fxTracks())
-            {
-                auto bus = session.busOf (*fx);
-                auto fxId = fx->itemID;
-                const bool has = session.sendTo (*t, bus) != nullptr;
-                sends.addItem (fx->getName(), true, has, [this, id, fxId, bus, has]
-                {
-                    auto* tr = trackById (id);
-                    auto* fxTrack = trackById (fxId);
-                    if (tr == nullptr || fxTrack == nullptr) return;
-                    session.mark ("Send");
-                    if (has) session.removeSend (*tr, bus); else session.addSend (*tr, *fxTrack);
-                });
-            }
-            sends.addSeparator();
-            sends.addItem ("New FX track with a send", [this, id]
-            {
-                if (trackById (id) == nullptr) return;
-                session.mark ("New FX track");
-                if (auto* fx = session.addTrack (TrackKind::fx))
-                    if (auto* tr = trackById (id)) session.addSend (*tr, *fx);
-            });
-            m.addSubMenu ("Sends", sends);
-
-            const bool frozen = t->isFrozen (te::Track::individualFreeze);
-            m.addItem (frozen ? "Unfreeze" : "Freeze (render the plugins to save CPU)", ! t->getClips().isEmpty() || frozen, frozen, [this, id, frozen]
-            {
-                if (auto* tr = trackById (id))
-                {
-                    session.transport().stop (false, false);
-                    tr->setFrozen (! frozen, te::Track::individualFreeze);
-                }
-            });
+            s.mark ("Duplicate track");
+            safe->view.selectTrack (s.duplicateTrack (*tr));
         }
-        m.addItem (view.showsAuto (*t) ? "Hide automation" : "Show automation", [this, id]
+        else if (r == 3)
         {
-            if (view.autoShown.count (id) > 0) view.autoShown.erase (id); else view.autoShown.insert (id);
-            view.changed();
-        });
-        m.addSeparator();
-    }
-    m.addItem ("Add audio track", [this] { newTrack (TrackKind::audio); });
-    m.addItem ("Add instrument track", [this] { newTrack (TrackKind::instrument); });
-    m.addItem ("Add FX track", [this] { newTrack (TrackKind::fx); });
-    m.showMenuAsync ({});
+            s.mark ("Remove track");
+            if (safe->roll.getClip() && safe->roll.getClip()->getTrack() == tr) safe->roll.setClip (nullptr);
+            if (safe->editor.getClip() && safe->editor.getClip()->getTrack() == tr) safe->editor.setClip (nullptr);
+            s.deleteTrack (*tr);
+        }
+    });
 }
 
 void MainComponent::clipMenu (te::Clip& c)
 {
-    juce::PopupMenu m;
+    // the design's part menu: edit, duplicate, split at the playhead (when it's inside), delete
     const auto id = c.itemID;
-    if (dynamic_cast<te::MidiClip*> (&c) != nullptr)
-    {
-        m.addItem ("Edit in the piano roll", [this, id] { if (auto* cl = clipById (id)) openClip (*cl); });
-        m.addItem ("Quantize notes", [this] { quantizeSelected(); });
-    }
-    if (auto* w = dynamic_cast<te::WaveAudioClip*> (&c))
-    {
-        m.addItem ("Edit in the audio editor", [this, id] { if (auto* cl = clipById (id)) openClip (*cl); });
-        if (w->hasAnyTakes())
-        {
-            juce::PopupMenu takes;
-            auto names = w->getTakeDescriptions();
-            for (int i = 0; i < names.size(); ++i)
-                takes.addItem (names[i], true, w->getCurrentTake() == i, [this, id, i]
-                {
-                    if (auto* wc = dynamic_cast<te::WaveAudioClip*> (clipById (id))) { session.mark ("Choose take"); wc->setCurrentTake (i); }
-                });
-            m.addSubMenu ("Takes", takes);
-        }
-    }
+    const bool audio = dynamic_cast<te::WaveAudioClip*> (&c) != nullptr;
+    const int many = (int) view.selectedClips.size();
+    juce::PopupMenu m;
+    m.addSectionHeader (audio ? c.getName() : (c.getTrack() != nullptr ? c.getTrack()->getName() : juce::String()) + " part");
+    DButton::addItem (m, 1, audio ? "Edit in the editor" : "Edit in the piano roll", Theme::Icons::edit);
+    DButton::addItem (m, 2, many > 1 ? "Duplicate " + juce::String (many) + " parts" : juce::String ("Duplicate"), Theme::Icons::duplicate);
     auto pos = session.transport().getPosition();
-    m.addItem ("Split at the playhead", pos > c.getEditTimeRange().getStart() && pos < c.getEditTimeRange().getEnd(), false, [this] { splitAtPlayhead(); });
+    if (pos > c.getEditTimeRange().getStart() && pos < c.getEditTimeRange().getEnd())
+        DButton::addItem (m, 3, "Split at the playhead", Theme::Icons::split);
+    if (auto* w = dynamic_cast<te::WaveAudioClip*> (&c); w != nullptr && w->hasAnyTakes())
+    {
+        juce::PopupMenu takes;
+        auto names = w->getTakeDescriptions();
+        for (int i = 0; i < names.size(); ++i)
+            takes.addItem (100 + i, names[i], true, w->getCurrentTake() == i);
+        m.addSubMenu ("Takes", takes);
+    }
     m.addSeparator();
-    m.addItem ("Copy", [this] { copyClips (false); });
-    m.addItem ("Cut", [this] { copyClips (true); });
-    m.addItem ("Duplicate", [this] { duplicateSelectedClips(); });
-    m.addSeparator();
-    m.addItem ("Delete", [this] { deleteSelectedClips(); });
-    m.showMenuAsync ({});
+    DButton::addItem (m, 4, many > 1 ? "Delete " + juce::String (many) + " parts" : juce::String ("Delete"), Theme::Icons::trash, true, Theme::sOn);
+    m.showMenuAsync (atMouse (210), [safe = juce::Component::SafePointer<MainComponent> (this), id] (int r)
+    {
+        if (safe == nullptr || r == 0) return;
+        if (r == 1)      { if (auto* cl = safe->clipById (id)) safe->openClip (*cl); }
+        else if (r == 2) safe->duplicateSelectedClips();
+        else if (r == 3) safe->splitAtPlayhead();
+        else if (r == 4) safe->deleteSelectedClips();
+        else if (r >= 100)
+            if (auto* wc = dynamic_cast<te::WaveAudioClip*> (safe->clipById (id))) { safe->session.mark ("Choose take"); wc->setCurrentTake (r - 100); }
+    });
 }
 
 void MainComponent::fileMenu()
 {
     juce::PopupMenu m;
-    m.addItem ("New project", [this] { whenSafeToDiscard ([this] { session.newProject(); }); });
-    m.addItem ("Open...", [this] { openProject(); });
-    juce::PopupMenu recent;
-    for (auto& path : juce::StringArray::fromLines (settings.getValue ("recent")))
-        if (juce::File (path).existsAsFile() && juce::File (path) != session.getFile())
-            recent.addItem (juce::File (path).getFileNameWithoutExtension(), [this, path]
-            {
-                whenSafeToDiscard ([this, path]
-                {
-                    if (! session.open (juce::File (path)))
-                        Theme::notify ("Couldn't open \"" + juce::File (path).getFileNameWithoutExtension() + "\"", session.lastError + "\n\n" + path, this);
-                });
-            });
-    m.addSubMenu ("Open recent", recent, recent.getNumItems() > 0);
+    DButton::addItem (m, 1, "New project", nullptr, true, {}, "Ctrl+N");
+    DButton::addItem (m, 2, juce::String::fromUTF8 ("Open\xe2\x80\xa6"), nullptr, true, {}, "Ctrl+O");
     m.addSeparator();
-    m.addItem ("Save", [this] { session.save(); });
-    m.addItem ("Save as...", [this] { saveProjectAs(); });
+    DButton::addItem (m, 3, "Save", nullptr, true, {}, "Ctrl+S");
+    DButton::addItem (m, 4, juce::String::fromUTF8 ("Save as\xe2\x80\xa6"), nullptr, true, {}, "Ctrl+Shift+S");
     m.addSeparator();
-    m.addItem ("Export audio...", [this] { Dialogs::showExport (session, this); });
-    m.addItem ("Show project folder", [this] { session.getFile().revealToUser(); });
-    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&top.file));
+    DButton::addItem (m, 5, juce::String::fromUTF8 ("Export\xe2\x80\xa6"), nullptr, true, {}, "Ctrl+E");
+    top.file.setPressed (true);
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&top.file).withMinimumWidth (250).withMaximumNumColumns (1),
+                     [safe = juce::Component::SafePointer<MainComponent> (this)] (int r)
+    {
+        if (safe == nullptr) return;
+        safe->top.file.setPressed (false);
+        switch (r)
+        {
+            case 1: safe->whenSafeToDiscard ([safe] { if (safe != nullptr) safe->session.newProject(); }); break;
+            case 2: safe->openProject(); break;
+            case 3: safe->session.save(); break;
+            case 4: safe->saveProjectAs(); break;
+            case 5: Dialogs::showExport (safe->session, safe.getComponent()); break;
+            default: break;
+        }
+    });
 }
+
 
 void MainComponent::whenSafeToDiscard (std::function<void()> then)
 {
@@ -874,46 +970,11 @@ void MainComponent::retryAudioDevice()
         return;
     session.transport().stop (false, false);
     auto err = session.audio->retry();
-    bottom.refreshDevice();
     if (err.isNotEmpty())
         showAudioProblem();
 }
 
-void MainComponent::deviceMenu()
-{
-    auto* a = session.audio;
-    if (a == nullptr) { openSettings (0); return; }
-    juce::PopupMenu m;
-    if (a->problem.isNotEmpty())
-        m.addItem ("Try " + (a->preferredName().isNotEmpty() ? a->preferredName() : juce::String ("your device")) + " again", [this] { retryAudioDevice(); });
-    if (a->hasControlPanel())
-        m.addItem ("Driver control panel (buffer size)...", [this]
-        {
-            session.transport().stop (false, false);
-            if (session.audio != nullptr) session.audio->showControlPanel();
-            bottom.refreshDevice();
-        });
-    if (a->dropouts() > 0)
-        m.addItem ("Reset the dropout count", [this] { if (session.audio != nullptr) session.audio->resetDropouts(); bottom.refreshDevice(); });
-    m.addItem ("Audio settings...", [this] { openSettings (0); });
-    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&bottom.device));
-}
-
 void MainComponent::openSettings (int tab)
 {
-    if (settingsWindow != nullptr)
-    {
-        if (auto* tc = dynamic_cast<juce::TabbedComponent*> (settingsWindow->getContentComponent()))
-            tc->setCurrentTabIndex (tab);
-        settingsWindow->toFront (true);
-        return;
-    }
-    juce::DialogWindow::LaunchOptions o;
-    o.dialogTitle = "Settings";
-    o.dialogBackgroundColour = Theme::panel;
-    o.content.setOwned (Dialogs::createSettings (session, settings, tab));
-    o.useNativeTitleBar = true;
-    o.resizable = true;
-    o.componentToCentreAround = this;
-    settingsWindow = o.launchAsync();
+    Dialogs::showSettings (session, settings, tab);
 }

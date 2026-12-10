@@ -1,4 +1,5 @@
 #include "Arrangement.h"
+#include "Widgets.h"
 #include "Dialogs.h"
 #include "Core/HitFinder.h"
 #include "Waveform.h"
@@ -16,36 +17,42 @@ ClipView::ClipView (ViewState& v, te::Clip& c) : clip (&c), view (v)
     setAccessible (false);      // the timeline itself is what screen readers and the keyboard deal with
 }
 
+namespace
+{
+    using Waveform::fadeGain;
+
+}
+
 void ClipView::paint (juce::Graphics& g)
 {
+    // .part: 4 px corners, a #5d6168 edge (white when selected), a 15 px name strip, the waveform or notes below
     stale = false;
-    auto r = getLocalBounds();
+    auto r = getLocalBounds().toFloat();
     const bool sel = view.isSelected (*clip);
     const bool audio = isAudioClip (*clip);
-
-    g.setColour (audio ? juce::Colour (0xff2b2e32) : Theme::clipBody);
-    g.fillRoundedRectangle (r.toFloat(), 4.0f);
-
-    const bool showHeader = getHeight() >= 34;
-    auto body = r;
-    if (showHeader)
+    juce::Path shape;
+    shape.addRoundedRectangle (r, 4.0f);
+    g.setColour (sel ? juce::Colour (0xff34373c) : audio ? juce::Colour (0xff2b2e32) : juce::Colour (0xff2e3135));
+    g.fillPath (shape);
     {
-        auto head = body.removeFromTop (headerH);
-        g.setColour (sel ? juce::Colour (0xff5b6068) : Theme::clipHead);
-        g.fillRoundedRectangle (head.toFloat().withHeight (headerH + 4.0f), 4.0f);
+        juce::Graphics::ScopedSaveState s (g);
+        g.reduceClipRegion (shape);
+        auto head = getLocalBounds().reduced (1, 0).withTrimmedTop (1).withHeight (15);
+        g.setColour (sel ? juce::Colour (0xff5b6068) : juce::Colour (0xff454950));
+        g.fillRect (head.withY (0).withHeight (16));
         g.setColour (Theme::text);
-        g.setFont (Theme::ui (10.5f, true));
+        g.setFont (Theme::font (10.5f, 600));
         auto label = head.reduced (6, 0);
         if (getX() < 0) label.setLeft (juce::jmin (label.getRight() - 20, -getX() + 6));   // the name stays in view when the clip starts off-screen
         g.drawText (clip->getName(), label, juce::Justification::centredLeft, true);
+
+        if (auto* w = dynamic_cast<te::WaveAudioClip*> (clip.get()))
+            paintWave (g, *w, getLocalBounds().reduced (1, 1).withTrimmedTop (16).withTrimmedBottom (1));
+        else if (auto* m = dynamic_cast<te::MidiClip*> (clip.get()))
+            paintNotes (g, *m, juce::Rectangle<int>::leftTopRightBottom (0, 1 + 19, getWidth() + 2, getHeight() - 1 - 5));
     }
-
-    body = body.reduced (0, 1);
-    if (auto* w = dynamic_cast<te::WaveAudioClip*> (clip.get()))  paintWave (g, *w, body);
-    else if (auto* m = dynamic_cast<te::MidiClip*> (clip.get())) paintNotes (g, *m, body);
-
     g.setColour (sel ? juce::Colours::white : juce::Colour (0xff5d6168));
-    g.drawRoundedRectangle (r.toFloat().reduced (0.5f), 4.0f, 1.0f);
+    g.drawRoundedRectangle (r.reduced (0.5f), 4.0f, 1.0f);
 }
 
 void ClipView::paintWave (juce::Graphics& g, te::WaveAudioClip& w, juce::Rectangle<int> body)
@@ -56,56 +63,73 @@ void ClipView::paintWave (juce::Graphics& g, te::WaveAudioClip& w, juce::Rectang
     auto pos = w.getPosition();
     const double len = pos.getLength().inSeconds();
     const double off = pos.getOffset().inSeconds();
-    const double w0 = (double) body.getWidth();
     const auto file = w.getPlaybackFile().getFile();
     const bool sel = view.isSelected (w);
-    auto waveArea = body.reduced (0, 2);
-    if (! Waveform::draw (g, waveArea, *view.session.peaks, file, off, len, juce::Decibels::decibelsToGain (w.getGainDB()),
-                          sel ? Waveform::Look::selected() : Waveform::Look::normal()))
+    auto* track = w.getTrack();
+
+    Waveform::Style st;
+    st.wave = sel ? Theme::waveSel : Theme::wave;
+    st.split = getHeight() >= 100 - 7;      // both channels only when the track is tall (100 px; the part is 7 px shorter)
+    st.fuller = Waveform::fullerWaves;
+    st.height = st.split ? 0.9f : 0.92f;
+    st.gainAt = [&w, off] (double fileSec) { return fadeGain (w, fileSec - off); };
+    if (! Waveform::draw (g, body, *view.session.peaks, file, off, len, juce::Decibels::decibelsToGain (w.getGainDB()), st))
     {
         // still reading the file: just the centre line for now (it redraws when the waveform is ready)
-        g.setColour (Waveform::Look::normal().centre);
-        g.fillRect (body.getX(), waveArea.getCentreY(), body.getWidth(), 1);
+        g.setColour (Theme::waveMid);
+        g.fillRect (body.getX(), body.getCentreY(), body.getWidth(), 1);
     }
 
     // the selected track's hits: a dotted line on each attack, to line the playing up with the grid
-    if (auto* track = w.getTrack(); track != nullptr && track->itemID == view.selectedTrack && view.session.hits != nullptr
+    if (track != nullptr && track->itemID == view.selectedTrack && view.session.hits != nullptr
         && std::abs (w.getSpeedRatio() - 1.0) < 1.0e-6)
         if (auto hits = view.session.hits->hitsFor (file))
             Waveform::drawHits (g, body, *hits, off, len, Theme::hit);
 
-    // fades: darken the faded part and draw the curve
-    auto fi = w.getFadeIn().inSeconds(), fo = w.getFadeOut().inSeconds();
-    auto pxPerSec = w0 / juce::jmax (0.001, len);
-    g.setColour (juce::Colour (0x80000000));
-    if (fi > 0.0)
+    // fades: the part above the fade curve shaded, the curve itself as a white line (.fades: over the whole clip)
+    const auto full = getLocalBounds().toFloat();
+    const double fi = juce::jmin (w.getFadeIn().inSeconds(), len), fo = juce::jmin (w.getFadeOut().inSeconds(), len - fi);
+    auto curve = [&] (double a, double b)
     {
         juce::Path p;
-        auto x1 = body.getX() + (float) (fi * pxPerSec);
-        p.startNewSubPath ((float) body.getX(), (float) body.getY());
-        p.lineTo (x1, (float) body.getY());
-        p.quadraticTo ((float) body.getX() + (float) (fi * pxPerSec * 0.15), (float) body.getY() + body.getHeight() * 0.15f, (float) body.getX(), (float) body.getBottom());
-        p.closeSubPath();
-        g.fillPath (p);
-    }
-    if (fo > 0.0)
+        for (int k = 0; k <= 20; ++k)
+        {
+            const double t = a + (b - a) * k / 20.0;
+            const float x = full.getX() + (float) (t / juce::jmax (0.001, len)) * full.getWidth();
+            const float y = full.getY() + (1.0f - fadeGain (w, t)) * full.getHeight();
+            if (k == 0) p.startNewSubPath (x, y); else p.lineTo (x, y);
+        }
+        return p;
+    };
+    auto shadeAbove = [&] (const juce::Path& c, float xa, float xb)
     {
-        juce::Path p;
-        auto x0 = body.getRight() - (float) (fo * pxPerSec);
-        p.startNewSubPath ((float) body.getRight(), (float) body.getY());
-        p.lineTo (x0, (float) body.getY());
-        p.quadraticTo ((float) body.getRight() - (float) (fo * pxPerSec * 0.15), (float) body.getY() + body.getHeight() * 0.15f, (float) body.getRight(), (float) body.getBottom());
-        p.closeSubPath();
-        g.fillPath (p);
-    }
-    if (view.isSelected (w) && getHeight() >= 34)
+        juce::Path s (c);
+        s.lineTo (xb, full.getY());
+        s.lineTo (xa, full.getY());
+        s.closeSubPath();
+        g.setColour (juce::Colour (0x800a0b0c));
+        g.fillPath (s);
+        g.setColour (Theme::white);
+        g.strokePath (c, juce::PathStrokeType (1.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    };
+    const float pxPerSec = full.getWidth() / (float) juce::jmax (0.001, len);
+    if (fi > 0) shadeAbove (curve (0.0, fi), full.getX() + (float) fi * pxPerSec, full.getX());
+    if (fo > 0) shadeAbove (curve (len - fo, len), full.getRight(), full.getRight() - (float) fo * pxPerSec);
+
+    // the fade handles (.fh): shown on the selected clip
+    if (sel)
     {
-        g.setColour (Theme::text);
-        const float hmax = juce::jmax (1.0f, (float) getWidth() - 9.0f);
-        auto hx0 = juce::jlimit (1.0f, hmax, (float) (fi * pxPerSec) - 4.0f);
-        auto hx1 = juce::jlimit (1.0f, hmax, (float) (getWidth() - fo * pxPerSec) - 4.0f);
-        g.drawRect (juce::Rectangle<float> (hx0, 3.0f, 8.0f, 8.0f), 1.5f);
-        g.drawRect (juce::Rectangle<float> (hx1, 3.0f, 8.0f, 8.0f), 1.5f);
+        auto handle = [&] (float pctX)
+        {
+            auto x = juce::jlimit (0.0f, full.getWidth() - 9.0f, pctX - 4.0f);
+            auto box = juce::Rectangle<float> (x, 2.0f, 9.0f, 9.0f);
+            g.setColour (juce::Colour (0xff1f2124));
+            g.fillRoundedRectangle (box, 2.0f);
+            g.setColour (Theme::white);
+            g.drawRoundedRectangle (box.reduced (0.75f), 2.0f, 1.5f);
+        };
+        handle ((float) fi * pxPerSec);
+        handle (full.getWidth() - (float) fo * pxPerSec);
     }
 }
 
@@ -120,7 +144,7 @@ void ClipView::paintNotes (juce::Graphics& g, te::MidiClip& m, juce::Rectangle<i
     const float rowH = body.getHeight() / (float) rows;
     const int top = range.getEnd() + (rows - (range.getLength() + 1)) / 2;
 
-    // Notes sit on exactly the same beat scale as the grid behind the clip, as square blocks.
+    // Notes sit on exactly the same beat scale as the grid behind the clip (.ptbody i: 2 px at least, 6 px at most).
     const double contentStart = m.getContentStartBeat().inBeats();
     const double clipX = view.beatToX (m.getStartBeat().inBeats());
     g.setColour (Theme::rec);
@@ -142,95 +166,108 @@ Ruler::Ruler (ViewState& v) : view (v)
 
 void Ruler::paint (juce::Graphics& g)
 {
+    // .ruler: 40 px. Bars (22 px lines), beats (6 px ticks) and bar numbers; the loop strip over them; the tempo row below.
     g.fillAll (Theme::ruler);
     auto& tc = view.session.transport();
     const int w = getWidth(), h = getHeight();
 
-    // loop strip on top of the bar numbers
+    double b = view.barStart (juce::jmax (0.0, view.xToBeat (0)));
+    const double end = view.xToBeat (w);
+    g.setFont (Theme::font (11.5f, 700));
+    float lastLabel = -1.0e9f;
+    for (int guard = 0; b <= end && guard < 5000; ++guard)
+    {
+        auto len = view.barLength (b);
+        auto x = (float) std::floor (view.beatToX (b));
+        g.setColour (juce::Colour (0xff9a9ea4));
+        g.fillRect (x, 0.0f, 1.0f, (float) barsBottom);
+        auto& sig = view.tempo().getTimeSigAt (te::BeatPosition::fromBeats (b));
+        const double beat = 4.0 / juce::jmax (1, sig.denominator.get());
+        if (beat * view.pxPerBeat >= 4.0)
+        {
+            g.setColour (juce::Colour (0xff6a6e74));
+            for (double q = beat; q < len - 1e-6; q += beat)
+                g.fillRect ((float) std::floor (view.beatToX (b + q)), 0.0f, 1.0f, 6.0f);
+        }
+        if (x - lastLabel >= 30.0f)
+        {
+            auto bar = view.tempo().toBarsAndBeats (view.toTime (b)).bars + 1;
+            g.setColour (Theme::white);
+            g.drawText (juce::String (bar), juce::Rectangle<float> (x + 4.0f, 7.0f, 60.0f, 14.0f), juce::Justification::centredLeft, false);
+            lastLabel = x;
+        }
+        b += len;
+    }
+
+    // the loop strip: grey when looping is off, blue when on, with 2 px ends
     auto lr = tc.getLoopRange();
     if (lr.getLength() > te::TimeDuration())
     {
         auto x0 = (float) view.beatToX (view.toBeat (lr.getStart())), x1 = (float) view.beatToX (view.toBeat (lr.getEnd()));
         const bool on = tc.looping;
-        g.setColour (on ? Theme::loop.withAlpha (0.30f) : juce::Colour (0x22a0a5ac));
-        g.fillRect (juce::Rectangle<float> (x0, 0.0f, x1 - x0, (float) loopH + 6.0f));
-        g.setColour (on ? Theme::loop : juce::Colour (0xff7d8086));
-        g.fillRect (juce::Rectangle<float> (x0, 0.0f, 2.0f, (float) loopH + 6.0f));
-        g.fillRect (juce::Rectangle<float> (x1 - 2.0f, 0.0f, 2.0f, (float) loopH + 6.0f));
+        g.setColour (on ? juce::Colour (0x4d9fd0ff) : juce::Colour (0x21a0a5ac));
+        g.fillRect (juce::Rectangle<float> (x0, 0.0f, x1 - x0, (float) barsBottom));
+        g.setColour (on ? Theme::loop : Theme::faint);
+        g.fillRect (juce::Rectangle<float> (x0, 0.0f, 2.0f, (float) barsBottom));
+        g.fillRect (juce::Rectangle<float> (x1 - 2.0f, 0.0f, 2.0f, (float) barsBottom));
     }
 
-    // bars and beats
-    double b = view.barStart (juce::jmax (0.0, view.xToBeat (0)));
-    const double end = view.xToBeat (w);
-    auto barPx = view.barLength (b) * view.pxPerBeat;
-    int every = 1;
-    while (barPx * every < 34.0) every *= 2;
-
-    g.setFont (Theme::ui (11.0f, true));
-    for (int guard = 0; b <= end && guard < 5000; ++guard)
-    {
-        auto len = view.barLength (b);
-        auto bar = view.tempo().toBarsAndBeats (view.toTime (b)).bars + 1;
-        auto x = (float) view.beatToX (b);
-        const bool label = (bar - 1) % every == 0;
-        g.setColour (label ? juce::Colour (0xff9a9ea4) : juce::Colour (0xff4a4d52));
-        g.fillRect (x, label ? (float) loopH : (float) barsBottom - 10.0f, 1.0f, label ? (float) (barsBottom - loopH) : 10.0f);
-        if (label)
-        {
-            g.setColour (Theme::text);
-            g.drawText (juce::String (bar), juce::Rectangle<float> (x + 4.0f, (float) loopH, 40.0f, (float) (barsBottom - loopH - 6)), juce::Justification::centredLeft, false);
-        }
-        if (view.pxPerBeat >= 10.0)
-        {
-            g.setColour (juce::Colour (0xff4a4d52));
-            for (double q = 1; q < len - 1e-6; q += 1.0)
-                g.fillRect ((float) view.beatToX (b + q), (float) barsBottom - 6.0f, 1.0f, 6.0f);
-        }
-        b += len;
-    }
-    g.setColour (juce::Colour (0xff35373b));
+    // the tempo row: one marker per tempo / signature change
+    g.setColour (juce::Colour (0xff1b1c1f));
+    g.fillRect (0, barsBottom, w, h - barsBottom);
+    g.setColour (juce::Colour (0xff2c2e32));
     g.fillRect (0, barsBottom, w, 1);
-
-    // tempo and signature changes: right-click the row to add one, click one to change it
     chips.clear();
-    g.setFont (Theme::ui (10.5f, true));
+    g.setFont (Theme::font (10.0f, 600));
     for (auto& m : view.session.tempoMarks())
     {
-        auto x = (int) view.beatToX (m.beat);
-        auto text = juce::String (m.bpm, m.bpm == std::floor (m.bpm) ? 0 : 2) + " BPM - " + juce::String (m.num) + "/" + juce::String (m.den);
-        auto tw = (int) juce::GlyphArrangement::getStringWidth (g.getCurrentFont(), text) + 12;
-        juce::Rectangle<int> chip (x, barsBottom + 3, tw, h - barsBottom - 6);
+        auto x = juce::roundToInt (view.beatToX (m.beat));
+        auto text = juce::String (m.bpm, m.bpm == std::floor (m.bpm) ? 0 : 2) + " BPM " + juce::String::fromUTF8 ("\xc2\xb7") + " "
+                  + juce::String (m.num) + "/" + juce::String (m.den);
+        auto tw = juce::jmin (130, juce::GlyphArrangement::getStringWidthInt (g.getCurrentFont(), text) + 11 + 2);
+        juce::Rectangle<int> chip (x, barsBottom + 2, tw, 13);
         chips.push_back ({ m.beat, chip, m.first });
         if (chip.getRight() < 0 || chip.getX() > w) continue;
-        g.setColour (juce::Colour (0xff2c2e32));
-        g.fillRect (chip);
-        g.setColour (Theme::soft);
+        juce::Path p;
+        p.addRoundedRectangle ((float) chip.getX(), (float) chip.getY(), (float) chip.getWidth(), (float) chip.getHeight(), 3.0f, 3.0f, false, true, false, true);
+        g.setColour (chip.contains (getMouseXYRelative()) ? juce::Colour (0xff3a3d42) : juce::Colour (0xff2e3034));
+        g.fillPath (p);
+        g.setColour (juce::Colour (0xffc9ccd1));
         g.fillRect (chip.getX(), chip.getY(), 2, chip.getHeight());
-        g.setColour (Theme::text);
-        g.drawText (text, chip.withTrimmedLeft (6), juce::Justification::centredLeft, false);
+        g.setColour (Theme::soft);
+        g.drawText (text, chip.withTrimmedLeft (7).withTrimmedRight (4), juce::Justification::centredLeft, true);
     }
-    g.setColour (juce::Colour (0xff4a4d52));
+    g.setColour (Theme::rulerLine);
     g.fillRect (0, h - 1, w, 1);
 }
 
 void Ruler::tempoClick (const juce::MouseEvent& e)
 {
-    auto& s = view.session;
+    // markers: click to change, right-click for a menu; right-click the empty row to add a change at that bar
+    juce::Component::SafePointer<Ruler> safe (this);
+    auto refreshAll = [safe] { if (safe != nullptr) { safe->repaint(); safe->view.changed(); } };
     for (auto& c : chips)
         if (c.area.contains (e.getPosition()))
         {
             auto beat = c.beat;
+            const bool first = c.first;
             auto area = localAreaToGlobal (c.area);
             if (e.mods.isPopupMenu())
             {
                 juce::PopupMenu m;
-                juce::Component::SafePointer<Ruler> safe (this);
-                m.addItem ("Change...", [safe, beat, area] { if (safe != nullptr) Dialogs::showTempoEditor (safe->view.session, beat, false, area, [safe] { if (safe != nullptr) { safe->repaint(); safe->view.changed(); } }); });
-                m.addItem ("Remove", ! c.first, false, [safe, beat] { if (safe == nullptr) return; safe->view.session.mark ("Remove tempo change"); safe->view.session.removeTempoMark (beat); safe->repaint(); safe->view.changed(); });
-                m.showMenuAsync ({});
+                m.addSectionHeader ("Bar " + juce::String (view.tempo().toBarsAndBeats (view.toTime (beat)).bars + 1));
+                DButton::addItem (m, 1, first ? "Edit the song start" : "Edit tempo change", Theme::Icons::edit);
+                if (! first) DButton::addItem (m, 2, "Remove tempo change", Theme::Icons::trash, true, Theme::sOn);
+                m.showMenuAsync (juce::PopupMenu::Options().withMinimumWidth (230).withTargetScreenArea ({ e.getScreenX(), e.getScreenY(), 1, 1 }),
+                                 [safe, beat, area, refreshAll] (int r)
+                                 {
+                                     if (safe == nullptr) return;
+                                     if (r == 1) Dialogs::showTempoEditor (safe->view.session, beat, false, area, refreshAll);
+                                     if (r == 2) { safe->view.session.mark ("Remove tempo change"); safe->view.session.removeTempoMark (beat); refreshAll(); }
+                                 });
             }
             else
-                Dialogs::showTempoEditor (s, beat, false, area, [this] { repaint(); view.changed(); });
+                Dialogs::showTempoEditor (view.session, beat, false, area, refreshAll);
             return;
         }
     if (e.mods.isPopupMenu())
@@ -238,9 +275,11 @@ void Ruler::tempoClick (const juce::MouseEvent& e)
         auto beat = view.barStart (juce::jmax (0.0, view.xToBeat (e.x)) + 1e-6);
         auto area = localAreaToGlobal (juce::Rectangle<int> ((int) view.beatToX (beat), barsBottom, 10, height - barsBottom));
         juce::PopupMenu m;
-        m.addItem ("Add tempo change at bar " + juce::String (view.tempo().toBarsAndBeats (view.toTime (beat)).bars + 1),
-                   [this, beat, area] { Dialogs::showTempoEditor (view.session, beat, true, area, [this] { repaint(); view.changed(); }); });
-        m.showMenuAsync ({});
+        m.addSectionHeader ("Bar " + juce::String (view.tempo().toBarsAndBeats (view.toTime (beat)).bars + 1));
+        DButton::addItem (m, 1, "Add tempo change", Theme::Icons::plus);
+        m.showMenuAsync (juce::PopupMenu::Options().withMinimumWidth (230).withTargetScreenArea ({ e.getScreenX(), e.getScreenY(), 1, 1 }),
+                         [safe, beat, area, refreshAll] (int r)
+                         { if (safe != nullptr && r == 1) Dialogs::showTempoEditor (safe->view.session, beat, true, area, refreshAll); });
     }
 }
 
@@ -255,12 +294,13 @@ void Ruler::mouseMove (const juce::MouseEvent& e)
     {
         auto lr = view.session.transport().getLoopRange();
         auto xa = view.beatToX (view.toBeat (lr.getStart())), xb = view.beatToX (view.toBeat (lr.getEnd()));
-        const bool edge = std::abs (e.x - xa) < 6 || std::abs (e.x - xb) < 6;
+        const bool edge = (e.x >= xa && e.x < xa + 9) || (e.x > xb - 9 && e.x <= xb);
         setMouseCursor (edge ? juce::MouseCursor::LeftRightResizeCursor
-                             : (e.x > xa && e.x < xb ? juce::MouseCursor::DraggingHandCursor : juce::MouseCursor::NormalCursor));
+                             : (e.x > xa && e.x < xb ? juce::MouseCursor::DraggingHandCursor : juce::MouseCursor::PointingHandCursor));
     }
     else
-        setMouseCursor (juce::MouseCursor::NormalCursor);
+        setMouseCursor (juce::MouseCursor::PointingHandCursor);
+    repaint (0, barsBottom, getWidth(), height - barsBottom);      // marker hover
 }
 
 void Ruler::mouseDown (const juce::MouseEvent& e)
@@ -279,11 +319,9 @@ void Ruler::mouseDown (const juce::MouseEvent& e)
         loopA0 = view.toBeat (lr.getStart());
         loopB0 = view.toBeat (lr.getEnd());
         auto xa = view.beatToX (loopA0), xb = view.beatToX (loopB0);
-        if (std::abs (e.x - xa) < 6)      drag = Drag::loopA;
-        else if (std::abs (e.x - xb) < 6) drag = Drag::loopB;
-        else if (e.x > xa && e.x < xb)    drag = Drag::loopMove;
-        else                              drag = Drag::loopNew;
-        return;
+        if (e.x >= xa && e.x < xa + 9)      { drag = Drag::loopA; return; }
+        if (e.x > xb - 9 && e.x <= xb)      { drag = Drag::loopB; return; }
+        if (e.x > xa && e.x < xb)           { drag = Drag::loopMove; return; }
     }
     drag = Drag::scrub;
     tc.setUserDragging (true);
@@ -329,10 +367,10 @@ void Ruler::mouseUp (const juce::MouseEvent& e)
 void Playhead::paint (juce::Graphics& g)
 {
     const float cx = getWidth() * 0.5f;
-    g.setColour (juce::Colours::white);
-    g.fillRect (cx - 0.5f, (float) Ruler::loopH, 1.0f, (float) getHeight());
+    g.setColour (view.session.transport().isRecording() ? juce::Colour (0xffff5a52) : Theme::white);
+    g.fillRect (std::floor (cx), 0.0f, 1.0f, (float) getHeight());
     juce::Path tri;
-    tri.addTriangle (cx - 5.5f, (float) Ruler::loopH, cx + 5.5f, (float) Ruler::loopH, cx, (float) Ruler::loopH + 8.0f);
+    tri.addTriangle (std::floor (cx) - 5.0f, 0.0f, std::floor (cx) + 6.0f, 0.0f, std::floor (cx) + 0.5f, 8.0f);
     g.fillPath (tri);
 }
 
@@ -378,7 +416,7 @@ juce::Rectangle<int> Lanes::clipBounds (te::Clip& c) const
     auto r = c.getEditTimeRange();
     auto x0 = view.beatToX (view.toBeat (r.getStart())), x1 = view.beatToX (view.toBeat (r.getEnd()));
     auto top = view.trackTop (idx);
-    return juce::Rectangle<int>::leftTopRightBottom ((int) std::floor (x0), top + 2, (int) std::floor (x1), top + view.heightOf (*t) - 2);
+    return juce::Rectangle<int>::leftTopRightBottom ((int) std::floor (x0), top + 3, juce::jmax ((int) std::floor (x0) + 6, (int) std::floor (x1) - 1), top + view.heightOf (*t) - 4);
 }
 
 void Lanes::rebuild()
@@ -543,7 +581,7 @@ void Lanes::layoutClips()
         if (row == nullptr) return {};
         auto r = c.getEditTimeRange();
         auto x0 = view.beatToX (view.toBeat (r.getStart())), x1 = view.beatToX (view.toBeat (r.getEnd()));
-        return juce::Rectangle<int>::leftTopRightBottom ((int) std::floor (x0), row->top + 2, (int) std::floor (x1), row->top + row->height - 2);
+        return juce::Rectangle<int>::leftTopRightBottom ((int) std::floor (x0), row->top + 3, juce::jmax ((int) std::floor (x0) + 6, (int) std::floor (x1) - 1), row->top + row->height - 4);
     };
 
     const auto vis = getLocalBounds().expanded (200, 0);
@@ -607,8 +645,30 @@ void Lanes::paint (juce::Graphics& g)
 {
     refreshLooks();
     const int w = getWidth(), h = getHeight();
-    g.fillAll (juce::Colour (0xff18191b));
 
+    // the grid (.grid / .gseg): #222428 with a line on every bar and a fainter one on every beat, all the way down
+    g.fillAll (Theme::gridBg);
+    auto clip = g.getClipBounds();
+    double b = view.barStart (juce::jmax (0.0, view.xToBeat (clip.getX())));
+    const double end = view.xToBeat (clip.getRight());
+    for (int guard = 0; b <= end && guard < 5000; ++guard)
+    {
+        auto len = view.barLength (b);
+        auto& sig = view.tempo().getTimeSigAt (te::BeatPosition::fromBeats (b));
+        const double beat = 4.0 / juce::jmax (1, sig.denominator.get());
+        if (beat * view.pxPerBeat >= 4.0)
+        {
+            g.setColour (Theme::beatLine);
+            for (double q = beat; q < len - 1e-6; q += beat)
+                g.fillRect ((int) std::floor (view.beatToX (b + q)), 0, 1, h);
+        }
+        g.setColour (Theme::barLine);
+        g.fillRect ((int) std::floor (view.beatToX (b)), 0, 1, h);
+        b += len;
+    }
+
+    // the lanes (.lane): a faint tint on every other one, blue on the selected one, a line under each;
+    // the automation lane (.alane) under a track that shows it
     auto tracks = view.session.tracks();
     int y = -view.scrollY;
     for (int i = 0; i < tracks.size(); ++i)
@@ -616,49 +676,19 @@ void Lanes::paint (juce::Graphics& g)
         auto th = view.heightOf (*tracks[i]), rh = view.rowHeight (*tracks[i]);
         if (y + rh > 0 && y < h)
         {
-            auto sel = tracks[i]->itemID == view.selectedTrack;
-            g.setColour (sel ? juce::Colour (0xff26282b) : (i % 2 ? Theme::laneAlt : Theme::lane));
-            g.fillRect (0, y, w, th);
+            if (tracks[i]->itemID == view.selectedTrack)  { g.setColour (juce::Colour (0x1a6ea5e6)); g.fillRect (0, y, w, th - 1); }
+            else if (i % 2 == 1)                          { g.setColour (juce::Colour (0x03ffffff)); g.fillRect (0, y, w, th - 1); }
+            g.setColour (Theme::laneLine);
+            g.fillRect (0, y + th - 1, w, 1);
             if (rh > th)
             {
-                g.setColour (juce::Colour (0xff1a1b1d));
-                g.fillRect (0, y + th, w, rh - th);
+                g.setColour (juce::Colour (0x2e000000));
+                g.fillRect (0, y + th, w, rh - th - 1);
+                g.setColour (Theme::laneLine);
+                g.fillRect (0, y + rh - 1, w, 1);
+                paintAuto (g, *tracks[i], { 0, y + th, w, rh - th - 1 });
             }
-            g.setColour (Theme::line);
-            g.fillRect (0, y + rh - 1, w, 1);
         }
-        y += rh;
-    }
-    const int contentBottom = juce::jmin (h, y);
-
-    // grid: bars strong, beats light, finer lines only when there is room
-    auto clip = g.getClipBounds();
-    double b = view.barStart (juce::jmax (0.0, view.xToBeat (clip.getX())));
-    const double end = view.xToBeat (clip.getRight());
-    for (int guard = 0; b <= end && guard < 5000; ++guard)
-    {
-        // whole pixels (the same rounding as the clips): sharp lines, and much cheaper than soft-edged ones
-        auto len = view.barLength (b);
-        g.setColour (juce::Colour (0xff3b3e43));
-        g.fillRect ((int) std::floor (view.beatToX (b)), 0, 1, contentBottom);
-        auto step = view.effectiveGrid (b);
-        if (step * view.pxPerBeat >= 8.0)
-            for (double q = step; q < len - 1e-6; q += step)
-            {
-                const bool beat = std::abs (q - std::round (q)) < 1e-6;
-                g.setColour (beat ? juce::Colour (0xff2c2f33) : juce::Colour (0xff25272a));
-                g.fillRect ((int) std::floor (view.beatToX (b + q)), 0, 1, contentBottom);
-            }
-        b += len;
-    }
-
-    // automation lanes: drawn after the grid so their lines sit on top
-    y = -view.scrollY;
-    for (auto* t : tracks)
-    {
-        auto th = view.heightOf (*t), rh = view.rowHeight (*t);
-        if (rh > th && y + rh > 0 && y < h)
-            paintAuto (g, *t, { 0, y + th, w, rh - th - 1 });
         y += rh;
     }
 
@@ -666,8 +696,8 @@ void Lanes::paint (juce::Graphics& g)
     {
         g.setColour (Theme::blue);
         auto idx = view.trackIndexAt (dropY);
-        if (idx >= 0) g.drawRect (0, view.trackTop (idx), w, view.heightOf (*tracks[idx]), 2);
-        else          g.fillRect (0, contentBottom, w, 2);
+        if (idx >= 0) g.drawRect (0, view.trackTop (idx), w, view.heightOf (*tracks[idx]), 1);
+        else          g.fillRect (0, juce::jmin (h, y), w, 2);
     }
 }
 
@@ -722,15 +752,14 @@ void Lanes::paintAuto (juce::Graphics& g, te::AudioTrack& t, juce::Rectangle<int
     juce::Path line;
     const int n = c.getNumPoints();
     const auto clip = g.getClipBounds().getIntersection (area);
-    if (n == 0)
     {
-        // no points yet: a dashed line at the current setting
-        const int yy = juce::roundToInt (autoY (l, l.param->getCurrentValue()));
+        // .abase: a dashed line at the setting itself (what plays without automation)
+        const int yy = juce::roundToInt (autoY (l, l.param->getCurrentExplicitValue()));      // not the curve's value while it plays
         g.setColour (juce::Colour (0xff5a6068));
         for (int x = clip.getX() - clip.getX() % 8; x < clip.getRight(); x += 8)
             g.fillRect (x, yy, 4, 1);
     }
-    else
+    if (n > 0)
     {
         // Straight stretches are drawn point to point; only curved ones are traced from the engine's own values
         // (so smooth and steps look exactly as they play). Only the points near the visible part are read.
@@ -764,8 +793,8 @@ void Lanes::paintAuto (juce::Graphics& g, te::AudioTrack& t, juce::Rectangle<int
         const float lineEnd = juce::jmax (x1, px);
 
         auto fill = line;
-        fill.lineTo (lineEnd, (float) area.getBottom());
-        fill.lineTo (juce::jmin (x0, xOf (first)), (float) area.getBottom());
+        fill.lineTo (lineEnd, (float) area.getBottom() - 6.0f);
+        fill.lineTo (juce::jmin (x0, xOf (first)), (float) area.getBottom() - 6.0f);
         fill.closeSubPath();
         g.setColour (Theme::blue.withAlpha (0.12f));
         g.fillPath (fill);
@@ -774,10 +803,10 @@ void Lanes::paintAuto (juce::Graphics& g, te::AudioTrack& t, juce::Rectangle<int
         for (int i = first; i <= last; ++i)
         {
             auto pt = juce::Rectangle<float> (7.0f, 7.0f).withCentre ({ xOf (i), yOf (i) });
-            g.setColour (Theme::lane);
+            g.setColour (juce::Colour (0xff1d1e20));
             g.fillEllipse (pt);
             g.setColour (Theme::blue);
-            g.drawEllipse (pt, 1.5f);
+            g.drawEllipse (pt.reduced (0.75f), 1.5f);
         }
     }
     g.restoreState();
@@ -790,15 +819,15 @@ void Lanes::paintOverChildren (juce::Graphics& g)
     {
         auto lr = tc.getLoopRange();
         auto x0 = (float) view.beatToX (view.toBeat (lr.getStart())), x1 = (float) view.beatToX (view.toBeat (lr.getEnd()));
-        g.setColour (Theme::loop.withAlpha (0.05f));
+        g.setColour (Theme::loop.withAlpha (0.06f));
         g.fillRect (x0, 0.0f, x1 - x0, (float) getHeight());
-        g.setColour (Theme::loop.withAlpha (0.55f));
+        g.setColour (Theme::loop.withAlpha (0.75f));
         g.fillRect (x0, 0.0f, 1.0f, (float) getHeight());
         g.fillRect (x1 - 1.0f, 0.0f, 1.0f, (float) getHeight());
     }
     if (mode == Mode::box || mode == Mode::drawClip)
     {
-        g.setColour (Theme::blue.withAlpha (0.15f));
+        g.setColour (Theme::blue.withAlpha (0.12f));
         g.fillRect (band);
         g.setColour (Theme::blue);
         g.drawRect (band, 1);
@@ -1348,8 +1377,14 @@ void ArrangeView::editChanged()
 
 void ArrangeView::valueTreePropertyChanged (juce::ValueTree& t, const juce::Identifier&)
 {
+    // a setting changed (a fader): an automation lane's dashed line sits at the setting's value
+    if (t.hasType (te::IDs::PLUGIN))
+    {
+        if (! view.autoShown.empty()) lanes.repaint();
+        return;
+    }
     // Playback writes the transport position many times a second; that must not rebuild the timeline.
-    if (t.hasType (te::IDs::TRANSPORT) || t.hasType (te::IDs::PLUGIN) || t.hasType (te::IDs::INPUTDEVICES)
+    if (t.hasType (te::IDs::TRANSPORT) || t.hasType (te::IDs::INPUTDEVICES)
         || t.hasType (te::IDs::INPUTDEVICE) || t.hasType (te::IDs::INPUTDEVICEINSTANCE) || t.hasType (te::IDs::INPUTDEVICEDESTINATION))
         return;
     lanes.noteChange (t);

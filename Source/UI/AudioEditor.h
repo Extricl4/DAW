@@ -30,19 +30,27 @@ private:
     juce::VBlankAttachment vblank;
     double headSec = -1;
 
-    juce::Label name, info;
-    juce::Slider gain;
-    juce::TextButton normalize { "Normalize" }, reverse { "Reverse" };
+    // the toolbar (.cbar): name | Vol [====] +0.0 dB  Normalize  Reverse | Fade in [..]  Fade out [..]      info
+    WellSlider gain;
+    DButton normalize { DButton::Kind::btn, "Normalize" }, reverse { DButton::Kind::btn, "Reverse" };
     juce::ComboBox fadeInShape, fadeOutShape;
-    juce::Label fadeInLabel { {}, "Fade in" }, fadeOutLabel { {}, "Fade out" };
+    juce::String nameText, infoText;
+    bool infoRed = false;
+    juce::Rectangle<int> nameArea, gainText, infoArea, fadeInLabel, fadeOutLabel;
+    std::vector<int> seps;
 
     Mode mode = Mode::none;
+    bool seeking = false;
+    void seekTo (int x);
     double grabSec = 0, startOff = 0;
     te::ClipPosition startPos;
     float peakDb = -100.0f;
     juce::String tip;
 
-    juce::Rectangle<int> body() const               { return getLocalBounds().withTrimmedTop (34 + 18).reduced (12, 8); }
+    static constexpr int barH = 36;
+    // .ed: 8 px top, 12 sides, 10 bottom; a 16 px ruler, 4 px, then the wave box (.edw)
+    juce::Rectangle<int> rulerArea() const           { return getLocalBounds().withTrimmedTop (barH + 8).withTrimmedLeft (12).withTrimmedRight (12).withHeight (16); }
+    juce::Rectangle<int> body() const               { return getLocalBounds().withTrimmedTop (barH + 8 + 16 + 4).withTrimmedLeft (12).withTrimmedRight (12).withTrimmedBottom (10); }
     double fileLen() const;
     double xToSec (int x) const;
     int secToX (double s) const;

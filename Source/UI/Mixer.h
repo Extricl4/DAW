@@ -2,34 +2,41 @@
 #include "ViewState.h"
 #include "Widgets.h"
 
+// One mixer strip (.strip, 104 px): name, pan, M S send, arm mon channels, the fader with its scale and
+// meters, and the volume readout. nullptr = the master strip.
 class MixerStrip : public juce::Component
 {
 public:
-    MixerStrip (ViewState&, te::AudioTrack*);     // nullptr = master
+    MixerStrip (ViewState&, te::AudioTrack*);
     ~MixerStrip() override;
     void contextChanged();                         // the engine rebuilt its playback state: the master meter must let go
     void paint (juce::Graphics&) override;
     void resized() override;
     void mouseDown (const juce::MouseEvent&) override;
+    void mouseUp (const juce::MouseEvent&) override;
+    void mouseDoubleClick (const juce::MouseEvent&) override;
     void refresh();
     void tick();
 
     te::AudioTrack::Ptr track;
-    std::function<void (const juce::MouseEvent&, te::AudioTrack&)> onMenu;
+    std::function<void (te::AudioTrack&)> onMenu;
 private:
     ViewState& view;
-    SquareButton mute { "M", SquareButton::Glyph::none, Theme::muteOn }, solo { "S", SquareButton::Glyph::none, Theme::soloOn },
-                 arm { {}, SquareButton::Glyph::dot, Theme::armOn }, mon { {}, SquareButton::Glyph::speaker, Theme::monOn };
-    juce::Slider fader, pan;
-    juce::OwnedArray<juce::Slider> sends;          // one knob per FX track
-    juce::Array<int> sendBuses;
-    juce::StringArray sendNames;
+    DButton mute { DButton::Kind::sq, "M", nullptr, DButton::Tone::m }, solo { DButton::Kind::sq, "S", nullptr, DButton::Tone::s },
+            send { DButton::Kind::sq, {}, Theme::Icons::send, DButton::Tone::snd },
+            arm { DButton::Kind::sq, {}, nullptr, DButton::Tone::arm }, mon { DButton::Kind::sq, {}, Theme::Icons::monitor, DButton::Tone::mon },
+            channels { DButton::Kind::sq, {}, nullptr, DButton::Tone::ch };
+    WellSlider pan { true };
+    juce::Slider fader;
+    juce::TextEditor rename;
     LevelWatcher meter;
     InputLevelWatcher input { view.session.engine.getDeviceManager() };   // armed: the meter shows the input
     te::EditPlaybackContext* masterCtx = nullptr;  // the master meter listens to the output of this
-    juce::Rectangle<int> meterArea, dbArea, nameArea;
-    void buildSends();
+    juce::Rectangle<int> nameArea, fbox, ticksArea, meterL, meterR, readout;
+    bool twoMeters = true;
+    juce::String shownName;
     te::VolumeAndPanPlugin* vol() const;
+    void commitRename();
 };
 
 class MixerPanel : public juce::Component,
@@ -44,9 +51,9 @@ public:
     void editChanged();
     void releaseEdit();                            // the project is about to close: let go of everything in it
     void resized() override;
-    void paint (juce::Graphics& g) override        { g.fillAll (Theme::panel); }
+    void paint (juce::Graphics& g) override;
     void visibilityChanged() override              { if (isVisible()) startTimerHz (30); else stopTimer(); }
-    std::function<void (const juce::MouseEvent&, te::AudioTrack&)> onMenu;
+    std::function<void (te::AudioTrack&)> onMenu;
 private:
     ViewState& view;
     juce::Viewport viewport;
@@ -65,9 +72,9 @@ private:
     void valueTreeChildOrderChanged (juce::ValueTree&, int, int) override          { triggerAsyncUpdate(); }
 };
 
-// The selected track's plugins, in order: switch on/off, open, remove, move up/down.
+// The chain (.chainw): input -> [instrument] -> plugin cards -> "Drop a plugin" -> output, for the selected
+// track or the master. Cards switch on/off, open, close and drag to a new place.
 class ChainPanel : public juce::Component,
-                   public juce::DragAndDropTarget,
                    private juce::ChangeListener,
                    private juce::ValueTree::Listener,
                    private juce::AsyncUpdater
@@ -79,35 +86,40 @@ public:
     void releaseEdit();
     void paint (juce::Graphics&) override;
     void resized() override;
-    bool isInterestedInDragSource (const SourceDetails& d) override { return d.description.toString().startsWith ("plugin:"); }
-    void itemDropped (const SourceDetails&) override;
-    std::function<void (const juce::String&, te::AudioTrack*)> onPluginDropped;
+
+    std::function<void (const juce::String& key, te::AudioTrack*, int index)> onPluginDropped;   // nullptr track = master
     std::function<void()> onAddPlugin;
+    std::function<void (te::AudioTrack&)> onChooseInstrument;
+
+    bool showsMaster() const                       { return master; }
 private:
-    struct Row : public juce::Component
-    {
-        Row (ChainPanel&, te::Plugin&);
-        void paint (juce::Graphics&) override;
-        void resized() override;
-        ChainPanel& owner;
-        te::Plugin::Ptr plugin;
-        SquareButton power { {}, SquareButton::Glyph::dot, Theme::autoOn };
-        juce::TextButton open { "Open" }, up { "Up" }, down { "Down" }, remove { "Remove" };
-    };
+    class Row;
     ViewState& view;
-    juce::OwnedArray<Row> rows;
-    juce::TextButton add { "Add plugin..." };
-    juce::Label title;
+    juce::ComboBox target;
+    DButton bypassAll { DButton::Kind::btn, "Bypass all" };
+    juce::Viewport scroller;
+    std::unique_ptr<Row> row;
     juce::ValueTree watched;
+    bool master = false;
+    te::EditItemID lastSelected;
+
+    juce::Array<te::Plugin*> effects() const;      // the cards, in order
+    void moveCard (int from, int to);              // to: the gap it was dropped in (0 = first)
     void rebuild();
-    void move (te::Plugin&, int delta);
-    void changeListenerCallback (juce::ChangeBroadcaster*) override { triggerAsyncUpdate(); }
+    void fillTarget();
+    void changeListenerCallback (juce::ChangeBroadcaster*) override;
     void handleAsyncUpdate() override              { rebuild(); }
     void valueTreePropertyChanged (juce::ValueTree& t, const juce::Identifier& id) override
     {
-        if (t.hasType (te::IDs::PLUGIN) && id == te::IDs::enabled) triggerAsyncUpdate();
+        if ((t.hasType (te::IDs::PLUGIN) && id == te::IDs::enabled) || (t.hasType (te::IDs::TRACK) && id == te::IDs::name)) triggerAsyncUpdate();
     }
     void valueTreeChildAdded (juce::ValueTree&, juce::ValueTree&) override        { triggerAsyncUpdate(); }
     void valueTreeChildRemoved (juce::ValueTree&, juce::ValueTree&, int) override  { triggerAsyncUpdate(); }
     void valueTreeChildOrderChanged (juce::ValueTree&, int, int) override          { triggerAsyncUpdate(); }
 };
+
+namespace Pops
+{
+    void sends (Session&, te::AudioTrack&, std::function<void()> changed);
+    void instruments (te::Engine&, te::AudioTrack&, te::Plugin* current, std::function<void (const juce::String& key)> pick);
+}

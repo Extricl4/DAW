@@ -59,17 +59,21 @@ public:
     juce::StringArray inputNames (TrackKind) const;
     int inputIndex (te::AudioTrack&) const;          // -1 = none
     void setInput (te::AudioTrack&, int index);
+    bool isStereoInput (te::AudioTrack&) const;      // audio tracks: is its input a stereo pair (Input 1 + 2)?
+    void setStereoInput (te::AudioTrack&, bool);     // the "ch" button: pairs (or splits) the track's input channels
     bool isArmed (te::AudioTrack&) const;
     te::InputDevice* armedInput (te::AudioTrack&) const;   // the input it records from, when armed
     void setArmed (te::AudioTrack&, bool);
     bool isMonitoring (te::AudioTrack&) const;
     void setMonitoring (te::AudioTrack&, bool);
-    void routeLiveMidiTo (te::AudioTrack*);          // the MIDI keyboard plays the selected instrument track
+    void routeLiveMidiTo (te::AudioTrack*);          // the MIDI keyboard plays the selected instrument track (Settings > MIDI)
+    void refreshLiveMidi();                          // that setting changed
 
     // ---- plugins (the track's own volume and meter plugins are hidden)
     static juce::Array<te::Plugin*> userPlugins (te::AudioTrack&);
     te::Plugin::Ptr addPlugin (te::AudioTrack&, const juce::PluginDescription&, int index = -1);
     te::Plugin::Ptr addBuiltIn (te::AudioTrack&, const juce::String& xmlType, int index = -1);
+    te::Plugin::Ptr addMasterPlugin (const juce::PluginDescription&, int index = -1);   // index among the master's plugins
     te::Plugin* instrumentOf (te::AudioTrack&) const;
 
     // ---- tempo / signature at the start of the song
@@ -118,10 +122,13 @@ public:
     bool openRecovered (const juce::File& projectFile);                 // opens the autosave copy in place of the project
 
     std::function<void()> onEditChanged;             // a different project was loaded
+    std::function<void()> onLookChanged;             // a setting that changes how things are drawn
     std::function<void()> onEditAboutToChange;       // the current project is about to be deleted: let go of it
     juce::String lastError;                          // why the last open() failed
     juce::String startupNote;                        // something to tell you once the window is up
     bool pluginsOff = false;                         // safe start: VST3 plugins aren't loaded this session
+    te::EditItemID liveMidiTrack;                    // the track the MIDI keyboard should play
+    int minutesSinceBackup = 0;
 
     // After a crash: write what's in memory to the backup file. Only touches the project data, never plugins.
     static void emergencySave() noexcept;

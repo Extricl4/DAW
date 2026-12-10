@@ -1,24 +1,51 @@
 #pragma once
 #include <JuceHeader.h>
 #include "../Core/WavePeaks.h"
+namespace te = tracktion;
 
-// Draws audio the detailed way: each channel around its own centre line, the peaks in a soft tone with the
-// average level (RMS) brighter inside, every sample as a line once zoomed in that far, and a red mark where
-// the recording clipped.
+// Draws audio the way the design does: each channel around its own centre line, one light fill, the quiet parts
+// made easier to see ("Fuller", a setting), the clip's fades applied, and red marks at the edges where it clipped.
+// Zoomed in far enough it draws the samples themselves: a line through them, a dot on each when they're far apart.
 namespace Waveform
 {
-    struct Look
+    struct Style
     {
-        juce::Colour peak, rms, centre;
-        static Look normal();
-        static Look selected();
-        Look withAlpha (float) const;
+        juce::Colour wave { 0xffc3cad3 }, mid { 0xff4c525a };
+        bool split = true;                            // stereo files: one band per channel (else both in one)
+        bool fuller = true;                           // "Fuller": quiet parts drawn bigger (Settings › General)
+        float height = 0.92f;                         // how much of each band the loudest sound fills
+        std::function<float (double fileSeconds)> gainAt;   // the clip's fades (and nothing else), 0..1
     };
+    inline bool fullerWaves = true;                   // the Settings › General › Waveforms choice
+
+    // the design's fade shapes, as the engine plays them
+    inline float fadeShape (te::AudioFadeCurve::Type t, float u)
+    {
+        u = juce::jlimit (0.0f, 1.0f, u);
+        switch (t)
+        {
+            case te::AudioFadeCurve::linear:  return u;
+            case te::AudioFadeCurve::convex:  return std::sin (u * juce::MathConstants<float>::halfPi);
+            case te::AudioFadeCurve::concave: return 1.0f - std::cos (u * juce::MathConstants<float>::halfPi);
+            case te::AudioFadeCurve::sCurve:  return 0.5f - 0.5f * std::cos (u * juce::MathConstants<float>::pi);
+            default:                          return u;
+        }
+    }
+    inline float fadeGain (te::WaveAudioClip& w, double secIntoClip)
+    {
+        const double len = w.getPosition().getLength().inSeconds();
+        const double fi = juce::jmin (w.getFadeIn().inSeconds(), len), fo = juce::jmin (w.getFadeOut().inSeconds(), len - fi);
+        float gn = 1.0f;
+        if (fi > 0 && secIntoClip < fi)        gn *= fadeShape (w.getFadeInType(), (float) (secIntoClip / fi));
+        if (fo > 0 && secIntoClip > len - fo)  gn *= fadeShape (w.getFadeOutType(), (float) ((len - secIntoClip) / fo));
+        return gn;
+    }
+
 
     // `area` shows the file from `start` for `length` seconds. Only the part inside the graphics' clip is drawn.
     // Returns false (and draws nothing) while the file's peaks are still being worked out.
     bool draw (juce::Graphics&, juce::Rectangle<int> area, WavePeaks&, const juce::File&,
-               double start, double length, float gain, const Look&);
+               double start, double length, float gain, const Style&);
 
     // Hits (seconds into the file) as thin dotted lines from top to bottom of `area`.
     void drawHits (juce::Graphics&, juce::Rectangle<int> area, const std::vector<double>& hits,

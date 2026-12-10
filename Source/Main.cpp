@@ -13,8 +13,8 @@ namespace
 {
     juce::File crashLogFile, runningFlag;
 
-    // If MyDAW crashes: a short report of where, then the project as it is in memory goes to its backup
-    // file, which is offered the next time MyDAW starts.
+    // If the app crashes: a short report of where, then the project as it is in memory goes to its backup
+    // file, which is offered the next time it starts.
     void onCrash (void*)
     {
         static std::atomic<bool> once { false };
@@ -35,6 +35,7 @@ public:
         : juce::DocumentWindow (APP_NAME, Theme::bg, juce::DocumentWindow::allButtons), props (p)
     {
         setUsingNativeTitleBar (true);
+        setIcon (Theme::appIcon());                // the Obsidian gem
         auto* mc = new MainComponent (s, p);
         mc->setTitle = [this] (const juce::String& t) { if (getName() != t) setName (t); };
         setContentOwned (mc, false);
@@ -105,6 +106,18 @@ public:
         if (te::PluginManager::startChildProcessPluginScan (commandLine))
             return;                                                // this copy of the app was started only to scan plugins
 
+        // The app used to be called "MyDAW": its settings (audio interface, scanned plugins, recent projects) come along.
+        {
+            auto appData = juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory);
+           #if JUCE_MAC
+            appData = appData.getChildFile ("Application Support");
+           #endif
+            auto oldDir = appData.getChildFile ("MyDAW"), newDir = appData.getChildFile (APP_NAME);
+            if (oldDir.isDirectory() && ! newDir.exists() && oldDir.copyDirectoryTo (newDir))
+                for (auto& f : newDir.findChildFiles (juce::File::findFiles, false, "MyDAW*"))
+                    f.moveFileTo (newDir.getChildFile (juce::String (APP_NAME) + f.getFileName().fromFirstOccurrenceOf ("MyDAW", false, false)));
+        }
+
         juce::PropertiesFile::Options o;
         o.applicationName = APP_NAME;
         o.filenameSuffix = "settings";
@@ -170,9 +183,10 @@ public:
         }
         else
         {
-            // Safe start: last time MyDAW closed while opening this project (a plugin, most likely).
+            // Safe start: last time the app closed while opening this project (a plugin, most likely).
             bool openIt = toOpen.existsAsFile();
-            if (openIt && runningFlag.existsAsFile() && juce::File (runningFlag.loadFileAsString().trim()) == toOpen)
+            if (openIt && props->getBoolValue ("safeStart", true)          // Settings > Plugins: "Keep the project safe if a plugin crashes"
+                && runningFlag.existsAsFile() && juce::File (runningFlag.loadFileAsString().trim()) == toOpen)
             {
                 auto r = juce::AlertWindow::showYesNoCancelBox (juce::MessageBoxIconType::WarningIcon, APP_NAME + juce::String (" didn't start properly last time"),
                             "It closed while opening \"" + toOpen.getFileNameWithoutExtension() + "\". A plugin in that project is the most likely cause.\n\n"
@@ -239,6 +253,11 @@ public:
 
     void systemRequestedQuit() override
     {
+        if (AppUIBehaviour::rendering)
+        {
+            juce::Timer::callAfterDelay (250, [] { if (auto* app = juce::JUCEApplication::getInstance()) app->systemRequestedQuit(); });
+            return;
+        }
         if (window != nullptr && window->main != nullptr)
             window->main->whenSafeToDiscard ([] { quit(); });
         else

@@ -51,12 +51,13 @@ private:
     PianoRoll roll { view };
     AudioEditor editor { view };
 
-    bool showBrowser = true, showBottom = true, askingToDiscard = false, wasRecording = false;
+    bool showBrowser = true, showBottom = true, showTracks = true, askingToDiscard = false, wasRecording = false;
     int dropoutsAtRecordStart = -1;
     int bottomTab = 0, bottomH = 300, splitStart = 0;
     juce::Rectangle<int> splitter;
-    juce::Component::SafePointer<juce::DialogWindow> settingsWindow;
     std::unique_ptr<juce::DocumentWindow> rollWindow;     // the piano roll when it is popped out
+    std::unique_ptr<juce::Component> rollAway;            // what the panel shows meanwhile
+    std::set<te::EditItemID> clipsBeforeTake;
 
     void editChanged();
     void releaseEdit();                           // before the old project is deleted: every panel lets go of it
@@ -73,7 +74,7 @@ private:
     // actions
     void togglePlay();
     void toggleRecord();
-    void addPluginByKey (const juce::String& key, te::AudioTrack* target);
+    void addPluginByKey (const juce::String& key, te::AudioTrack* target, int index = -1, bool toMaster = false);
     void deleteSelectedClips();
     void duplicateSelectedClips();
     void copyClips (bool cut);
@@ -87,7 +88,7 @@ private:
     te::AudioTrack* newTrack (TrackKind);
     void fileMenu();
     void openSettings (int tab = 0);
-    void deviceMenu();                            // the bottom bar's device readout was clicked
+    void addTrackMenu();
     void retryAudioDevice();
     void showAudioProblem();
     void openProject();

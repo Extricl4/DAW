@@ -1,3 +1,4 @@
+#include <thread>
 // --stress[=steps] [--seed=N]: thousands of random edits with the whole UI live and a fake audio device
 // running the engine on its own thread, the way a real interface would. Built for finding crashes
 // (run it in a build made with -DMYDAW_ASAN=ON). Prints what it did and quits.
@@ -137,6 +138,9 @@ private:
 
     void timerCallback() override
     {
+        // a render is running (exporting from the dialog): the app is waiting for it, and so does the test
+        if (AppUIBehaviour::rendering)
+            return;
         // a dialog or progress window is up: you couldn't touch the project either
         if (juce::ModalComponentManager::getInstance()->getNumModalComponents() > 0)
         {
@@ -211,11 +215,11 @@ private:
         auto dir = juce::File::getSpecialLocation (juce::File::tempDirectory);
         for (auto [img, name] : { std::pair { shown, "shown" }, std::pair { fresh, "fresh" } })
         {
-            juce::FileOutputStream out (dir.getChildFile ("MyDAW-stale-" + juce::String (stalePictures) + "-" + name + ".png"));
+            juce::FileOutputStream out (dir.getChildFile ("ObsidianDAW-stale-" + juce::String (stalePictures) + "-" + name + ".png"));
             out.setPosition (0); out.truncate();
             juce::PNGImageFormat().writeImageToStream (img, out);
         }
-        std::cout << "STALE CLIP PICTURE after step " << done << ": " << differing << " pixels differ (saved MyDAW-stale-"
+        std::cout << "STALE CLIP PICTURE after step " << done << ": " << differing << " pixels differ (saved ObsidianDAW-stale-"
                   << stalePictures << "-*.png in the temp folder)" << std::endl;
     }
     int stalePictures = 0;
@@ -235,6 +239,17 @@ private:
         juce::JUCEApplication::getInstance()->setApplicationReturnValue (stalePictures > 0 ? 1 : 0);
         juce::MessageManager::callAsync ([this] { delete this; });     // before the app (and the engine) close
         juce::JUCEApplication::quit();
+       #if JUCE_LINUX
+        // JUCE's Linux message loop can miss a quit that arrives while a nested loop has just run (it then waits
+        // for an event that never comes). Only a test run ends this way, so it ends itself if that happens.
+        const int code = stalePictures > 0 ? 1 : 0;
+        std::thread ([code]
+        {
+            std::this_thread::sleep_for (std::chrono::seconds (20));
+            std::cout << "STRESS: the app didn't close by itself after the run (a Linux message-loop quirk); ending it" << std::endl;
+            std::_Exit (code);
+        }).detach();
+       #endif
     }
 
     void step()

@@ -29,7 +29,12 @@ struct ViewState : public juce::ChangeBroadcaster
     std::map<te::EditItemID, juce::String> autoParam;  // which setting each lane shows (parameter ID)
     static constexpr int autoH = 56;
 
-    static constexpr int minHeight = 28, maxHeight = 320;
+    static constexpr int minHeight = 34, maxHeight = 160;
+
+    // the grid sizes in the top bar (the design's list), in beats
+    static juce::StringArray gridNames()          { return { "Bar", "1/4", "1/8", "1/16", "1/32", "1/8 T", "1/16 T" }; }
+    static double gridValue (int i)               { const double v[] = { 0.0, 1.0, 0.5, 0.25, 0.125, 1.0 / 3.0, 1.0 / 6.0 }; return v[juce::jlimit (0, 6, i)]; }
+    static int gridIndex (double g)               { for (int i = 0; i < 7; ++i) if (std::abs (gridValue (i) - g) < 1e-9) return i; return 3; }
     static constexpr double minZoom = 1.5, maxZoom = 200000.0;   // in: down to single samples
 
     void changed()                      { sendChangeMessage(); }

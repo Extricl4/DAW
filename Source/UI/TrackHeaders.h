@@ -2,44 +2,45 @@
 #include "ViewState.h"
 #include "Widgets.h"
 
+// One row of the track list (.trow), and its automation row under it (.arow) when shown.
 class TrackHeader : public juce::Component
 {
 public:
     TrackHeader (ViewState&, te::AudioTrack&);
     void paint (juce::Graphics&) override;
     void resized() override;
-    void mouseMove (const juce::MouseEvent&) override;
     void mouseDown (const juce::MouseEvent&) override;
-    void mouseDrag (const juce::MouseEvent&) override;
-    void mouseUp (const juce::MouseEvent&) override;
     void refresh (int number);
-    bool tickMeter();
+    void tick();                                  // faders and the automation value follow playback
+    void startRename();
 
     te::AudioTrack::Ptr track;
     std::function<void (const juce::MouseEvent&, te::AudioTrack&)> onMenu;
-    std::function<void (te::AudioTrack&)> onInstrumentClick;
+    std::function<void (te::AudioTrack&, float db, juce::Point<int> where)> onVolumeTip;   // dragging the volume: the dB bubble
+    std::function<void()> onVolumeTipEnd;
 
 private:
     ViewState& view;
-    int number = 1, resizeFrom = -1;
-    SquareButton mute { "M", SquareButton::Glyph::none, Theme::muteOn }, solo { "S", SquareButton::Glyph::none, Theme::soloOn },
-                 arm { {}, SquareButton::Glyph::dot, Theme::armOn }, mon { {}, SquareButton::Glyph::speaker, Theme::monOn },
-                 autoBtn { {}, SquareButton::Glyph::curve, Theme::autoOn };
+    int number = 1;
+    DButton mute { DButton::Kind::sq, "M", nullptr, DButton::Tone::m }, solo { DButton::Kind::sq, "S", nullptr, DButton::Tone::s },
+            autoBtn { DButton::Kind::sq, {}, Theme::Icons::autoLine, DButton::Tone::au },
+            arm { DButton::Kind::sq, {}, nullptr, DButton::Tone::arm }, mon { DButton::Kind::sq, {}, Theme::Icons::monitor, DButton::Tone::mon },
+            channels { DButton::Kind::sq, {}, nullptr, DButton::Tone::ch };
     juce::Label name;
-    juce::TextButton instrument;
+    WellSlider vol, pan { true };
+    // automation row
     juce::ComboBox autoParam;
-    juce::TextButton autoShape;                     // Straight / Smooth / Steps for this lane
-    juce::Label autoValue;
+    DButton autoRead { DButton::Kind::sq, "R", nullptr, DButton::Tone::au }, autoShape { DButton::Kind::sq };
+    juce::String autoValue;
     juce::ReferenceCountedArray<te::AutomatableParameter> params;     // held, so a removed send can't leave a dangling entry
     float shownVol = -1000.0f, shownPan = -1000.0f;
-    juce::Slider vol, pan;
-    LevelWatcher meter;
-    InputLevelWatcher input { view.session.engine.getDeviceManager() };    // when armed, the meter shows the input
-    juce::Rectangle<int> meterArea;
+
     bool compact() const        { return view.heightOf (*track) < 56; }
+    juce::Rectangle<int> row (int which) const;
+    juce::Rectangle<int> nameArea;
 };
 
-// The column of track headers, kept level with the lanes.
+// The track list (.side): a 40 px cap level with the ruler, the rows, and empty space below (right-click: add a track).
 class TrackHeaders : public juce::Component,
                      public juce::DragAndDropTarget,
                      private juce::ChangeListener,
@@ -53,6 +54,7 @@ public:
     void editChanged();
     void releaseEdit();
     void paint (juce::Graphics&) override;
+    void paintOverChildren (juce::Graphics&) override;
     void resized() override                     { layout(); }
     void mouseDown (const juce::MouseEvent&) override;
     void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
@@ -60,17 +62,17 @@ public:
     bool isInterestedInDragSource (const SourceDetails& d) override { return d.description.toString().startsWith ("plugin:"); }
     void itemDropped (const SourceDetails&) override;
 
+    static constexpr int capH = 40;
     juce::Component* lanes = nullptr;                                    // used as the anchor for wheel zoom
     std::function<void (const juce::MouseEvent&, te::AudioTrack*)> onMenu;   // nullptr = empty area
-    std::function<void (te::AudioTrack&)> onInstrumentClick;
     std::function<void (const juce::String&, te::AudioTrack*)> onPluginDropped;
-    std::function<void()> onAddTrack;
+    void renameTrack (te::AudioTrack&);
 
 private:
     ViewState& view;
     juce::OwnedArray<TrackHeader> headers;
-    SquareButton add { {}, SquareButton::Glyph::plus };
     juce::ValueTree watched;
+    struct Tip { bool on = false; juce::Point<int> at; juce::String text; } tip;     // the volume bubble
 
     void rebuild();
     void layout();
@@ -82,3 +84,4 @@ private:
     void valueTreeChildRemoved (juce::ValueTree&, juce::ValueTree&, int) override  { triggerAsyncUpdate(); }
     void valueTreeChildOrderChanged (juce::ValueTree&, int, int) override          { triggerAsyncUpdate(); }
 };
+
