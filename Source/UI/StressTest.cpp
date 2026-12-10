@@ -4,6 +4,7 @@
 // (run it in a build made with -DMYDAW_ASAN=ON). Prints what it did and quits.
 
 #include "MainComponent.h"
+#include "../Core/MonoPlugin.h"
 #include "../Core/HitFinder.h"
 #include "../Core/WavePeaks.h"
 #include "PluginWindows.h"
@@ -164,6 +165,7 @@ private:
         modalTicks = 0;
         for (int i = 0; i < 3 && done < steps; ++i, ++done)
             step();
+        checkMono();
 
         if (done % 5 == 0 && done % 25 != 0)
             checkClipPictures();
@@ -224,6 +226,24 @@ private:
     }
     int stalePictures = 0;
 
+    // every audio / instrument track: mono exactly when its hidden mono plugin is there (also after undo / redo)
+    int monoMismatches = 0;
+    void checkMono()
+    {
+        for (auto* t : tracks())
+        {
+            if (Session::kindOf (*t) == TrackKind::fx) continue;
+            int monos = 0;
+            for (auto* p : t->pluginList.getPlugins()) if (dynamic_cast<MonoPlugin*> (p)) ++monos;
+            if (monos != (session.isStereo (*t) ? 0 : 1))
+            {
+                if (++monoMismatches <= 5)
+                    std::cout << "MONO MISMATCH after step " << done << " on " << t->getName() << ": stereo " << (int) session.isStereo (*t)
+                              << ", mono plugins " << monos << std::endl;
+            }
+        }
+    }
+
     void finish()
     {
         stopTimer();
@@ -234,15 +254,16 @@ private:
                   << (long long) audio->blocks.load() << "\n";
         for (auto& [k, v] : counts) std::cout << "  " << k << ": " << v << "\n";
         if (stalePictures > 0) std::cout << "FAILED: " << stalePictures << " times a clip showed an out-of-date picture\n";
+        if (monoMismatches > 0) std::cout << "FAILED: " << monoMismatches << " times a track's mono setting and its mono plugin disagreed\n";
         std::cout << std::flush;
         audio.reset();
-        juce::JUCEApplication::getInstance()->setApplicationReturnValue (stalePictures > 0 ? 1 : 0);
+        juce::JUCEApplication::getInstance()->setApplicationReturnValue (stalePictures + monoMismatches > 0 ? 1 : 0);
         juce::MessageManager::callAsync ([this] { delete this; });     // before the app (and the engine) close
         juce::JUCEApplication::quit();
        #if JUCE_LINUX
         // JUCE's Linux message loop can miss a quit that arrives while a nested loop has just run (it then waits
         // for an event that never comes). Only a test run ends this way, so it ends itself if that happens.
-        const int code = stalePictures > 0 ? 1 : 0;
+        const int code = stalePictures + monoMismatches > 0 ? 1 : 0;
         std::thread ([code]
         {
             std::this_thread::sleep_for (std::chrono::seconds (20));

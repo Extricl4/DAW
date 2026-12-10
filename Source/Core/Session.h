@@ -13,7 +13,8 @@ enum class TrackKind { audio, instrument, fx };
 class Session : public juce::ChangeBroadcaster,
                 private juce::Timer,
                 private juce::ChangeListener,
-                private juce::AsyncUpdater
+                private juce::AsyncUpdater,
+                private juce::ValueTree::Listener
 {
 public:
     Session (te::Engine&, juce::PropertiesFile& appSettings);
@@ -64,7 +65,7 @@ public:
     // mono / stereo (the channels button on audio and instrument tracks). Mono: the sound is summed to one channel
     // (an audio track also records from one input); stereo: left as it is (an audio track records from a pair).
     bool isStereo (te::AudioTrack&) const;
-    void setStereo (te::AudioTrack&, bool);
+    void setStereo (te::AudioTrack&, bool, bool ownUndoStep = true);
     bool isStereoInput (te::AudioTrack& t) const    { return isStereo (t); }
     void setStereoInput (te::AudioTrack& t, bool b) { setStereo (t, b); }
     // an audio track's input, as the interface's channels: "Input 1"... (mono) or "Input 1 + 2"... (stereo)
@@ -155,6 +156,7 @@ private:
     te::InputDeviceInstance* instanceOn (te::AudioTrack&) const;
     bool applyingInputs = false;
     void applyMonoPlugin (te::AudioTrack&);
+    void valueTreePropertyChanged (juce::ValueTree&, const juce::Identifier&) override;   // undo of mono / stereo or an input
     int numInputChannels() const;
     juce::String channelName (int) const;
     int inputChannelOf (te::AudioTrack&) const;

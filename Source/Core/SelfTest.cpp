@@ -84,8 +84,13 @@ int runSelfTest (te::Engine& engine, juce::PropertiesFile& props)
             s.setStereo (*inst, false);
             const bool instMono = ! s.isStereo (*inst) && monoOn (*inst);
             auto& pl = inst->pluginList;
-            check (instMono && pl.indexOf (inst->getVolumePlugin()) > 0 && dynamic_cast<MonoPlugin*> (pl[pl.indexOf (inst->getVolumePlugin()) - 1]) != nullptr,
-                   "an instrument track switches to mono (before its volume and pan)");
+            int monoAt = -1;
+            for (int i = 0; i < pl.size(); ++i) if (dynamic_cast<MonoPlugin*> (pl[i])) monoAt = i;
+            check (instMono && monoAt >= 0 && monoAt < pl.indexOf (inst->getVolumePlugin()), "an instrument track switches to mono (before its volume and pan)");
+            s.undo();
+            check (s.isStereo (*inst) && ! monoOn (*inst), "undo puts it back to stereo");
+            s.redo();
+            check (! s.isStereo (*inst) && monoOn (*inst), "redo makes it mono again");
             s.setStereo (*inst, true);
             s.setStereo (*audio, true);
             check (s.isStereo (*inst) && ! monoOn (*inst) && s.isStereo (*audio) && ! monoOn (*audio), "and back to stereo");

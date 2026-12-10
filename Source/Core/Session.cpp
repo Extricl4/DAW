@@ -44,6 +44,8 @@ void Session::closeEdit()
     if (editPtr == nullptr)
         return;
     if (onEditAboutToChange) onEditAboutToChange();       // the UI lets go of clips, tracks and plugins first
+    editPtr->state.removeListener (this);
+    cancelPendingUpdate();
     transport().stop (false, true);
     auto temp = editPtr->getTempDirectory (false);         // the engine's scratch files for this project
     editPtr.reset();                                       // plugin windows of the old project close with it
@@ -97,6 +99,7 @@ void Session::adopt (std::unique_ptr<te::Edit> newEdit, const juce::File& f)
     editPtr->setCountInMode ((te::Edit::CountIn) settings.getIntValue ("countIn", 0));
     editPtr->getAutomationRecordManager().setReadingAutomation (true);
     editPtr->getTransport().ensureContextAllocated();
+    editPtr->state.addListener (this);
     for (auto* t : tracks())
     {
         // projects from before the mono/stereo switch: an audio track holding stereo files stays stereo
@@ -111,6 +114,7 @@ void Session::adopt (std::unique_ptr<te::Edit> newEdit, const juce::File& f)
         applyMonoPlugin (*t);
     }
     applyInputs();
+    editPtr->getUndoManager().clearUndoHistory();        // nothing to undo in a project that just opened
 
     auto recent = juce::StringArray::fromLines (settings.getValue ("recent"));
     recent.removeString (f.getFullPathName());
@@ -389,7 +393,7 @@ te::Clip* Session::importFile (const juce::File& f, te::AudioTrack& track, te::T
     auto clip = track.insertWaveClip (f.getFileNameWithoutExtension(), src, { { at, at + len }, {} }, false);
     // a stereo file on a mono track would be squashed to mono: the track becomes stereo
     if (clip != nullptr && af.getNumChannels() > 1 && kindOf (track) == TrackKind::audio && ! isStereo (track))
-        setStereo (track, true);
+        setStereo (track, true, false);         // part of the import's undo step
     return clip.get();
 }
 
@@ -501,21 +505,27 @@ void Session::applyMonoPlugin (te::AudioTrack& t)
     const bool want = ! isStereo (t) && kindOf (t) != TrackKind::fx;
     if (want && mono == nullptr)
     {
+        // first in the chain (after the instrument): the effects get one channel in, and a stereo effect
+        // (a reverb, a delay) can still spread it out
         if (auto p = editPtr->getPluginCache().createNewPlugin (MonoPlugin::xmlTypeName, {}))
         {
-            auto at = t.pluginList.indexOf (t.getVolumePlugin());
-            t.pluginList.insertPlugin (p, at < 0 ? t.pluginList.size() : at, nullptr);
+            auto* inst = instrumentOf (t);
+            const int at = inst != nullptr ? t.pluginList.indexOf (inst) + 1 : 0;
+            t.pluginList.insertPlugin (p, juce::jmax (0, at), nullptr);
         }
     }
     else if (! want && mono != nullptr)
         mono->deleteFromParent();
 }
 
-void Session::setStereo (te::AudioTrack& t, bool stereo)
+void Session::setStereo (te::AudioTrack& t, bool stereo, bool ownUndoStep)
 {
-    if (kindOf (t) == TrackKind::fx)
+    if (kindOf (t) == TrackKind::fx || isStereo (t) == stereo)
         return;
-    t.state.setProperty (stereoProp, stereo, nullptr);
+    // one undo step: the setting and the hidden mono plugin go back together
+    if (ownUndoStep)
+        editPtr->getUndoManager().beginNewTransaction ("Mono / stereo");
+    t.state.setProperty (stereoProp, stereo, &editPtr->getUndoManager());
     if (stereo && t.state.hasProperty (inputProp) && (int) t.state.getProperty (inputProp) >= 0)
         t.state.setProperty (inputProp, (int) t.state.getProperty (inputProp) & ~1, nullptr);   // pairs start on an odd input (1 + 2, 3 + 4)
     applyMonoPlugin (t);
@@ -662,6 +672,13 @@ void Session::applyInputs()
         if (d.getMonitorMode() != mode)
             d.setMonitorMode (mode);
     }
+}
+
+void Session::valueTreePropertyChanged (juce::ValueTree& v, const juce::Identifier& id)
+{
+    // undo / redo of mono / stereo or an input: put the tracks back on their inputs
+    if ((id == stereoProp || id == inputProp || id == monitorProp) && v.hasType (te::IDs::TRACK) && ! applyingInputs)
+        triggerAsyncUpdate();
 }
 
 void Session::changeListenerCallback (juce::ChangeBroadcaster*)
