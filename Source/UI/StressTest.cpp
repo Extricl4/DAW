@@ -217,6 +217,13 @@ private:
                 if (++modalTicks == 30 && rng.nextInt (3) == 0) { task->closeButtonPressed(); counts["cancelled a render"]++; }
                 return;
             }
+            if (auto* sw = dynamic_cast<StartWindow*> (top); sw != nullptr && ++modalTicks > 20)
+            {
+                sw->closeButtonPressed();                       // the start window: closed like a user would
+                counts["closed the start window"]++;
+                modalTicks = 0;
+                return;
+            }
             if (++modalTicks > 120)      // close it like a user would
                 if (auto* m = top)
                 {
@@ -231,6 +238,7 @@ private:
         for (int i = 0; i < 3 && done < steps; ++i, ++done)
             step();
         checkMono();
+        checkSongEnd();
 
         if (done % 5 == 0 && done % 25 != 0)
             checkClipPictures();
@@ -292,7 +300,19 @@ private:
     int stalePictures = 0;
 
     // every audio / instrument track: mono exactly when its hidden mono plugin is there (also after undo / redo)
-    int monoMismatches = 0;
+    int monoMismatches = 0, pastEnd = 0;
+    // the song ends after bar 300: stopped, the playhead is never past it (playing, only for a moment); nor the view
+    void checkSongEnd()
+    {
+        auto& v = mc.view;
+        const auto at = session.transport().getPosition(), end = v.endTime();
+        const bool moving = session.transport().isPlaying() || session.transport().isRecording();
+        if ((! moving && at > end + te::TimeDuration::fromSeconds (1.0e-6)) || at > end + te::TimeDuration::fromSeconds (1.0)
+            || v.scrollBeats > v.maxScroll() + 1.0e-6)
+            if (++pastEnd <= 5)
+                std::cout << "PAST THE END after step " << done << ": playhead " << at.inSeconds() << " s (end " << end.inSeconds()
+                          << " s), scroll " << v.scrollBeats << " (max " << v.maxScroll() << ")" << std::endl;
+    }
     void checkMono()
     {
         for (auto* t : tracks())
@@ -320,16 +340,17 @@ private:
         for (auto& [k, v] : counts) std::cout << "  " << k << ": " << v << "\n";
         if (stalePictures > 0) std::cout << "FAILED: " << stalePictures << " times a clip showed an out-of-date picture\n";
         if (monoMismatches > 0) std::cout << "FAILED: " << monoMismatches << " times a track's mono setting and its mono plugin disagreed\n";
+        if (pastEnd > 0) std::cout << "FAILED: " << pastEnd << " times the playhead or the view was past the song's end\n";
         if (guideFailed) std::cout << "FAILED: notes played in the piano roll made no sound\n";
         std::cout << std::flush;
         audio.reset();
-        juce::JUCEApplication::getInstance()->setApplicationReturnValue (stalePictures + monoMismatches + (guideFailed ? 1 : 0) > 0 ? 1 : 0);
+        juce::JUCEApplication::getInstance()->setApplicationReturnValue (stalePictures + monoMismatches + pastEnd + (guideFailed ? 1 : 0) > 0 ? 1 : 0);
         juce::MessageManager::callAsync ([this] { delete this; });     // before the app (and the engine) close
         juce::JUCEApplication::quit();
        #if JUCE_LINUX
         // JUCE's Linux message loop can miss a quit that arrives while a nested loop has just run (it then waits
         // for an event that never comes). Only a test run ends this way, so it ends itself if that happens.
-        const int code = stalePictures + monoMismatches + (guideFailed ? 1 : 0) > 0 ? 1 : 0;
+        const int code = stalePictures + monoMismatches + pastEnd + (guideFailed ? 1 : 0) > 0 ? 1 : 0;
         std::thread ([code]
         {
             std::this_thread::sleep_for (std::chrono::seconds (20));
@@ -583,6 +604,7 @@ private:
                 juce::KeyPress ('d', juce::ModifierKeys::commandModifier, 0), juce::KeyPress ('a', juce::ModifierKeys::commandModifier, 0),
                 juce::KeyPress ('c', juce::ModifierKeys::commandModifier, 0), juce::KeyPress ('x', juce::ModifierKeys::commandModifier, 0),
                 juce::KeyPress ('v', juce::ModifierKeys::commandModifier, 0), juce::KeyPress ('t', juce::ModifierKeys::commandModifier, 0),
+                juce::KeyPress (juce::KeyPress::numberPad0), juce::KeyPress (juce::KeyPress::numberPad0), juce::KeyPress (juce::KeyPress::insertKey),
             };
             mc.keyPressed (keys[rng.nextInt ((int) std::size (keys))]);
         }
@@ -614,8 +636,29 @@ private:
                 juce::KeyPress (juce::KeyPress::upKey, juce::ModifierKeys::shiftModifier, 0),
                 juce::KeyPress (juce::KeyPress::leftKey, juce::ModifierKeys::shiftModifier, 0),
                 juce::KeyPress ('a', juce::ModifierKeys::commandModifier, 0), juce::KeyPress ('z', juce::ModifierKeys::commandModifier, 0),
+                juce::KeyPress ('1'), juce::KeyPress ('2'), juce::KeyPress ('3'), juce::KeyPress ('4'), juce::KeyPress (juce::KeyPress::numberPad0),
             };
             mc.roll.keyPressed (keys[rng.nextInt ((int) std::size (keys))]);
+        }
+        else if (rng.nextBool())
+        {
+            // tonight's additions: renaming, track heights, the song's end, the start window
+            what = "rename / height / song end / start window";
+            auto list = tracks();
+            switch (rng.nextInt (5))
+            {
+                case 0: if (auto* t = list[rng.nextInt (juce::jmax (1, list.size()))]) s.renameTrack (*t, rng.nextBool() ? "Lead" : "Rhythm " + juce::String (rng.nextInt (9))); break;
+                case 1: if (auto* t = list[rng.nextInt (juce::jmax (1, list.size()))]) mc.view.setHeight (*t, 20 + rng.nextInt (180)); break;
+                case 2:
+                {
+                    // near the end of bar 300, then play: it must stop there by itself
+                    s.setPlayhead (mc.view.toTime (mc.view.endBeat() - rng.nextDouble() * 2.0));
+                    if (! s.transport().isPlaying()) mc.togglePlay();
+                    break;
+                }
+                case 3: mc.view.scrollBeats = rng.nextDouble() * 2000.0; mc.view.changed(); break;
+                default: mc.showStartWindow(); break;
+            }
         }
         else
         {

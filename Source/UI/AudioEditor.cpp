@@ -370,7 +370,7 @@ void AudioEditor::seekTo (int x)
     if (clip == nullptr) return;
     auto pos = clip->getPosition();
     auto t = pos.getStart() - pos.getOffset() + te::TimeDuration::fromSeconds (juce::jlimit (0.0, fileLen(), xToSec (x)));
-    view.session.transport().setPosition (juce::jmax (te::TimePosition(), t));
+    view.session.setPlayhead (juce::jmax (te::TimePosition(), t));
 }
 
 void AudioEditor::mouseDrag (const juce::MouseEvent& e)

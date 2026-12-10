@@ -813,8 +813,7 @@ void PianoRoll::mouseDrag (const juce::MouseEvent& e)
 void PianoRoll::seekTo (int x)
 {
     if (clip == nullptr) return;
-    auto& tc = view.session.transport();
-    tc.setPosition (view.clampedTime (contentStart() + juce::jmax (0.0, xToBeat (x))));
+    view.session.setPlayhead (view.clampedTime (contentStart() + juce::jmax (0.0, xToBeat (x))));
 }
 
 void PianoRoll::mouseUp (const juce::MouseEvent&)

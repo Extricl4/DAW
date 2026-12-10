@@ -5,6 +5,7 @@
 #include "Headroom.h"
 #include "HitFinder.h"
 #include "WavePeaks.h"
+#include "AudioSetup.h"
 
 static const juce::Identifier kindProp ("mydawKind");
 
@@ -317,6 +318,29 @@ te::AudioTrack* Session::addTrack (TrackKind kind, int insertIndex, juce::String
         t->state.setProperty (stereoProp, true, nullptr);
 
     return t.get();
+}
+
+void Session::setPlayhead (te::TimePosition t)
+{
+    if (editPtr == nullptr) return;
+    transport().setPosition (t);
+    const bool soundFlowing = audio != nullptr && audio->running();
+    heldPlayhead = t;
+    heldFor = soundFlowing ? nullptr : editPtr.get();
+}
+
+void Session::holdPlayhead()
+{
+    // No sound flowing: the engine never takes the new place, and a moment later it puts the playhead back where it
+    // was. Saying where it is again (a few times a second) keeps it where you put it.
+    if (heldFor == nullptr) return;
+    auto& tc = transport();
+    if (heldFor != editPtr.get() || (audio != nullptr && audio->running()) || tc.isPlaying() || tc.isRecording())
+    {
+        heldFor = nullptr;
+        return;
+    }
+    tc.setPosition (heldPlayhead);
 }
 
 void Session::renameTrack (te::AudioTrack& t, juce::String newName)

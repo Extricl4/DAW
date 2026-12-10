@@ -291,6 +291,17 @@ private:
                     check (track()->getName() != "Lead guitar" && c->getName().endsWith (" Recording 1") && ! c->getName().startsWith ("Lead"),
                            "one undo puts back both names");
                 }
+                // the playhead stays where it's put, even with no sound flowing (this test has no audio device)
+                session.setPlayhead (v.toTime (20.0));
+                ticks = 0;
+                stage = 7;
+                break;
+            }
+            case 7:
+            {
+                if (ticks < 16) break;                       // 0.8 s: the engine would have put it back by now
+                const double at = mc.view.toBeat (session.transport().getPosition());
+                check (std::abs (at - 20.0) < 1.0e-6, "the playhead stays where it was put with no sound flowing (beat " + juce::String (at, 2) + ")");
                 finish();
                 break;
             }

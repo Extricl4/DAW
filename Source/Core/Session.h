@@ -28,6 +28,10 @@ public:
 
     te::Edit& edit() const                          { return *editPtr; }
     bool hasEdit() const                            { return editPtr != nullptr; }
+    // Moves the playhead. (The engine takes a new place on its audio thread: with no sound flowing it would snap back
+    // a moment later, so then it's held there.)
+    void setPlayhead (te::TimePosition);
+    void holdPlayhead();                            // a few times a second (see setPlayhead)
     bool isFresh() const                            { return fresh; }     // the new project nothing was done to yet
     void rememberRecent (const juce::File&);        // top of the recent projects (the start window lists them)
     void renameTrack (te::AudioTrack&, juce::String newName);   // one undo step; its recordings ("<name> Recording 1") follow
@@ -161,6 +165,8 @@ public:
 private:
     std::unique_ptr<te::Edit> editPtr;
     juce::File file;
+    te::TimePosition heldPlayhead;                   // where setPlayhead put it, while no sound is flowing
+    te::Edit* heldFor = nullptr;
     bool fresh = false;                              // a new project you haven't saved yet
     void closeEdit();
 

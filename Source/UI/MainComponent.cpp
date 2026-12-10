@@ -181,6 +181,7 @@ void MainComponent::editChanged()
     view.autoParam.clear();
     view.scrollBeats = 0;
     view.scrollY = 0;
+    playFrom = {};                                  // numpad 0: the start of this project
     arrange.editChanged();
     headers.editChanged();
     mixer.editChanged();
@@ -268,9 +269,11 @@ void MainComponent::FocusFollower::mouseDown (const juce::MouseEvent& e)
 void MainComponent::SongEnd::timerCallback()
 {
     if (! mc.session.hasEdit()) return;
+    mc.session.holdPlayhead();
     auto& tc = mc.session.transport();
     const auto end = mc.view.endTime();
-    if (tc.getPosition() >= end)
+    const bool loopsBeforeEnd = tc.looping && tc.getLoopRange().getEnd() <= end && tc.getLoopRange().getLength() > te::TimeDuration();
+    if (tc.getPosition() >= end && ! (loopsBeforeEnd && tc.isPlaying()))
     {
         if (tc.isPlaying() || tc.isRecording())
         {
@@ -279,7 +282,7 @@ void MainComponent::SongEnd::timerCallback()
             mc.bottom.refresh();
         }
         if (tc.getPosition() > end && ! tc.isUserDragging())
-            tc.setPosition (end);
+            mc.session.setPlayhead (end);
     }
     if (trimTicks > 0)
     {
@@ -824,6 +827,18 @@ void MainComponent::deleteSelectedClips()
     view.changed();
 }
 
+// copies that would land past the song's end: cut at the end, or left out when they'd start after it
+static void keepInsideSong (juce::Array<te::Clip*>& clips, te::TimePosition end)
+{
+    for (int i = clips.size(); --i >= 0;)
+    {
+        auto* c = clips.getUnchecked (i);
+        auto r = c->getEditTimeRange();
+        if (r.getStart() >= end)       { c->removeFromParent(); clips.remove (i); }
+        else if (r.getEnd() > end)     c->setEnd (end, true);
+    }
+}
+
 void MainComponent::duplicateSelectedClips()
 {
     auto list = view.selectedClipList();
@@ -831,13 +846,17 @@ void MainComponent::duplicateSelectedClips()
     session.mark ("Duplicate clips");
     te::TimePosition a = list[0]->getEditTimeRange().getStart(), b = a;
     for (auto* c : list) { a = juce::jmin (a, c->getEditTimeRange().getStart()); b = juce::jmax (b, c->getEditTimeRange().getEnd()); }
-    std::set<te::EditItemID> sel;
+    if (b >= view.endTime()) return;                         // no room after it
+    juce::Array<te::Clip*> made;
     for (auto* c : list)
         if (auto copy = te::duplicateClip (*c))
         {
             copy->setStart (c->getEditTimeRange().getStart() + (b - a), false, true);   // right after the selection
-            sel.insert (copy->itemID);
+            made.add (copy.get());
         }
+    keepInsideSong (made, view.endTime());
+    std::set<te::EditItemID> sel;
+    for (auto* c : made) sel.insert (c->itemID);
     view.selectedClips = sel;
     view.changed();
 }
@@ -855,6 +874,7 @@ void MainComponent::pasteClips()
     if (! session.hasClipboard()) return;
     session.mark ("Paste");
     auto made = session.paste (session.transport().getPosition(), view.selected() != nullptr ? view.selected() : session.tracks().getFirst());
+    keepInsideSong (made, view.endTime());
     view.selectedClips.clear();
     for (auto* c : made) view.selectedClips.insert (c->itemID);
     view.changed();
@@ -882,7 +902,7 @@ void MainComponent::nudge (int direction, bool byBar)
         auto stepLen = byBar ? view.barLength (now) : (view.grid > 0 ? view.grid : view.barLength (now));
         auto target = direction > 0 ? std::floor (now / stepLen + 1e-6) * stepLen + stepLen
                                     : std::ceil (now / stepLen - 1e-6) * stepLen - stepLen;
-        session.transport().setPosition (view.clampedTime (target));
+        session.setPlayhead (view.clampedTime (target));
         return;
     }
     double first = 1e18;
@@ -958,7 +978,7 @@ bool MainComponent::keyPressed (const juce::KeyPress& k)
         lastReturnKey = twice ? 0 : now;
         if (tc.isPlaying() || tc.isRecording())
             tc.stop (false, false);
-        tc.setPosition (twice ? te::TimePosition() : juce::jmin (playFrom, view.endTime()));
+        session.setPlayhead (twice ? te::TimePosition() : juce::jmin (playFrom, view.endTime()));
         const auto x = view.beatToX (view.toBeat (tc.getPosition()));
         if (x < 0 || x > arrange.lanes.getWidth() - 20)
             arrange.scrollToPlayhead();
@@ -975,7 +995,7 @@ bool MainComponent::keyPressed (const juce::KeyPress& k)
         return true;
     }
     if (k == juce::KeyPress::deleteKey || k == juce::KeyPress::backspaceKey) { deleteSelectedClips(); return true; }
-    if (k == juce::KeyPress::homeKey)   { session.transport().setPosition ({}); return true; }
+    if (k == juce::KeyPress::homeKey)   { session.setPlayhead ({}); return true; }
     if (k == juce::KeyPress::escapeKey) { Pop::close(); view.selectedClips.clear(); view.changed(); return true; }
 
     switch (c)

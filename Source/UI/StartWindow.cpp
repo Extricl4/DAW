@@ -1,4 +1,5 @@
 #include "StartWindow.h"
+#include <map>
 
 namespace
 {
@@ -352,6 +353,7 @@ juce::Array<juce::File> StartWindow::projects (Session& s, juce::PropertiesFile&
         if (f.getFileNameWithoutExtension().endsWith (".autosave")) return;              // backups aren't projects
         if (hidden.contains (f.getFullPathName())) return;
         if (f == current && s.isFresh()) return;                                         // the empty one just made
+        if (f.getSize() < 8192 && ! f.loadFileAsString().contains ("AUDIOTRACK")) return;  // an empty one left behind
         all.add (f);
     };
     for (auto& path : juce::StringArray::fromLines (p.getValue ("recent")))
@@ -359,8 +361,10 @@ juce::Array<juce::File> StartWindow::projects (Session& s, juce::PropertiesFile&
     for (auto& dir : Session::projectsFolder().findChildFiles (juce::File::findDirectories, false))
         for (auto& f : dir.findChildFiles (juce::File::findFiles, false, "*" + juce::String (te::editFileSuffix)))
             add (f);
-    std::sort (all.begin(), all.end(), [] (const juce::File& a, const juce::File& b)
-               { return a.getLastModificationTime() > b.getLastModificationTime(); });
+    std::map<juce::String, juce::int64> when;                     // read each file's time once
+    for (auto& f : all) when[f.getFullPathName()] = f.getLastModificationTime().toMilliseconds();
+    std::sort (all.begin(), all.end(), [&when] (const juce::File& a, const juce::File& b)
+               { return when[a.getFullPathName()] > when[b.getFullPathName()]; });
     while (all.size() > max) all.removeLast();
     return all;
 }

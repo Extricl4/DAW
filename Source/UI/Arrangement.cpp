@@ -182,6 +182,8 @@ void Ruler::paint (juce::Graphics& g)
         g.fillRect (juce::jmax (0, endX + 1), 0, w, h);
         g.setColour (juce::Colour (0xff9a9ea4));
         g.fillRect (endX, 0, 1, barsBottom);                     // the song's end
+        g.setColour (Theme::rulerLine);
+        g.fillRect (juce::jmax (0, endX + 1), h - 1, w, 1);
     }
     juce::Graphics::ScopedSaveState keepIn (g);
     g.reduceClipRegion (0, 0, juce::jmax (0, juce::jmin (w, endX + 1)), h);
@@ -299,7 +301,7 @@ void Ruler::tempoClick (const juce::MouseEvent& e)
 
 void Ruler::seek (double x)
 {
-    view.session.transport().setPosition (view.clampedTime (view.xToBeat (x)));
+    view.session.setPlayhead (view.clampedTime (view.xToBeat (x)));
 }
 
 void Ruler::mouseMove (const juce::MouseEvent& e)
@@ -395,7 +397,7 @@ void Playhead::mouseUp (const juce::MouseEvent&)      { view.session.transport()
 void Playhead::mouseDrag (const juce::MouseEvent& e)
 {
     auto x = e.getEventRelativeTo (getParentComponent()).position.x;
-    view.session.transport().setPosition (view.clampedTime (view.xToBeat (x)));
+    view.session.setPlayhead (view.clampedTime (view.xToBeat (x)));
 }
 
 //==============================================================================
