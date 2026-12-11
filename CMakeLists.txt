@@ -55,6 +55,7 @@ else()
     set(JUCE_DIR ${TRACKTION_DIR}/modules/juce)
 endif()
 
+include(cmake/JucePatches.cmake)
 add_subdirectory(${JUCE_DIR} juce_build)
 add_subdirectory(${TE_DIR}/modules tracktion_build)
 
