@@ -410,6 +410,14 @@ void MainComponent::timerCallback()
                                + " happened during that take, so it may have clicks or gaps.\n"
                                  "A larger buffer size (Settings > Audio) prevents them.", this);
     }
+    // the new recordings get their take numbers ("Left guitar: 32"): they arrive just after the stop, so look for a moment
+    if (! rec && wasRecording)
+        nameTakesUntil = juce::Time::getMillisecondCounter() + 2000;
+    if (nameTakesUntil != 0)
+    {
+        session.nameTakes (clipsBeforeTake);
+        if (juce::Time::getMillisecondCounter() > nameTakesUntil) nameTakesUntil = 0;
+    }
     wasRecording = rec;
 
     // Play was pressed a moment ago: if no sound is flowing, stop and say why (instead of silently doing nothing)

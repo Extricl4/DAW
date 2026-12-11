@@ -441,6 +441,45 @@ void Session::removeMarker (juce::ValueTree m)
     if (parent.isValid()) parent.removeChild (m, &editPtr->getUndoManager());
 }
 
+int Session::nameTakes (const std::set<te::EditItemID>& before)
+{
+    static const juce::Identifier takesProp ("obsTakes"), takeProp ("obsTake");
+    int named = 0;
+    for (auto* t : tracks())
+    {
+        const auto name = t->getName();
+        for (auto* c : t->getClips())
+        {
+            auto* w = dynamic_cast<te::WaveAudioClip*> (c);
+            if (w == nullptr || before.count (c->itemID) != 0 || c->state.hasProperty (takeProp)
+                || ! c->getName().contains (" Recording "))            // (the engine's name for a new recording: not an import)
+                continue;
+            // the count so far: kept on the track; for a project from before, the highest take its parts are named after
+            if (! t->state.hasProperty (takesProp))
+            {
+                int most = 0;
+                for (auto* o : t->getClips())
+                    if (o != c)
+                    {
+                        const auto n = o->getName();
+                        if (n.startsWith (name + ": "))                    most = juce::jmax (most, n.fromLastOccurrenceOf (": ", false, false).getIntValue());
+                        else if (n.startsWith (name + " Recording "))      most = juce::jmax (most, n.fromLastOccurrenceOf (" ", false, false).getIntValue());
+                    }
+                t->state.setProperty (takesProp, most, nullptr);
+            }
+            // a loop recording holds one take per pass: it counts them all, and shows the last
+            const int passes = w->hasAnyTakes() ? juce::jmax (1, w->getNumTakes (false)) : 1;
+            const int number = (int) t->state[takesProp] + passes;
+            t->state.setProperty (takesProp, number, nullptr);       // (not undone: a number is never given twice)
+            c->state.setProperty (takeProp, number, nullptr);
+            c->setName (name + ": " + juce::String (number));          // (part of the take's undo step)
+            ++named;
+        }
+    }
+    if (named > 0) sendChangeMessage();
+    return named;
+}
+
 void Session::renameTrack (te::AudioTrack& t, juce::String newName)
 {
     newName = newName.trim().substring (0, 40);
@@ -453,7 +492,7 @@ void Session::renameTrack (te::AudioTrack& t, juce::String newName)
     {
         const auto n = c->getName();
         if (n == old)                     c->setName (newName);
-        else if (n.startsWith (old + " ")) c->setName (newName + n.substring (old.length()));
+        else if (n.startsWith (old + " ") || n.startsWith (old + ":")) c->setName (newName + n.substring (old.length()));
     }
     t.setName (newName);
     if (kindOf (t) == TrackKind::fx)

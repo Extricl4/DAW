@@ -1,4 +1,5 @@
 #pragma once
+#include <set>
 #include <JuceHeader.h>
 
 namespace te = tracktion;
@@ -35,7 +36,10 @@ public:
     bool holdingPlayhead() const                    { return heldFor != nullptr; }
     bool isFresh() const                            { return fresh; }     // the new project nothing was done to yet
     void rememberRecent (const juce::File&);        // top of the recent projects (the start window lists them)
-    void renameTrack (te::AudioTrack&, juce::String newName);   // one undo step; its recordings ("<name> Recording 1") follow
+    void renameTrack (te::AudioTrack&, juce::String newName);   // one undo step; its recordings ("<name>: 12") follow
+    // New recordings (audio parts not in `before`) are named after their track and take: "Left guitar: 32" for the
+    // track's 32nd take. The count never goes back (an undone or deleted take keeps its number). Returns how many.
+    int nameTakes (const std::set<te::EditItemID>& before);
 
     // ---- markers: named places along the song (Intro, Verse, Solo), kept in the project, each change one undo step
     struct Marker { juce::ValueTree state; double beat; juce::String name; };

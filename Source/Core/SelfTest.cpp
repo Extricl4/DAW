@@ -539,6 +539,44 @@ int runSelfTest (te::Engine& engine, juce::PropertiesFile& props)
         PluginGuard::markerFile() = juce::File();
     }
 
+    // ---- recordings named after their track and take: "Left guitar: 32"
+    {
+        s.getFile().getParentDirectory().deleteRecursively();
+        s.newProject();
+        auto* t = s.addTrack (TrackKind::audio, -1, "Left guitar");
+        auto wav = writeTestWav (tmp.getChildFile ("take.wav"), 0.5);
+        if (t != nullptr)
+        {
+            // a part from before (an older project): its number is where the count goes on from
+            if (auto* old = s.importFile (wav, *t, {})) old->setName ("Left guitar Recording 5");
+            auto record = [&] (double at)                            // what the engine leaves after a take
+            {
+                std::set<te::EditItemID> before;
+                for (auto* c : t->getClips()) before.insert (c->itemID);
+                auto* c = s.importFile (wav, *t, te::TimePosition::fromSeconds (at));
+                if (c != nullptr) c->setName ("Left guitar Recording 1");
+                s.nameTakes (before);
+                return c;
+            };
+            auto* a = record (2.0);
+            auto* b = record (4.0);
+            check (a != nullptr && b != nullptr && a->getName() == "Left guitar: 6" && b->getName() == "Left guitar: 7",
+                   "recordings: named after the track and take (" + (a != nullptr ? a->getName() : juce::String()) + ")");
+            b->removeFromParent();
+            auto* c = record (6.0);
+            check (c != nullptr && c->getName() == "Left guitar: 8", "recordings: a deleted take's number isn't given again");
+            std::set<te::EditItemID> all;
+            for (auto* x : t->getClips()) all.insert (x->itemID);
+            auto* imported = s.importFile (wav, *t, te::TimePosition::fromSeconds (8.0));
+            s.nameTakes (all);
+            check (imported != nullptr && ! imported->getName().contains (":"), "recordings: an imported file keeps its name");
+            s.renameTrack (*t, "Lead");
+            check (c != nullptr && c->getName() == "Lead: 8", "recordings: renaming the track renames its takes");
+        }
+        else
+            check (false, "a track for the takes test");
+    }
+
     // ---- a stereo track: sound on one side only is heard in the middle; real stereo stays stereo
     {
         s.getFile().getParentDirectory().deleteRecursively();

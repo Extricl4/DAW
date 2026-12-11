@@ -84,6 +84,7 @@ private:
     std::unique_ptr<StartWindow> startWindow;
     void setRollClip (te::MidiClip*);                     // the bottom panel's piano roll
     std::set<te::EditItemID> clipsBeforeTake;
+    juce::uint32 nameTakesUntil = 0;           // just after a take: its recordings get their take numbers
 
     // the song ends after bar 300: playing and recording stop there, and a take is cut off right at the end
     struct SongEnd : public juce::Timer

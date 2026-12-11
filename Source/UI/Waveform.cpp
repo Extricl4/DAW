@@ -6,7 +6,7 @@ using Peaks = WavePeaks::Peaks;
 
 namespace
 {
-    struct Column { float lo = 0, hi = 0; bool valid = false, clipped = false; };
+    struct Column { float lo = 0, hi = 0, rms = 0; bool valid = false, clipped = false; };
 
     float shaped (float v, bool fuller)               { return Waveform::shapedLevel (v, fuller); }
 }
@@ -88,31 +88,40 @@ bool draw (juce::Graphics& g, juce::Rectangle<int> area, WavePeaks& wp, const ju
         return true;
     }
 
-    // Otherwise a column per pixel: the lowest and highest sample under it.
-    const int n = vis.getWidth();
+    // Otherwise a column per physical pixel (as sharp as the screen, scaled or not): the lowest and highest sample
+    // under it and their average level (RMS). Drawn as smooth outlines: the peaks in a lighter shade, the body of the
+    // sound (its average level) solid on top.
+    const float scale = juce::jlimit (1.0f, 4.0f, g.getInternalContext().getPhysicalPixelScaleFactor());
+    const double colW = 1.0 / scale;                                // a column's width in (logical) pixels
+    const int n = juce::jmax (1, (int) std::ceil (vis.getWidth() * scale));
+    const double spc = spp * colW;                                  // file samples in one column
+    auto colX = [&] (int i) { return vis.getX() + i * colW; };
     std::vector<Column> cols ((size_t) (n * fileCh));
-    if (spp >= Peaks::fineBin)
+    if (spc >= Peaks::fineBin)
     {
-        const bool coarse = spp >= Peaks::coarseBin * 1.5;
+        const bool coarse = spc >= Peaks::coarseBin * 1.5;
         const int bin = coarse ? Peaks::coarseBin : Peaks::fineBin;
         const auto& d = coarse ? peaks->coarse : peaks->fine;
         const int nb = peaks->bins (coarse);
         for (int i = 0; i < n; ++i)
         {
-            const double a = sampleAt (vis.getX() + i), b = sampleAt (vis.getX() + i + 1);
+            const double a = sampleAt (colX (i)), b = sampleAt (colX (i + 1));
             if (b <= 0.0 || a >= (double) total) continue;
             const int b0 = juce::jlimit (0, nb - 1, (int) (std::max (0.0, a) / bin));
             const int b1 = juce::jlimit (b0 + 1, nb, (int) std::ceil (std::min ((double) total, b) / bin));
             for (int c = 0; c < fileCh; ++c)
             {
                 int lo = 32767, hi = -32767;
+                double sq = 0;
                 for (int k = b0; k < b1; ++k)
                 {
-                    auto* s = &d[(size_t) ((k * fileCh + c) * 3)];
-                    lo = std::min (lo, (int) s[0]);
-                    hi = std::max (hi, (int) s[1]);
+                    auto* q = &d[(size_t) ((k * fileCh + c) * 3)];
+                    lo = std::min (lo, (int) q[0]);
+                    hi = std::max (hi, (int) q[1]);
+                    sq += (double) q[2] * q[2];
                 }
-                cols[(size_t) (i * fileCh + c)] = { lo / 32767.0f, hi / 32767.0f, true, hi >= 32600 || lo <= -32600 };
+                const float rms = (float) (std::sqrt (sq / (b1 - b0)) / 32767.0);
+                cols[(size_t) (i * fileCh + c)] = { lo / 32767.0f, hi / 32767.0f, rms, true, hi >= 32600 || lo <= -32600 };
             }
         }
     }
@@ -126,24 +135,43 @@ bool draw (juce::Graphics& g, juce::Rectangle<int> area, WavePeaks& wp, const ju
             return true;
         for (int i = 0; i < n; ++i)
         {
-            const double a = sampleAt (vis.getX() + i), b = sampleAt (vis.getX() + i + 1);
+            const double a = sampleAt (colX (i)), b = sampleAt (colX (i + 1));
             const auto k0 = std::max (r0, (juce::int64) std::floor (a)), k1 = std::min (r1, std::max (k0 + 1, (juce::int64) std::ceil (b)));
             if (k0 >= r1 || b <= 0.0) continue;
             for (int c = 0; c < std::min (fileCh, buf.getNumChannels()); ++c)
             {
                 auto* x = buf.getReadPointer (c);
                 float lo = x[k0 - r0], hi = lo;
-                for (auto k = k0; k < k1; ++k) { lo = std::min (lo, x[k - r0]); hi = std::max (hi, x[k - r0]); }
-                cols[(size_t) (i * fileCh + c)] = { lo, hi, true, hi >= 0.995f || lo <= -0.995f };
+                double sq = 0;
+                for (auto k = k0; k < k1; ++k) { const float v = x[k - r0]; lo = std::min (lo, v); hi = std::max (hi, v); sq += (double) v * v; }
+                cols[(size_t) (i * fileCh + c)] = { lo, hi, (float) std::sqrt (sq / (double) (k1 - k0)), true, hi >= 0.995f || lo <= -0.995f };
             }
         }
     }
 
+    const float minThick = 1.0f / scale;                            // silence still shows: one screen pixel
     for (int c = 0; c < ch; ++c)
     {
         auto& b = bands[(size_t) c];
-        juce::RectangleList<float> fills;
-        juce::RectangleList<int> clips;
+        juce::Path peaksPath, bodyPath;
+        juce::RectangleList<float> clips;
+        std::vector<juce::Point<float>> top, bottom, bodyTop, bodyBottom;     // one run of columns with sound data
+        auto closeRun = [&]
+        {
+            if (! top.empty())
+            {
+                auto add = [] (juce::Path& p, const std::vector<juce::Point<float>>& upper, const std::vector<juce::Point<float>>& lower)
+                {
+                    p.startNewSubPath (upper.front());
+                    for (size_t k = 1; k < upper.size(); ++k) p.lineTo (upper[k]);
+                    for (size_t k = lower.size(); k-- > 0;) p.lineTo (lower[k]);
+                    p.closeSubPath();
+                };
+                add (peaksPath, top, bottom);
+                add (bodyPath, bodyTop, bodyBottom);
+            }
+            top.clear(); bottom.clear(); bodyTop.clear(); bodyBottom.clear();
+        };
         for (int i = 0; i < n; ++i)
         {
             Column col;
@@ -153,22 +181,39 @@ bool draw (juce::Graphics& g, juce::Rectangle<int> area, WavePeaks& wp, const ju
                 {
                     auto& o = cols[(size_t) (i * fileCh + k)];
                     if (! o.valid) continue;
-                    col = col.valid ? Column { std::min (col.lo, o.lo), std::max (col.hi, o.hi), true, col.clipped || o.clipped } : o;
+                    col = col.valid ? Column { std::min (col.lo, o.lo), std::max (col.hi, o.hi), std::max (col.rms, o.rms), true, col.clipped || o.clipped } : o;
                 }
-            if (! col.valid) continue;
-            const float x = (float) (vis.getX() + i);
-            const float fade = fadeAt (x + 0.5);
+            if (! col.valid) { closeRun(); continue; }
+            const float x0 = (float) colX (i), x1 = (float) colX (i + 1), xm = (x0 + x1) * 0.5f;
+            const float fade = fadeAt (xm);
             float yh = yOf (b, col.hi * gain * fade), yl = yOf (b, col.lo * gain * fade);
-            if (yl - yh < 1.0f) { auto m = (yh + yl) * 0.5f; yh = m - 0.5f; yl = m + 0.5f; }   // silence still shows
-            fills.addWithoutMerging ({ x, yh, 1.0f, yl - yh });
+            if (yl - yh < minThick) { auto m = (yh + yl) * 0.5f; yh = m - minThick * 0.5f; yl = m + minThick * 0.5f; }
+            const float r = col.rms * gain * fade;
+            float rt = juce::jlimit (yh, yl, yOf (b, r)), rb = juce::jlimit (yh, yl, yOf (b, -r));
+            if (rb - rt < minThick) { auto m = juce::jlimit (yh, yl, b.centre); rt = juce::jmax (yh, m - minThick * 0.5f); rb = juce::jmin (yl, m + minThick * 0.5f); }
+            if (top.empty())                                        // a run starts at its first column's left edge
+            {
+                top.push_back ({ x0, yh }); bottom.push_back ({ x0, yl });
+                bodyTop.push_back ({ x0, rt }); bodyBottom.push_back ({ x0, rb });
+            }
+            top.push_back ({ xm, yh }); bottom.push_back ({ xm, yl });
+            bodyTop.push_back ({ xm, rt }); bodyBottom.push_back ({ xm, rb });
+            if (i == n - 1 || ! cols[(size_t) ((i + 1) * fileCh + (st.split ? c : 0))].valid)   // and ends at its last one's right edge
+            {
+                top.push_back ({ x1, yh }); bottom.push_back ({ x1, yl });
+                bodyTop.push_back ({ x1, rt }); bodyBottom.push_back ({ x1, rb });
+            }
             if (col.clipped && fade > 0.98f)
             {
-                clips.addWithoutMerging ({ vis.getX() + i, b.r.getY(), 1, 3 });
-                clips.addWithoutMerging ({ vis.getX() + i, b.r.getBottom() - 3, 1, 3 });
+                clips.addWithoutMerging ({ x0, (float) b.r.getY(), (float) colW, 3.0f });
+                clips.addWithoutMerging ({ x0, (float) b.r.getBottom() - 3.0f, (float) colW, 3.0f });
             }
         }
+        closeRun();
+        g.setColour (st.wave.withMultipliedAlpha (0.55f));
+        g.fillPath (peaksPath);
         g.setColour (st.wave);
-        g.fillRectList (fills);
+        g.fillPath (bodyPath);
         if (! clips.isEmpty())
         {
             g.setColour (juce::Colour (0xffe5484d));
@@ -177,6 +222,7 @@ bool draw (juce::Graphics& g, juce::Rectangle<int> area, WavePeaks& wp, const ju
     }
     return true;
 }
+
 
 void drawHits (juce::Graphics& g, juce::Rectangle<int> area, const std::vector<double>& hits,
                double start, double length, juce::Colour colour)
