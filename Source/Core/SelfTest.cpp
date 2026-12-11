@@ -510,7 +510,7 @@ int runSelfTest (te::Engine& engine, juce::PropertiesFile& props)
                "metronome: the click and the accent sounds are set");
     }
 
-    // ---- a plugin that froze or crashed the app while loading: remembered, and asked about next time
+    // ---- a plugin that froze or crashed the app while loading: named in the note at the next start
     {
         auto dir = tmp.getChildFile ("guard");
         dir.createDirectory();
@@ -523,21 +523,19 @@ int runSelfTest (te::Engine& engine, juce::PropertiesFile& props)
         d.pluginFormatName = "VST3";
         d.fileOrIdentifier = "C:\\Plugins\\Stuck Amp.vst3";
         d.uniqueId = 1234;
-        check (PluginGuard::setup (dir, gp).isEmpty() && ! PluginGuard::froze (d), "plugin guard: nothing stuck at first");
+        gp.setValue ("stuckPlugins", "VST3-Old-1-2");
+        check (PluginGuard::setup (dir, gp).isEmpty() && ! gp.containsKey ("stuckPlugins"), "plugin guard: nothing at first (and the old ask-first list is gone)");
         {
             PluginGuard::Loading ok (d);
             check (dir.getChildFile ("Loading plugin.txt").existsAsFile(), "plugin guard: a loading plugin is written down");
         }
-        check (! dir.getChildFile ("Loading plugin.txt").existsAsFile() && ! PluginGuard::froze (d), "plugin guard: a load that finished is forgotten");
+        check (! dir.getChildFile ("Loading plugin.txt").existsAsFile(), "plugin guard: a load that finished is forgotten");
         auto* hung = new PluginGuard::Loading (d);              // the app stopped during this load: no destructor
         juce::ignoreUnused (hung);
         const auto name = PluginGuard::setup (dir, gp);       // the next start
-        check (name == "Stuck Amp" && PluginGuard::froze (d) && ! dir.getChildFile ("Loading plugin.txt").existsAsFile(),
-               "plugin guard: the plugin that was loading when the app stopped is remembered");
-        PluginGuard::forgive (d);
-        check (! PluginGuard::froze (d), "plugin guard: loading it anyway takes it off the list");
+        check (name == "Stuck Amp" && ! dir.getChildFile ("Loading plugin.txt").existsAsFile() && ! gp.containsKey ("stuckPlugins"),
+               "plugin guard: the plugin that was loading when the app stopped is named once, and nothing asks before loading it");
         delete hung;
-        PluginGuard::settings() = nullptr;
         PluginGuard::markerFile() = juce::File();
     }
 

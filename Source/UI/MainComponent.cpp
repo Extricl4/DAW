@@ -880,15 +880,6 @@ void MainComponent::addPluginByKey (const juce::String& key, te::AudioTrack* tar
         return;
     }
 
-    // it froze or crashed the app last time it loaded: ask before trying again
-    if (! builtIn && PluginGuard::froze (desc))
-    {
-        if (! juce::AlertWindow::showOkCancelBox (juce::MessageBoxIconType::WarningIcon, desc.name + " froze or crashed " + APP_NAME + " last time",
-                                                  "Try loading it again?", "Load it", "Cancel", this, nullptr))
-            return;
-        PluginGuard::forgive (desc);
-    }
-
     session.mark (instrument ? "Instrument" : "Add effect");
     if (toMaster && ! instrument && ! builtIn)
     {
