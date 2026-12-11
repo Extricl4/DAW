@@ -35,6 +35,7 @@ struct Smoothed
     void reset (float v)                  { cur = target = v; c = m = v; }
     void set (float v)                    { target = v; }
     float next()                          { m = target + coef * (m - target); c = m + coef * (c - m); cur = (float) c; return cur; }
+    double value() const                  { return c; }      // the current value at full precision
     bool moving() const
     {
         const double tol = 1.0e-6 * (1.0 + std::abs ((double) target));
@@ -321,14 +322,16 @@ struct DelayLine
     inline void push (float x)         { buf[(size_t) w] = x; w = (w + 1) & mask; }
     inline float tap (int d) const     { return buf[(size_t) ((w - 1 - d) & mask)]; }
 
-    // d = how many samples ago (>= 1); the newest sample pushed is d = 0
-    inline float read (float d) const
+    // d = how many samples ago (>= 1); the newest sample pushed is d = 0. (The whole and fractional parts are
+    // kept apart, so even seconds into a long line the position is exact, not rounded to 1/32 of a sample.)
+    inline float read (double d) const
     {
-        d = std::max (d, 1.0f);
-        const float p = (float) (w - 1) - d;
-        const float fl = std::floor (p);
-        const float f = p - fl;
-        const int i = (int) fl;
+        d = std::max (d, 1.0);
+        const double whole = std::floor (d);
+        const float frac = (float) (d - whole);
+        int i = w - 1 - (int) whole;
+        float f = 0.0f;
+        if (frac > 0.0f) { --i; f = 1.0f - frac; }
         const float xm1 = buf[(size_t) ((i - 1) & mask)], x0 = buf[(size_t) (i & mask)];
         const float x1 = buf[(size_t) ((i + 1) & mask)], x2 = buf[(size_t) ((i + 2) & mask)];
         const float c1 = 0.5f * (x1 - xm1);
@@ -366,6 +369,29 @@ struct Follower
         x = std::abs (x);
         env = x > env ? x + att * (env - x) : x + rel * (env - x);
         return env;
+    }
+};
+
+// Ducking: turns something down while the input plays, and lets it come back soon after it stops.
+// Full ducking from about -15 dBFS peaks up, none below -45; the turn-down takes ~15 ms, the way back ~200 ms.
+struct Ducker
+{
+    Follower env;
+    float gDb = 0, aDown = 0, aUp = 0;
+    void prepare (double sr)
+    {
+        env.prepare (sr, 5, 90);
+        aDown = (float) std::exp (-1.0 / (0.015 * sr));
+        aUp = (float) std::exp (-1.0 / (0.2 * sr));
+        reset();
+    }
+    void reset() { env.reset(); gDb = 0; }
+    float process (float inAbs, float amount, float maxDb)
+    {
+        const float e = gainToDb (env.process (inAbs));
+        const float target = -amount * maxDb * clampv ((e + 45.0f) / 30.0f, 0.0f, 1.0f);
+        gDb = target + (target < gDb ? aDown : aUp) * (gDb - target);
+        return dbToGain (gDb);
     }
 };
 

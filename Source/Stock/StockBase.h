@@ -16,7 +16,7 @@ struct Info
 };
 
 // how a parameter's value reads
-enum class Fmt { pct, db, gain, ms, sec, hz, lowCut, highCut, ratio, rate, tilt, pan, plain, semis, range, a4 };
+enum class Fmt { pct, db, gain, ms, sec, hz, lowCut, highCut, ratio, rate, tilt, pan, plain, semis, range, a4, times, offset };
 juce::String formatValue (Fmt, float);
 
 // parameter list helpers

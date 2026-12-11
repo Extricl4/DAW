@@ -298,8 +298,19 @@ Seg::Seg (juce::StringArray l, std::function<int()> cur, std::function<void (int
 
 int Seg::current() const
 {
-    if (param != nullptr) return juce::roundToInt (param->convertFrom0to1 (param->getValue()));
-    return currentFn ? currentFn() : 0;
+    const int v = param != nullptr ? juce::roundToInt (param->convertFrom0to1 (param->getValue())) : currentFn ? currentFn() : 0;
+    if (values.empty()) return v;
+    for (size_t i = 0; i < values.size(); ++i) if (values[i] == v) return (int) i;
+    return -1;
+}
+
+Seg& Seg::order (juce::StringArray shown, std::vector<int> choiceOfEach)
+{
+    labels = shown;
+    values = std::move (choiceOfEach);
+    setSize (preferredWidth(), getHeight());
+    repaint();
+    return *this;
 }
 
 juce::Array<juce::Rectangle<int>> Seg::cells() const
@@ -330,8 +341,9 @@ void Seg::mouseUp (const juce::MouseEvent& e)
     for (int i = 0; i < cs.size(); ++i)
         if (cs[i].contains (e.getPosition()))
         {
-            if (param != nullptr) attach->setValueAsCompleteGesture ((float) i);
-            else if (pickFn) pickFn (i);
+            const int v = values.empty() ? i : values[(size_t) i];
+            if (param != nullptr) attach->setValueAsCompleteGesture ((float) v);
+            else if (pickFn) pickFn (v);
             repaint();
             return;
         }
@@ -431,20 +443,27 @@ Seg& Editor::seg (const char* id, juce::StringArray labels, bool monoFont)
 }
 
 void Editor::addHeader (juce::Component& c)          { header.push_back (&c); addAndMakeVisible (c); }
-void Editor::addRow (juce::Component& c, bool more)  { (more ? moreRow : mainRow).push_back (&c); addChildComponent (c); c.setVisible (! more); }
+void Editor::addRow (juce::Component& c, bool more)
+{
+    (more ? (moreSecond ? moreRow2 : moreRow) : mainRow).push_back (&c);
+    addChildComponent (c);
+    c.setVisible (! more);
+}
 
-void Editor::finish (juce::String moreName)
+void Editor::applyTab()
+{
+    for (auto* c : mainRow) c->setVisible (! moreTab);
+    for (auto* c : moreRow) c->setVisible (moreTab);
+    for (auto* c : moreRow2) c->setVisible (moreTab);
+    resized();
+}
+
+void Editor::finish (juce::String moreName, juce::String mainName)
 {
     if (! moreRow.empty())
     {
-        tabs = std::make_unique<Seg> (juce::StringArray { "Main", moreName }, [this] { return moreTab ? 1 : 0; },
-                                      [this] (int i)
-                                      {
-                                          moreTab = i == 1;
-                                          for (auto* c : mainRow) c->setVisible (! moreTab);
-                                          for (auto* c : moreRow) c->setVisible (moreTab);
-                                          resized();
-                                      });
+        tabs = std::make_unique<Seg> (juce::StringArray { mainName, moreName }, [this] { return moreTab ? 1 : 0; },
+                                      [this] (int i) { moreTab = i == 1; applyTab(); });
         addHeader (*tabs);
     }
     resized();
@@ -512,10 +531,19 @@ void Editor::resized()
     r.removeFromTop (10);
     if (stage != nullptr)
     {
-        stage->setBounds (r.removeFromTop (stageHeight));
+        stage->setBounds (r.removeFromTop (moreTab && stageHeightMore >= 0 ? stageHeightMore : stageHeight));
         r.removeFromTop (10);
     }
     layoutRow (mainRow, r, true);
-    layoutRow (moreRow, r.reduced (2, 0).withTrimmedTop (4), moreRow.size() > 5 ? false : true);
+    if (moreRow2.empty())
+        layoutRow (moreRow, r.reduced (2, 0).withTrimmedTop (4), moreRow.size() > 5 ? false : true);
+    else
+    {
+        // two rows: as tall as their tallest control, one under the other
+        int h1 = 0;
+        for (auto* c : moreRow) h1 = juce::jmax (h1, c->getHeight());
+        layoutRow (moreRow, r.reduced (2, 0), moreRow.size() > 6 ? false : true);
+        layoutRow (moreRow2, r.reduced (2, 0).withTrimmedTop (h1 + 4), moreRow2.size() > 6 ? false : true);
+    }
 }
 } // namespace Stock::UI

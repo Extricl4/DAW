@@ -25,6 +25,8 @@ juce::String formatValue (Fmt f, float x)
         case Fmt::semis:   return juce::String (x, 1) + " Hz";
         case Fmt::range:   return x <= -79.5f ? juce::String::fromUTF8 ("\xe2\x88\x92\xe2\x88\x9e") : juce::String (juce::roundToInt (x)) + " dB";
         case Fmt::a4:      return juce::String (x, 1) + " Hz";
+        case Fmt::times:   return juce::String (x, 2) + juce::String::fromUTF8 ("\xc3\x97");
+        case Fmt::offset:  { const int v = juce::roundToInt (x * 100.0f); return v == 0 ? juce::String ("0%") : (v > 0 ? "+" : juce::String::fromUTF8 ("\xe2\x88\x92")) + juce::String (std::abs (v)) + "%"; }
         case Fmt::plain:   break;
     }
     return juce::String (x, 2);
