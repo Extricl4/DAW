@@ -102,10 +102,13 @@ public:
     Seg (juce::RangedAudioParameter*, juce::StringArray labels = {}, bool monoFont = false);
     Seg (juce::StringArray labels, std::function<int()> current, std::function<void (int)> pick, bool monoFont = false);
     void rebind (juce::RangedAudioParameter*);
+    // show the choices in another order: labels as shown, and the choice each one stands for
+    Seg& order (juce::StringArray shownLabels, std::vector<int> choiceOfEach);
     void paint (juce::Graphics&) override;
     void mouseUp (const juce::MouseEvent&) override;
     int preferredWidth() const;
     juce::StringArray labels;
+    std::vector<int> values;            // the choice behind each cell (empty: 0, 1, 2...)
 private:
     juce::RangedAudioParameter* param = nullptr;
     std::unique_ptr<juce::ParameterAttachment> attach;
@@ -147,9 +150,12 @@ public:
     template <typename T> T& keep (std::unique_ptr<T> c) { auto& r = *c; owned.push_back (std::move (c)); return r; }
     void addHeader (juce::Component&);
     void addRow (juce::Component&, bool more = false);
-    void finish (juce::String moreName = "More");
+    // the second tab gets two rows of controls: what is added after this goes on the lower row,
+    // and the stage shrinks to `stageHeightThen` while that tab shows
+    void secondMoreRow (int stageHeightThen) { moreSecond = true; stageHeightMore = stageHeightThen; }
+    void finish (juce::String moreName = "More", juce::String mainName = "Main");
     bool showingMore() const { return moreTab; }
-    void showMore (bool more)  { if (tabs != nullptr) { moreTab = more; for (auto* c : mainRow) c->setVisible (! more); for (auto* c : moreRow) c->setVisible (more); resized(); } }
+    void showMore (bool more)  { if (tabs != nullptr) { moreTab = more; applyTab(); } }
     std::vector<std::function<void()>> ticks;      // run with the stage, 30 times a second
 
     void paint (juce::Graphics&) override;
@@ -158,9 +164,11 @@ public:
 protected:
     int stageHeight;
     std::vector<std::unique_ptr<juce::Component>> owned;
-    std::vector<juce::Component*> header, mainRow, moreRow;
+    std::vector<juce::Component*> header, mainRow, moreRow, moreRow2;
     std::unique_ptr<Seg> tabs;
-    bool moreTab = false;
+    bool moreTab = false, moreSecond = false;
+    int stageHeightMore = -1;
+    void applyTab();
     juce::uint32 lastTick = 0;
     void timerCallback() override;
     void layoutRow (std::vector<juce::Component*>&, juce::Rectangle<int>, bool spaceAround);
