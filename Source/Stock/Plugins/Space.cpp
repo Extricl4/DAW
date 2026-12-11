@@ -60,6 +60,7 @@ public:
         return p;
     }
     void prepare (double s, int) override { eng.set (cur()); eng.prepare (s); }
+    void resetState() override { eng.reset(); }
     void processStereo (float* l, float* r, int n) override { eng.set (cur()); eng.process (l, r, n); }
     double tailSeconds() const override { return getBool ("freeze") ? 60.0 : get ("decay") * 1.5 + get ("pre") * 0.001; }
     juce::AudioProcessorEditor* makeEditor() override;
@@ -237,6 +238,7 @@ public:
         return p;
     }
     void prepare (double s, int) override { eng.set (cur()); eng.prepare (s); }
+    void resetState() override { eng.reset(); }
     void processStereo (float* l, float* r, int n) override { eng.set (cur()); eng.process (l, r, n); }
     double tailSeconds() const override
     {

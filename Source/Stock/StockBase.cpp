@@ -4,6 +4,9 @@ namespace Stock
 {
 juce::String formatValue (Fmt f, float x)
 {
+    // (no "-0.0": round first, and a rounded zero is plain zero)
+    auto tidy = [] (float v, int decimals) { const float k = std::pow (10.0f, (float) decimals); v = std::round (v * k) / k; return v == 0.0f ? 0.0f : v; };
+    if (f == Fmt::db || f == Fmt::gain) x = tidy (x, 1);
     auto hz = [] (float v) { return v >= 1000.0f ? juce::String (v / 1000.0f, v >= 10000.0f ? 1 : 2) + " kHz" : juce::String (juce::roundToInt (v)) + " Hz"; };
     switch (f)
     {
@@ -113,6 +116,13 @@ void Processor::processBlock (juce::AudioBuffer<float>& b, juce::MidiBuffer&)
     if (n <= 0 || nc <= 0) return;
     if (scratch.getNumSamples() < n) scratch.setSize (2, n, false, true, true);   // (a host that sends bigger blocks than it said)
 
+    // anything not a number coming in (a broken plugin before this one) becomes silence, so it can't get stuck inside
+    for (int c = 0; c < juce::jmin (2, nc); ++c)
+    {
+        auto* d = b.getWritePointer (c);
+        for (int i = 0; i < n; ++i)
+            if (! std::isfinite (d[i])) d[i] = 0.0f;
+    }
     inPeak.push (b.getMagnitude (0, n));
     if (nc >= 2)
         processStereo (b.getWritePointer (0), b.getWritePointer (1), n);
@@ -126,12 +136,18 @@ void Processor::processBlock (juce::AudioBuffer<float>& b, juce::MidiBuffer&)
         juce::FloatVectorOperations::add (l, r, n);
         juce::FloatVectorOperations::multiply (l, 0.5f, n);
     }
-    // anything not a number (a bug, or a broken input) is silenced instead of passed on
+    // anything not a number going out (it should never happen) is silenced, and the plugin starts clean
+    bool broken = false;
     for (int c = 0; c < juce::jmin (2, nc); ++c)
     {
         auto* d = b.getWritePointer (c);
         for (int i = 0; i < n; ++i)
-            if (! std::isfinite (d[i])) { b.clear (c, 0, n); break; }
+            if (! std::isfinite (d[i])) { broken = true; break; }
+    }
+    if (broken)
+    {
+        for (int c = 0; c < juce::jmin (2, nc); ++c) b.clear (c, 0, n);
+        resetState();
     }
     outPeak.push (b.getMagnitude (0, n));
 }

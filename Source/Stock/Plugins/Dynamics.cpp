@@ -70,6 +70,7 @@ public:
         return p;
     }
     void prepare (double s, int) override { eng.set (cur()); eng.prepare (s); }
+    void resetState() override { eng.reset(); }
     void processStereo (float* l, float* r, int n) override
     {
         eng.set (cur());
@@ -96,6 +97,7 @@ public:
     obs::dsp::Limiter eng;
     void prepare (double s, int) override { apply(); eng.prepare (s); setLatencySamples (eng.latencySamples()); }
     void apply() { eng.setGainDb (get ("gain")); eng.setCeilingDb (get ("ceiling")); eng.setRelease (get ("rel")); eng.setTruePeak (getBool ("tp")); }
+    void resetState() override { eng.reset(); }
     void processStereo (float* l, float* r, int n) override
     {
         apply();
@@ -129,6 +131,7 @@ public:
         return p;
     }
     void prepare (double s, int) override { eng.set (cur()); eng.prepare (s); }
+    void resetState() override { eng.reset(); }
     void processStereo (float* l, float* r, int n) override
     {
         eng.set (cur());

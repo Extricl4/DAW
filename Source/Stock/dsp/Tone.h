@@ -11,7 +11,7 @@ class Saturation
 {
 public:
     enum Mode { tape, tube, clip };
-    struct Params { int mode = tape; float driveDb = 12, tone = 0, outDb = -4, mix = 1; };
+    struct Params { int mode = tape; float driveDb = 12, tone = 0, outDb = 0, mix = 1; };
 
     void prepare (double baseRate, double osRate)
     {
@@ -71,12 +71,20 @@ public:
         return logCosh (u);
     }
     static float shape (int mode, float x, float k) { return (float) curve (mode, (double) k * x); }
-    // keeps quiet parts at about the same level as the drive goes up
+    // keeps the level about the same as the drive goes up: a sine at -18 dBFS comes out as loud as it went in
     static float makeup (int mode, float k)
     {
-        const float ref = 0.25f;
-        const float g = std::abs (shape (mode, ref, k)) / ref;
-        return 1.0f / std::max (g, 1.0e-3f);
+        constexpr int n = 32;
+        constexpr double ref = 0.125;
+        double in = 0, out = 0;
+        for (int i = 0; i < n; ++i)
+        {
+            const double x = ref * std::sin (2.0 * pi * (i + 0.5) / n), y = curve (mode, k * x) - (mode == tube ? curve (mode, 0.0) : 0.0);
+            in += x * x; out += y * y;
+        }
+        double mean = 0;
+        if (mode == tube) { for (int i = 0; i < n; ++i) mean += curve (mode, k * ref * std::sin (2.0 * pi * (i + 0.5) / n)); mean /= n; out -= n * mean * mean; }
+        return (float) std::sqrt (in / std::max (out, 1.0e-12));
     }
 
     void shapeBlock (float* const* ch, int numCh, int n)
@@ -87,7 +95,9 @@ public:
             const float k = driveS.next();
             float w[3];
             for (int m = 0; m < 3; ++m) w[m] = modeW[m].next();
-            if ((i & 31) == 0) for (int m = 0; m < 3; ++m) if (w[m] > 1.0e-5f) mk[m] = makeup (m, k);
+            if ((i & 31) == 0)
+                for (int m = 0; m < 3; ++m)
+                    if (w[m] > 1.0e-5f && k != mkFor[m]) { mk[m] = makeup (m, k); mkFor[m] = k; }
             for (int c = 0; c < numCh; ++c)
             {
                 const double u = (double) k * ch[c][i], u1 = prevU[c], du = u - u1;
@@ -126,7 +136,7 @@ private:
     Params p;
     Smoothed driveS, outS, mixS, toneS;
     Smoothed modeW[3];
-    float mk[3] = { 1, 1, 1 };
+    float mk[3] = { 1, 1, 1 }, mkFor[3] = { -1, -1, -1 };
     double prevU[2] = { 0, 0 };
     std::array<DcBlock, 2> dc;
     std::array<Svf, 2> lo, hi;
@@ -173,6 +183,14 @@ public:
     double lfoPhase() const { return lfo.phase; }
     float currentCutoff() const { return curCut; }
     static double qFor (float reso, int slope) { return 0.7071 * std::pow (10.0, reso * 27.0 / 20.0 / (slope >= 24 ? 2.0 : 1.0)); }
+    // the Q of each section: 24 dB low / high pass is a Butterworth pair (-3 dB at the cutoff) with the resonance
+    // on its second section, so full resonance peaks as high as the 12 dB one
+    static double sectionQ (int type, int slope, float reso, int section)
+    {
+        if (slope < 24) return qFor (reso, 12);
+        if (type == lp || type == hp) return section == 0 ? 0.5412 : 1.3066 * std::pow (10.0, reso * 27.0 / 20.0);
+        return qFor (reso, 24);
+    }
 
     void process (float* const* ch, int numCh, int n)
     {
@@ -196,12 +214,11 @@ public:
             {
                 countdown = 4;
                 curCut = clampv (std::exp2 (lc + dep * 3.0f * lv), 20.0f, (float) (sr * 0.45));
-                const double q = qFor (r, slope);
                 for (int c = 0; c < 2; ++c)
                     for (int s = 0; s < ns; ++s)
                     {
                         Svf tmp;
-                        tmp.set (t, sr, curCut, q);
+                        tmp.set (t, sr, curCut, sectionQ (type, slope, r, s));
                         auto& d = st[(size_t) c][(size_t) s];
                         d.a1 = tmp.a1; d.a2 = tmp.a2; d.a3 = tmp.a3; d.m0 = tmp.m0; d.m1 = tmp.m1; d.m2 = tmp.m2;
                     }
@@ -262,7 +279,9 @@ public:
         // L' = M + wS, R' = M - wS with M = (L+R)/2, S = (L-R)/2
         const float mL = 0.5f * (1 + w), mR = 0.5f * (1 - w);
         const float A = mL * a + mR * c, B = mL * b + mR * d, C = mR * a + mL * c, D = mR * b + mL * d;
-        const float pl = std::cos ((p.pan + 1.0f) * pif * 0.25f) * 1.41421356f, pr = std::sin ((p.pan + 1.0f) * pif * 0.25f) * 1.41421356f;
+        // balance: the side you pan towards stays as it is, the other fades out
+        const float pan = clampv (p.pan, -1.0f, 1.0f);
+        const float pl = pan <= 0.0f ? 1.0f : std::cos (pan * pif * 0.5f), pr = pan >= 0.0f ? 1.0f : std::cos (-pan * pif * 0.5f);
         const float g = dbToGain (p.gainDb);
         mat[0].set (A * pl * g); mat[1].set (B * pl * g); mat[2].set (C * pr * g); mat[3].set (D * pr * g);
     }
@@ -284,8 +303,9 @@ private:
 
 //==============================================================================
 // Pitch detection (YIN, de Cheveigne & Kawahara 2002), then the period is refined to a fraction of a sample by
-// finding where the signal best matches itself shifted (cubic interpolation, golden-section search), which keeps
-// high notes accurate to a fraction of a cent. Returns 0 when nothing clear is playing.
+// finding where the signal correlates best with itself shifted, normalized by the energy of both parts (so a note
+// fading away doesn't pull the reading sharp), with cubic interpolation and a golden-section search: accurate to a
+// fraction of a cent. Returns 0 when nothing clear is playing.
 inline float detectPitch (const float* x, int n, double sr, float minHz = 25, float maxHz = 1500)
 {
     const int tauMin = std::max (2, (int) (sr / maxHz)), tauMax = std::min (n / 2, (int) (sr / minHz));
@@ -318,21 +338,21 @@ inline float detectPitch (const float* x, int n, double sr, float minHz = 25, fl
             break;
         }
     if (best < 0) return 0;
-    // how far apart the signal and itself shifted by tau (fractional) are
+    // how unlike itself shifted by tau (fractional) the signal is: 1 - normalized correlation
     const int Wr = n - tauMax - 3;
     auto diffAt = [&] (double tau)
     {
         const int k = (int) std::floor (tau);
         const float f = (float) (tau - k);
-        double sum = 0;
+        double xy = 0, xx = 0, yy = 0;
         for (int i = 1; i < Wr; ++i)
         {
             const float xm1 = x[i + k - 1], x0 = x[i + k], x1 = x[i + k + 1], x2 = x[i + k + 2];
             const float c1 = 0.5f * (x1 - xm1), c2 = xm1 - 2.5f * x0 + 2.0f * x1 - 0.5f * x2, c3 = 0.5f * (x2 - xm1) + 1.5f * (x0 - x1);
-            const double v = x[i] - (((c3 * f + c2) * f + c1) * f + x0);
-            sum += v * v;
+            const double y = ((c3 * f + c2) * f + c1) * f + x0;
+            xy += x[i] * y; xx += (double) x[i] * x[i]; yy += y * y;
         }
-        return sum;
+        return 1.0 - xy / std::sqrt (std::max (xx * yy, 1.0e-30));
     };
     double lo = best - 1.0, hi = best + 1.0;
     const double gr = 0.6180339887498949;
@@ -344,4 +364,64 @@ inline float detectPitch (const float* x, int n, double sr, float minHz = 25, fl
     }
     return (float) (sr / (0.5 * (lo + hi)));
 }
+//==============================================================================
+// What the tuner shows, from pitch readings 30 times a second: a new note must hold for a few readings before
+// it is shown (a pick attack can fool any detector for a moment), the frequency is smoothed, and in Guitar or
+// Bass mode the note is the nearest open string. Plain C++ so it can be tested on its own.
+struct NoteTracker
+{
+    float hz = 0, cents = 0, shown = 0;
+    int midi = -1, stringIndex = -1;      // stringIndex: which string (0 = lowest), in Guitar / Bass mode
+    float refHz = 110;                    // the target note's frequency (for the reference tone)
+
+    static const int* strings (int mode, int& count)
+    {
+        static const int guitar[] = { 40, 45, 50, 55, 59, 64 }, bass[] = { 28, 33, 38, 43 };
+        count = mode == 1 ? 6 : mode == 2 ? 4 : 0;
+        return mode == 1 ? guitar : bass;
+    }
+
+    // f: this reading (0 = nothing clear), a4: the A4 reference, mode: 0 chromatic, 1 guitar, 2 bass
+    void update (float f, float a4, int mode)
+    {
+        bool accept = false;
+        if (f > 0)
+        {
+            quiet = 0;
+            if (hz > 0 && std::abs (1200.0f * std::log2 (f / hz)) < 60) { accept = true; candidateCount = 0; }
+            else
+            {
+                candidateCount = candidate > 0 && std::abs (1200.0f * std::log2 (f / candidate)) < 40 ? candidateCount + 1 : 1;
+                candidate = f;
+                if (candidateCount >= 3 || hz <= 0) { accept = true; hz = 0; candidateCount = 0; }
+            }
+        }
+        if (accept)
+        {
+            hz = hz > 0 ? hz + 0.4f * (f - hz) : f;
+            const float m = 69.0f + 12.0f * std::log2 (hz / a4);
+            int target = (int) std::lround (m);
+            stringIndex = -1;
+            int count = 0;
+            const int* s = strings (mode, count);
+            if (count > 0)
+            {
+                int best = 0;
+                for (int i = 1; i < count; ++i) if (std::abs (m - s[i]) < std::abs (m - s[best])) best = i;
+                target = s[best];
+                stringIndex = best;
+            }
+            if (midi != target) shown = clampv ((m - target) * 100.0f, -50.0f, 50.0f);   // a new note: no glide across
+            midi = target;
+            cents = clampv ((m - target) * 100.0f, -50.0f, 50.0f);
+            refHz = a4 * std::pow (2.0f, (target - 69) / 12.0f);
+        }
+        else if (f <= 0 && ++quiet > 20) { midi = -1; hz = 0; stringIndex = -1; }
+        shown += (cents - shown) * 0.35f;
+    }
+
+private:
+    float candidate = 0;
+    int quiet = 0, candidateCount = 0;
+};
 } // namespace obs::dsp

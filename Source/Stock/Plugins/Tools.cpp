@@ -78,6 +78,7 @@ public:
         aa[0].set (obs::dsp::Svf::lowPass, s, s * 0.05, 0.5412); aa[1].set (obs::dsp::Svf::lowPass, s, s * 0.05, 1.3066);
         aa[0].reset(); aa[1].reset(); accN = 0;
     }
+    void resetState() override { aa[0].reset(); aa[1].reset(); accN = 0; }
     void processStereo (float* l, float* r, int n) override
     {
         // a quarter of the sample rate is plenty for pitch: low-pass (so no overtone folds back), then keep every 4th sample
@@ -109,9 +110,10 @@ public:
     explicit TunerStage (Tuner& t) : tn (t) {}
     Tuner& tn;
     std::vector<float> buf = std::vector<float> (2048, 0.0f), tmp = std::vector<float> (4096);
-    float cents = 0, hz = 0, shown = 0, candidate = 0;
-    int midi = -1, quiet = 0, candidateCount = 0;
-    juce::String noteName, octave, stringText;
+    obs::dsp::NoteTracker tr;
+    float hz = 0, shown = 0;
+    int midi = -1;
+    juce::String noteName, octave;
     void tick (double) override
     {
         const int n = tn.fifo.pull (tmp.data(), nullptr, 2048);
@@ -121,46 +123,12 @@ public:
             std::memcpy (buf.data() + (2048 - n), tmp.data(), sizeof (float) * (size_t) n);
         }
         const float f = obs::dsp::detectPitch (buf.data(), 2048, tn.sampleRateNow() / 4.0, 25.0f, 1400.0f);
-        const float a4 = tn.get ("a4");
-        const int mode = tn.getChoice ("mode");
-        // a new note must hold for a few readings (a pick attack can fool any detector for a moment)
-        bool accept = false;
-        if (f > 0)
-        {
-            quiet = 0;
-            if (hz > 0 && std::abs (1200.0f * std::log2 (f / hz)) < 60) { accept = true; candidateCount = 0; }
-            else
-            {
-                candidateCount = candidate > 0 && std::abs (1200.0f * std::log2 (f / candidate)) < 40 ? candidateCount + 1 : 1;
-                candidate = f;
-                if (candidateCount >= 3 || hz <= 0) { accept = candidateCount >= 3 || hz <= 0; hz = 0; }
-            }
-        }
-        if (accept)
-        {
-            hz = hz > 0 ? hz + 0.4f * (f - hz) : f;
-            const float m = 69.0f + 12.0f * std::log2 (hz / a4);
-            int target = juce::roundToInt (m);
-            static const int guitar[] = { 40, 45, 50, 55, 59, 64 }, bass[] = { 28, 33, 38, 43 };
-            stringText = mode == 0 ? "chromatic" : "";
-            if (mode > 0)
-            {
-                const int* s = mode == 1 ? guitar : bass;
-                const int count = mode == 1 ? 6 : 4;
-                int best = 0;
-                for (int i = 1; i < count; ++i) if (std::abs (m - s[i]) < std::abs (m - s[best])) best = i;
-                target = s[best];
-                stringText = "string " + juce::String (count - best);
-            }
-            midi = target;
-            cents = juce::jlimit (-50.0f, 50.0f, (m - target) * 100.0f);
-            tn.refHz.store (a4 * std::pow (2.0f, (target - 69) / 12.0f));
-        }
-        else if (f <= 0 && ++quiet > 20) { midi = -1; hz = 0; }
+        tr.update (f, tn.get ("a4"), tn.getChoice ("mode"));
+        if (tr.midi >= 0) tn.refHz.store (tr.refHz);
+        midi = tr.midi; hz = tr.hz; shown = tr.shown;
         static const char* names[] = { "C", "C\xe2\x99\xaf", "D", "D\xe2\x99\xaf", "E", "F", "F\xe2\x99\xaf", "G", "G\xe2\x99\xaf", "A", "A\xe2\x99\xaf", "B" };
         noteName = midi >= 0 ? juce::String::fromUTF8 (names[midi % 12]) : juce::String ("-");
         octave = midi >= 0 ? juce::String (midi / 12 - 1) : juce::String();
-        shown += (cents - shown) * 0.35f;
     }
     void paintStage (juce::Graphics& g) override
     {
@@ -210,13 +178,11 @@ public:
         {
             static const char* gs[] = { "E", "A", "D", "G", "B", "E" };
             static const char* bs[] = { "E", "A", "D", "G" };
-            static const int gm[] = { 40, 45, 50, 55, 59, 64 }, bm[] = { 28, 33, 38, 43 };
             const int count = mode == 1 ? 6 : 4;
             const float gap = 46.0f, y = 292.0f, startX = cx - gap * (count - 1) * 0.5f;
             for (int i = 0; i < count; ++i)
             {
-                const int m = mode == 1 ? gm[i] : bm[i];
-                const bool on = live && midi == m;
+                const bool on = live && tr.stringIndex == i;
                 const juce::Point<float> c (startX + gap * i, y);
                 g.setColour (on ? (inTune ? C::blue : C::white) : C::grey3);
                 g.drawEllipse (c.x - 15, c.y - 15, 30, 30, on ? 2.0f : 1.2f);

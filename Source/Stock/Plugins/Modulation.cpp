@@ -12,6 +12,7 @@ class ModProcessor : public Processor
 {
 public:
     using Processor::Processor;
+    template <typename E> static void resetEngine (E& e) { if constexpr (requires { e.reset(); }) e.reset(); }
 };
 
 //==============================================================================
@@ -33,6 +34,7 @@ public:
     obs::dsp::Chorus::Params cur() const { obs::dsp::Chorus::Params p; p.rate = get ("rate"); p.depth = get ("depth"); p.width = get ("width"); p.mix = get ("mix"); p.voices = getChoice ("voices") + 2; return p; }
     void prepare (double s, int) override { eng.set (cur()); eng.prepare (s); }
     void processStereo (float* l, float* r, int n) override { eng.set (cur()); eng.process (l, r, n); }
+    void resetState() override { resetEngine (eng); }
     juce::AudioProcessorEditor* makeEditor() override;
 };
 
@@ -65,6 +67,7 @@ public:
     obs::dsp::Flanger::Params cur() const { obs::dsp::Flanger::Params p; p.rate = get ("rate"); p.depth = get ("depth"); p.delayMs = get ("delay"); p.feedback = get ("fb"); p.mix = get ("mix"); p.wide = getChoice ("stereo") == 1; return p; }
     void prepare (double s, int) override { eng.set (cur()); eng.prepare (s); }
     void processStereo (float* l, float* r, int n) override { eng.set (cur()); eng.process (l, r, n); }
+    void resetState() override { resetEngine (eng); }
     juce::AudioProcessorEditor* makeEditor() override;
 };
 
@@ -99,6 +102,7 @@ public:
     obs::dsp::Phaser::Params cur() const { obs::dsp::Phaser::Params p; p.rate = get ("rate"); p.depth = get ("depth"); p.feedback = get ("fb"); p.mix = get ("mix"); p.stages = stages(); return p; }
     void prepare (double s, int) override { eng.set (cur()); eng.prepare (s); }
     void processStereo (float* l, float* r, int n) override { eng.set (cur()); eng.process (l, r, n); }
+    void resetState() override { resetEngine (eng); }
     juce::AudioProcessorEditor* makeEditor() override;
 };
 
@@ -129,6 +133,7 @@ public:
     obs::dsp::Tremolo::Params cur() const { obs::dsp::Tremolo::Params p; p.rate = get ("rate"); p.depth = get ("depth"); p.stereo = get ("stereo"); p.shape = getChoice ("shape"); return p; }
     void prepare (double s, int) override { eng.set (cur()); eng.prepare (s); }
     void processStereo (float* l, float* r, int n) override { eng.set (cur()); eng.process (l, r, n); }
+    void resetState() override { resetEngine (eng); }
     juce::AudioProcessorEditor* makeEditor() override;
 };
 

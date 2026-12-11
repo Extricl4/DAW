@@ -23,6 +23,7 @@ public:
         set (p);
         makeupS.reset (makeupDb()); mixS.reset (p.mix); thrS.reset (p.thr); slopeS.reset (1.0f / p.ratio); kneeS.reset (p.knee);
     }
+    void reset() { gr = held = 0; hHead = hTail = 0; idx = 0; for (auto& f : sc) f.reset(); }
     void set (const Params& np)
     {
         p = np;
@@ -124,13 +125,13 @@ public:
         avg.assign ((size_t) D + 1, 1.0f); avgPos = 0; avgSum = (double) (D + 1);
         env = 1.0f;
         gainS.prepare (sr, 20); gainS.reset (dbToGain (gainDb));
-        // 4x interpolation kernels (16 taps each, Blackman-windowed sinc)
-        for (int ph = 1; ph < 4; ++ph)
+        // 8x interpolation kernels (16 taps each, Blackman-windowed sinc)
+        for (int ph = 1; ph < phases; ++ph)
         {
             double sum = 0;
             for (int k = 0; k < taps; ++k)
             {
-                const double t = tpDelay - k - ph / 4.0;
+                const double t = tpDelay - k - ph / (double) phases;
                 const double sinc = std::abs (t) < 1e-9 ? 1.0 : std::sin (pi * t) / (pi * t);
                 const double w = 0.42 + 0.5 * std::cos (pi * t / (tpDelay + 0.5)) + 0.08 * std::cos (2 * pi * t / (tpDelay + 0.5));
                 kern[ph - 1][k] = (float) (sinc * w);
@@ -141,6 +142,16 @@ public:
         setRelease (relMs);
     }
     int latencySamples() const { return latency; }
+    void reset()
+    {
+        for (auto& l : audio) l.reset();
+        for (auto& l : hist) l.reset();
+        ceilHist.reset();
+        for (int i = 0; i < latency + 4; ++i) ceilHist.push (ceiling);
+        head = tail = 0; idx = 0;
+        std::fill (avg.begin(), avg.end(), 1.0f); avgPos = 0; avgSum = (double) avg.size();
+        env = 1.0f;
+    }
     float gainNowDb() const        { return gainToDb (gainS.cur); }
     void setGainDb (float db)      { gainDb = db; gainS.set (dbToGain (db)); }
     void setCeilingDb (float db)   { ceilS.set (dbToGain (db)); }
@@ -169,11 +180,11 @@ public:
                 audio[(size_t) c].push (x);
                 float pk = std::abs (hist[(size_t) c].tap (tpDelay));
                 if (truePeak)
-                    for (int ph = 0; ph < 3; ++ph)
+                    for (int ph = 0; ph < phases - 1; ++ph)
                     {
                         float y = 0;
                         for (int k = 0; k < taps; ++k) y += kern[ph][k] * hist[(size_t) c].tap (k);
-                        pk = std::max (pk, std::abs (y) * 1.012f);     // a little margin for what 4x can't see
+                        pk = std::max (pk, std::abs (y) * 1.006f);     // a little margin for what 8x can't see
                     }
                 peak = std::max (peak, pk);
             }
@@ -214,7 +225,7 @@ public:
     float meterGr = 0, meterOut = -100;
 
 private:
-    static constexpr int tpDelay = 8, taps = 16;
+    static constexpr int tpDelay = 8, taps = 16, phases = 8;
     double sr = 48000;
     int D = 72, W = 73, latency = 80;
     std::array<DelayLine, 2> audio, hist;
@@ -227,7 +238,7 @@ private:
     double avgSum = 0;
     float env = 1, ceiling = 0.966f, relCoef = 0, relMs = 60, gainDb = 0;
     bool truePeak = true;
-    float kern[3][16] {};
+    float kern[phases - 1][taps] {};
     Smoothed gainS, ceilS;
 };
 
@@ -238,7 +249,8 @@ class Gate
 {
 public:
     struct Params { float thr = -45, range = -60, attMs = 0.5f, holdMs = 30, relMs = 150; };
-    void prepare (double sampleRate) { sr = sampleRate; det.prepare (sr, 0.05, 25); gDb = p.range; holdLeft = 0; open = false; set (p); soft = onePoleCoef (sr, 0.4); gLin = 0; }
+    void prepare (double sampleRate) { sr = sampleRate; det.prepare (sr, 0.05, 25); set (p); soft = onePoleCoef (sr, 0.4); reset(); }
+    void reset() { det.reset(); gDb = p.range <= -79.5f ? -120.0f : p.range; holdLeft = 0; open = false; gLin = 0; }
     void set (const Params& np)
     {
         p = np;

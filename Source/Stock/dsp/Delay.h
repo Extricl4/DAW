@@ -52,17 +52,18 @@ public:
             float d = timeS.next();
             const float wobDepth = wobS.next() * (float) (0.0035 * sr);
             float yL, yR;
+            // (this sample isn't written yet, so the newest one in the line is already 1 sample old)
             if (wobDepth > 1.0e-3f)
             {
                 d += wobDepth * (0.75f * wob.sine() + 0.25f * drift.sine()) + wobDepth;
-                yL = line[0].read (d); yR = line[1].read (d);
+                yL = line[0].read (d - 1.0f); yR = line[1].read (d - 1.0f);
             }
             else if (still)
             {
-                const int k = (int) std::lround (d);
+                const int k = (int) std::lround (d) - 1;
                 yL = line[0].tap (k); yR = line[1].tap (k);
             }
-            else { yL = line[0].read (d); yR = line[1].read (d); }
+            else { yL = line[0].read (d - 1.0f); yR = line[1].read (d - 1.0f); }
             const float fb = fbS.next();
             auto shape = [&] (int c, float v) { v = lc[c].process (v); if (p.toneHz < 19900.0f) v = hc[c].process (v); return v; };
             const float fL = shape (0, yL), fR = shape (1, yR);

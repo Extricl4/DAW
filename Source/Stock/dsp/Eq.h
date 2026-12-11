@@ -30,6 +30,8 @@ public:
         countdown = 0;
     }
 
+    void reset() { for (auto& b : bands) for (auto& c : b.sec) for (auto& s : c) s.reset(); }
+
     void setBand (int i, const Band& nb)
     {
         auto& b = bands[(size_t) i];
@@ -146,7 +148,7 @@ private:
         int numSec = 1, rampLeft = 0;
         bool dirty = true, switching = false;
     };
-    static constexpr int step = 8;
+    static constexpr int step = 32;     // filters worked out every 32 samples, and glided between
     void switchNow (State& b)
     {
         b.type = b.target.type; b.slope = b.target.slope;

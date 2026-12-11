@@ -162,6 +162,31 @@ int runTests (juce::String& report)
         for (int i = 0; i < inst->getParameters().size(); ++i)
             if (std::abs (inst->getParameters()[i]->getValue() - copy->getParameters()[i]->getValue()) > 1e-4f) same = false;
         check (same, d.name + ": settings saved and reloaded");
+        // a broken input (NaN) doesn't leave it silent; bigger blocks than announced are fine; reset forgets what rang
+        {
+            auto p = fm.createPluginInstance (d, 48000.0, 64, err);
+            p->setPlayConfigDetails (2, 2, 48000.0, 64);
+            p->prepareToPlay (48000.0, 64);
+            for (auto* q : p->getParameters())
+                if (auto* r = dynamic_cast<juce::RangedAudioParameter*> (q); r != nullptr && r->getParameterID() == "mute") r->setValueNotifyingHost (0.0f);
+            juce::AudioBuffer<float> big (2, 4096);
+            juce::MidiBuffer midi;
+            float after = 0;
+            bool finite = true;
+            for (int block = 0; block < 24; ++block)
+            {
+                for (int c = 0; c < 2; ++c) for (int i = 0; i < 4096; ++i) big.setSample (c, i, 0.3f * std::sin (0.031f * (float) (block * 4096 + i)));
+                if (block == 4) big.setSample (0, 100, std::numeric_limits<float>::quiet_NaN());
+                p->processBlock (big, midi);
+                for (int i = 0; i < 4096; ++i) finite = finite && std::isfinite (big.getSample (0, i));
+                if (block >= 20) after = juce::jmax (after, big.getMagnitude (0, 0, 4096));
+            }
+            check (finite && after > 0.01f, d.name + ": blocks 64x bigger than announced and a NaN in the input: keeps working (" + juce::String (juce::Decibels::gainToDecibels (after), 1) + " dB)");
+            p->reset();
+            big.clear();
+            p->processBlock (big, midi);
+            check (big.getMagnitude (0, 2400, 4096 - 2400) < 1.0e-4f, d.name + ": reset forgets what was still ringing");
+        }
         // a panel can be made
         std::unique_ptr<juce::AudioProcessorEditor> ed (inst->createEditorIfNeeded());
         check (ed != nullptr && ed->getWidth() > 300, d.name + ": opens its panel (" + juce::String (ed ? ed->getWidth() : 0) + " x " + juce::String (ed ? ed->getHeight() : 0) + ")");

@@ -26,18 +26,22 @@ inline float onePoleCoef (double sr, double ms)
 //==============================================================================
 // A parameter that glides to new values instead of jumping (no zipper noise or clicks). Two smoothing
 // stages in a row, so even the start of a glide is gentle (one stage alone starts with a kink).
+// (The glide runs in double precision: in float, a slow glide towards a big value - a delay time in samples -
+// stalls a few samples short, when each step becomes smaller than the number's resolution.)
 struct Smoothed
 {
-    float cur = 0.0f, mid = 0.0f, target = 0.0f, coef = 0.0f;
-    void prepare (double sr, double ms)   { coef = onePoleCoef (sr, ms * 0.5); }
-    void reset (float v)                  { cur = mid = target = v; }
+    float cur = 0.0f, target = 0.0f;
+    void prepare (double sr, double ms)   { coef = ms <= 0.0 ? 0.0 : std::exp (-1.0 / (0.001 * ms * 0.5 * sr)); }
+    void reset (float v)                  { cur = target = v; c = m = v; }
     void set (float v)                    { target = v; }
-    float next()                          { mid = target + coef * (mid - target); cur = mid + coef * (cur - mid); return cur; }
+    float next()                          { m = target + coef * (m - target); c = m + coef * (c - m); cur = (float) c; return cur; }
     bool moving() const
     {
-        const float tol = 1.0e-6f * (1.0f + std::abs (target));
-        return std::abs (cur - target) > tol || std::abs (mid - target) > tol;
+        const double tol = 1.0e-6 * (1.0 + std::abs ((double) target));
+        return std::abs (c - target) > tol || std::abs (m - target) > tol;
     }
+private:
+    double c = 0.0, m = 0.0, coef = 0.0;
 };
 
 //==============================================================================
@@ -115,6 +119,8 @@ struct Svf
         set (t, sr, freq, q, gainDb);
         Biquad bl = bilinearBiquad(), mt;
         if (! matchedBiquad (sr, mt)) return;
+        // well below the top of the range the matched design is the closer one anyway
+        if (pf < 0.2 * sr && freq < 0.2 * sr) { fromBiquad (mt.b0, mt.b1, mt.b2, mt.a1, mt.a2); return; }
         double eM = 0.0, eB = 0.0;
         auto dB = [] (double m2) { return std::max (-30.0, 10.0 * std::log10 (m2 + 1.0e-30)); };
         for (int i = 0; i <= 18; ++i)
@@ -181,11 +187,17 @@ struct Svf
         // zeros: least-squares fit of the squared magnitude (in Vicanek's phi form, where it is linear) to the
         // analog curve at 25 frequencies, 0 Hz and the top held tightly
         const double A0 = (1 + a1d + a2d) * (1 + a1d + a2d), A1 = (1 - a1d + a2d) * (1 - a1d + a2d), A2 = -4.0 * a2d;
-        constexpr int np = 25;
+        // 0 Hz, 17 points spread over the range, and 6 close around the centre (so narrow bands are followed too)
+        constexpr int nSpread = 17, nNear = 6, np = 1 + nSpread + nNear;
         double ph[np][3], T[np], Tmax = 0.0;
+        const double ratio = std::pow (sr * 0.5 / 20.0, 1.0 / (nSpread - 1)), fc = std::min (pf, sr * 0.45);
+        static constexpr double near[nNear] = { 0.7, 0.82, 0.92, 1.0, 1.1, 1.25 };
+        double fNext = 20.0;
         for (int i = 0; i < np; ++i)
         {
-            const double f = i == 0 ? 0.0 : 20.0 * std::pow (sr * 0.5 / 20.0, (i - 1) / (double) (np - 2));
+            double f = 0.0;
+            if (i > 0 && i <= nSpread) { f = fNext; fNext *= ratio; }
+            else if (i > nSpread) f = std::min (fc * near[i - nSpread - 1], sr * 0.5);
             const double w = 2.0 * pi * std::min (f, sr * 0.5) / sr, s2 = std::sin (w * 0.5);
             ph[i][1] = s2 * s2; ph[i][0] = 1.0 - ph[i][1]; ph[i][2] = 4.0 * ph[i][0] * ph[i][1];
             T[i] = analogMag2 (f) * (A0 * ph[i][0] + A1 * ph[i][1] + A2 * ph[i][2]);
@@ -196,7 +208,7 @@ struct Svf
         {
             // relative error (so every level counts the same), ignoring what is 30 dB below the loudest part
             double wt = 1.0 / std::max (T[i], 1.0e-3 * Tmax);
-            if (i == 0 || i == np - 1) wt *= 30.0;
+            if (i == 0 || i == nSpread) wt *= 30.0;       // 0 Hz and the top held tightly
             wt *= wt;
             for (int r = 0; r < 3; ++r)
             {

@@ -53,6 +53,7 @@ public:
     }
     void apply() { for (int b = 0; b < 9; ++b) eng.setBand (b, band (b)); eng.setOutputDb (get ("out")); }
     void prepare (double s, int) override { apply(); eng.prepare (s); }
+    void resetState() override { eng.reset(); }
     void processStereo (float* l, float* r, int n) override
     {
         apply();
@@ -161,6 +162,10 @@ public:
         g.setColour (juce::Colour (0xff202225)); g.strokePath (minor, juce::PathStrokeType (1.0f));
         g.setColour (juce::Colour (0xff2c2e32)); g.strokePath (major, juce::PathStrokeType (1.0f));
         g.setColour (C::grey4); g.drawHorizontalLine ((int) Y (0), x0, x1);
+        // the curves (inside the graph, however steep a cut is)
+        {
+        juce::Graphics::ScopedSaveState clipCurves (g);
+        g.reduceClipRegion (juce::Rectangle<float> (x0 - 2, yTop - 40, x1 - x0 + 4, yBot - yTop + 40).toNearestInt());
         // the selected band's own shape
         if (eq.band (sel).on)
         {
@@ -178,6 +183,7 @@ public:
             if (i == 0) tot.startNewSubPath (X (freqs[i]), y); else tot.lineTo (X (freqs[i]), y);
         }
         g.setColour (C::white); g.strokePath (tot, juce::PathStrokeType (2.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        }
         // labels
         g.setFont (mono (10.0f)); g.setColour (C::faint);
         for (auto [f, t] : { std::pair<float, const char*> { 50, "50" }, { 100, "100" }, { 200, "200" }, { 500, "500" }, { 1000, "1k" }, { 2000, "2k" }, { 5000, "5k" }, { 10000, "10k" } })
@@ -354,7 +360,7 @@ juce::AudioProcessorEditor* Eq::makeEditor()
         q.setParameter (param (bandId (b, "q").toRawUTF8()), "Q");
         const int t = band (b).type;
         const bool cut = t == 0 || t == 5;
-        gn.setVisible (! cut);
+        gn.setVisible (t == 1 || t == 2 || t == 4);      // (a notch or a cut has no gain)
         slopeCell.setVisible (cut);
         slope.rebind (param (bandId (b, "slope").toRawUTF8()));
         active.rebind (param (bandId (b, "on").toRawUTF8()));
@@ -363,6 +369,12 @@ juce::AudioProcessorEditor* Eq::makeEditor()
     };
     stage->onSelect = bind;
     picker.onSelect = bind;
+    // the selected band's type changed some other way (automation, undo): show the right controls
+    ed->ticks.push_back ([this, stage, bind, last = -1] () mutable
+    {
+        const int t = band (stage->sel).type * 16 + stage->sel;
+        if (t != last) { last = t; bind(); }
+    });
     ed->finish();
     bind();
     return ed;
@@ -396,6 +408,7 @@ public:
         return p;
     }
     void prepare (double s, int) override { eng.set (cur()); eng.prepare (s); }
+    void resetState() override { eng.reset(); }
     void processStereo (float* l, float* r, int n) override
     {
         eng.set (cur());
@@ -418,15 +431,25 @@ public:
     juce::Rectangle<float> plot() const { return getLocalBounds().toFloat().reduced (16.0f, 12.0f).withTrimmedBottom (14.0f).withTrimmedRight (26.0f); }
     float X (float f) const { auto r = plot(); return r.getX() + std::log (f / 20.0f) / std::log (1000.0f) * r.getWidth(); }
     float Y (float d) const { auto r = plot(); return r.getY() + (24.0f - juce::jlimit (-36.0f, 24.0f, d)) / 60.0f * r.getHeight(); }
-    float dbAt (float f, float cutoff) const
+    // the curve (dB at each of `freqs`) with the cutoff at `cutoff`
+    std::vector<float> curveAt (float cutoff) const
     {
-        const int type = fl.getChoice ("type"), stages = fl.getChoice ("slope") == 1 ? 2 : 1;
+        const int type = fl.getChoice ("type"), slope = fl.getChoice ("slope") == 1 ? 24 : 12;
         const float mix = fl.get ("mix");
-        obs::dsp::Svf s;
-        s.set (type == 0 ? obs::dsp::Svf::lowPass : type == 1 ? obs::dsp::Svf::highPass : type == 2 ? obs::dsp::Svf::bandPass : obs::dsp::Svf::notch,
-               fl.sampleRateNow(), cutoff, obs::dsp::MultiFilter::qFor (fl.get ("reso"), stages == 2 ? 24 : 12));
-        const double m = std::pow (std::abs (s.response (f, fl.sampleRateNow())), (double) stages) * mix + (1 - mix);
-        return (float) (20 * std::log10 (std::max (m, 1e-6)));
+        const double sr = fl.sampleRateNow();
+        obs::dsp::Svf s[2];
+        for (int sec = 0; sec < 2; ++sec)
+            s[sec].set (type == 0 ? obs::dsp::Svf::lowPass : type == 1 ? obs::dsp::Svf::highPass : type == 2 ? obs::dsp::Svf::bandPass : obs::dsp::Svf::notch,
+                        sr, cutoff, obs::dsp::MultiFilter::sectionQ (type, slope, fl.get ("reso"), sec));
+        std::vector<float> out (freqs.size());
+        for (size_t i = 0; i < freqs.size(); ++i)
+        {
+            double m = std::abs (s[0].response (freqs[i], sr));
+            if (slope == 24) m *= std::abs (s[1].response (freqs[i], sr));
+            m = m * mix + (1 - mix);
+            out[i] = (float) (20 * std::log10 (std::max (m, 1e-6)));
+        }
+        return out;
     }
     void paintStage (juce::Graphics& g) override
     {
@@ -447,22 +470,25 @@ public:
         const float base = fl.get ("cutoff"), depth = fl.get ("lfoDepth");
         if (depth > 0.001f)
         {
-            const float a = juce::jlimit (20.0f, 20000.0f, base * std::exp2 (-3.0f * depth)), b = juce::jlimit (20.0f, 20000.0f, base * std::exp2 (3.0f * depth));
-            juce::Path band;
-            for (size_t i = 0; i < freqs.size(); ++i)
+            // everything the curve passes through as the LFO sweeps it
+            std::vector<float> hi (freqs.size(), -100.0f), lo (freqs.size(), 100.0f);
+            for (int k = 0; k <= 60; ++k)
             {
-                const float y = Y (juce::jmax (dbAt (freqs[i], a), dbAt (freqs[i], b)));
-                if (i == 0) band.startNewSubPath (X (freqs[i]), y); else band.lineTo (X (freqs[i]), y);
+                const auto cv = curveAt (juce::jlimit (20.0f, 20000.0f, base * std::exp2 (3.0f * depth * (k / 30.0f - 1.0f))));
+                for (size_t i = 0; i < freqs.size(); ++i) { hi[i] = juce::jmax (hi[i], cv[i]); lo[i] = juce::jmin (lo[i], cv[i]); }
             }
-            for (size_t i = freqs.size(); i-- > 0;) band.lineTo (X (freqs[i]), Y (juce::jmin (dbAt (freqs[i], a), dbAt (freqs[i], b))));
+            juce::Path band;
+            for (size_t i = 0; i < freqs.size(); ++i) if (i == 0) band.startNewSubPath (X (freqs[i]), Y (hi[i])); else band.lineTo (X (freqs[i]), Y (hi[i]));
+            for (size_t i = freqs.size(); i-- > 0;) band.lineTo (X (freqs[i]), Y (lo[i]));
             band.closeSubPath();
             g.setColour (juce::Colour (0xff25272b)); g.fillPath (band);
         }
         const float cut = fl.cutNow.load();
+        const auto now = curveAt (cut);
         juce::Path line, area;
         for (size_t i = 0; i < freqs.size(); ++i)
         {
-            const float x = X (freqs[i]), y = Y (dbAt (freqs[i], cut));
+            const float x = X (freqs[i]), y = Y (now[i]);
             if (i == 0) { line.startNewSubPath (x, y); area.startNewSubPath (x, r.getBottom()); }
             else line.lineTo (x, y);
             area.lineTo (x, y);
@@ -524,7 +550,7 @@ public:
         p.choice ("mode", "Character", { "Tape", "Tube", "Clip" }, 0);
         p.real ("drive", "Drive", 0, 36, 12, Fmt::gain);
         p.real ("tone", "Tone", -1, 1, 0, Fmt::tilt);
-        p.real ("out", "Output", -24, 6, -4, Fmt::gain);
+        p.real ("out", "Output", -24, 6, 0, Fmt::gain);
         p.real ("mix", "Mix", 0, 1, 1, Fmt::pct);
         return p;
     }
@@ -535,21 +561,29 @@ public:
     juce::AudioBuffer<float> dry;
     int lat = 0;
     obs::dsp::Saturation::Params cur() const { obs::dsp::Saturation::Params p; p.mode = getChoice ("mode"); p.driveDb = get ("drive"); p.tone = get ("tone"); p.outDb = get ("out"); p.mix = get ("mix"); return p; }
+    int chunk = 512;
     void prepare (double s, int maxBlock) override
     {
+        chunk = juce::jmax (1, maxBlock);
         os = std::make_unique<juce::dsp::Oversampling<float>> (2, 2, juce::dsp::Oversampling<float>::filterHalfBandFIREquiripple, true, true);
-        os->initProcessing ((size_t) maxBlock);
+        os->initProcessing ((size_t) chunk);
         lat = juce::roundToInt (os->getLatencyInSamples());
         setLatencySamples (lat);
         for (auto& d : dryDelay) d.prepare (lat + 4);
-        dry.setSize (2, maxBlock);
+        dry.setSize (2, chunk);
         eng.set (cur());
         eng.prepare (s, s * 4);
     }
+    void resetState() override { eng.reset(); if (os != nullptr) os->reset(); for (auto& d : dryDelay) d.reset(); }
     void processStereo (float* l, float* r, int n) override
     {
         eng.set (cur());
-        if (dry.getNumSamples() < n) dry.setSize (2, n);
+        // (in pieces no longer than the oversampler was set up for, whatever the host sends)
+        for (int done = 0; done < n; done += chunk)
+            processChunk (l + done, r + done, juce::jmin (chunk, n - done));
+    }
+    void processChunk (float* l, float* r, int n)
+    {
         float* io[2] = { l, r };
         for (int c = 0; c < 2; ++c)
             for (int i = 0; i < n; ++i) { dryDelay[(size_t) c].push (io[c][i]); dry.setSample (c, i, dryDelay[(size_t) c].tap (lat)); }

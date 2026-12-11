@@ -138,7 +138,7 @@ void Dial::mouseDoubleClick (const juce::MouseEvent&)
 
 void Dial::mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails& w)
 {
-    if (param == nullptr) return;
+    if (param == nullptr || w.deltaY == 0.0f) return;     // (sideways scrolling isn't for dials)
     setNorm (norm + (w.deltaY > 0 ? 1.0f : -1.0f) * (std::abs (w.deltaY) > 0.2f ? 0.02f : 0.01f), false);
 }
 

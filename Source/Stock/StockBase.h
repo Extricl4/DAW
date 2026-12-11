@@ -86,6 +86,7 @@ public:
     virtual double tailSeconds() const             { return 0.0; }
     virtual juce::AudioProcessorEditor* makeEditor() = 0;
     virtual void stateRestored() {}
+    virtual void resetState() {}                                      // forget everything still ringing (no allocation)
 
     // meters for the panel
     PeakHold inPeak, outPeak, grPeak;
@@ -96,6 +97,7 @@ public:
     void fillInPluginDescription (juce::PluginDescription&) const override;
     void prepareToPlay (double, int) override;
     void releaseResources() override {}
+    void reset() override                          { resetState(); }
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
     using juce::AudioProcessor::processBlock;
     bool isBusesLayoutSupported (const BusesLayout&) const override;
