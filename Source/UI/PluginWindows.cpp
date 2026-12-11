@@ -222,6 +222,7 @@ std::unique_ptr<juce::Component> AppUIBehaviour::createPluginWindow (te::PluginW
                 return {};          // the plugin failed to load: nothing to show
         CrashReport::Doing doing ("Opening the window of " + ws->plugin.getName());
         auto w = std::make_unique<PluginWindow> (ws->plugin);
+        CrashReport::reinstall();
         if (w->hasEditor())
             return w;
     }

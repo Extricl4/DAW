@@ -17,22 +17,11 @@ void makeDemoProject (Session&);
 namespace
 {
     juce::File crashLogFile, runningFlag;
+    struct AliveTimer : juce::Timer { void timerCallback() override { CrashReport::alive(); } } aliveTimer;   // (the freeze watch)
 
     // If the app crashes: a short report of where, then the project as it is in memory goes to its backup
     // file, which is offered the next time it starts.
-    void onCrash (void* exceptionPointers)
-    {
-        static std::atomic<bool> once { false };
-        if (once.exchange (true))
-            return;
-        CrashReport::endAfter (8000);          // whatever happens below (a crash can leave things locked), it never hangs
-        juce::String report;
-        report << APP_NAME << " " << (Updater::thisBuild() > 0 ? "build " + juce::String (Updater::thisBuild()) : juce::String ("development build"))
-               << " crashed " << juce::Time::getCurrentTime().toString (true, true, true, true) << "\n\n"
-               << CrashReport::describe (exceptionPointers);
-        crashLogFile.replaceWithText (report);
-        Session::emergencySave();
-    }
+    // (crashes are written down by CrashReport: see Core/CrashReport.h)
 }
 
 class MainWindow : public juce::DocumentWindow
@@ -212,7 +201,19 @@ public:
         settingsDir.createDirectory();
         crashLogFile = settingsDir.getChildFile ("CrashLog.txt");
         runningFlag = settingsDir.getChildFile ("Starting.txt");
-        juce::SystemStats::setApplicationCrashHandler (onCrash);
+        // crash and freeze reports: one file each in Documents/Obsidian DAW/Crash reports, the newest also in CrashLog.txt
+        CrashReport::setup (juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile (APP_NAME).getChildFile ("Crash reports"),
+                            crashLogFile,
+                            juce::String (APP_NAME) + " " + (Updater::thisBuild() > 0 ? "build " + juce::String (Updater::thisBuild()) : juce::String ("development build")),
+                            [] { Session::emergencySave(); });
+        CrashReport::install();
+        const bool quietRun = commandLine.contains ("--uitest") || commandLine.contains ("--stress") || commandLine.contains ("--bench")
+                           || commandLine.contains ("--selftest") || commandLine.contains ("--demo");
+        if (! quietRun || commandLine.contains ("--freezewatch"))
+        {
+            CrashReport::watchForFreezes (10);
+            aliveTimer.startTimer (250);
+        }
         juce::LookAndFeel::setDefaultLookAndFeel (&startupLook);
 
         auto ui = std::make_unique<AppUIBehaviour>();
@@ -296,13 +297,15 @@ public:
                 toOpen = juce::File();
         }
 
-        // a crash report from last time
+        // a crash (or a freeze it never came back from) last time
         if (crashLogFile.existsAsFile() && crashLogFile.getLastModificationTime().toMilliseconds() > props->getValue ("crashSeen").getLargeIntValue())
         {
             props->setValue ("crashSeen", juce::String (crashLogFile.getLastModificationTime().toMilliseconds()));
             props->saveIfNeeded();
-            session->startupNote << APP_NAME << " crashed last time. A report of where it happened was saved here:\n"
-                                 << crashLogFile.getFullPathName() << "\n\n";
+            const auto text = crashLogFile.loadFileAsString();
+            if (! text.contains ("It came back by itself"))
+                session->startupNote << APP_NAME << (text.contains (": freeze ") ? " stopped responding" : " crashed") << " last time. A report was saved here:\n"
+                                     << crashLogFile.getFullPathName() << "\n\n";
         }
 
         if (commandLine.contains ("--demo"))
@@ -383,6 +386,8 @@ public:
         if (startWindowFirst)
             juce::MessageManager::callAsync ([this] { if (window != nullptr && window->main != nullptr) window->main->showStartWindow(); });
 
+        if (commandLine.contains ("--freezetest"))         // for testing the freeze report: the main thread stuck for 14 s, then back
+            juce::Timer::callAfterDelay (1500, [] { CrashReport::Doing d ("Testing a freeze"); juce::Thread::sleep (14000); });
         if (commandLine.contains ("--crashtest"))          // for testing the crash report and the backup
             juce::Timer::callAfterDelay (2500, [] { volatile int* p = nullptr; *p = 1; });
 
@@ -420,6 +425,8 @@ public:
 
     void shutdown() override
     {
+        aliveTimer.stopTimer();
+        CrashReport::stopWatching();
         runningFlag.deleteFile();
         if (session != nullptr) session->autosaveFile().deleteFile();   // closed properly: the backup isn't needed
         const auto project = session != nullptr ? session->getFile() : juce::File();

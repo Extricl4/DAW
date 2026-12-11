@@ -200,6 +200,7 @@ void MainComponent::editChanged()
     rollFollows = {};
     editor.editChanged();
     view.selectTrack (session.tracks().getFirst());
+    CrashReport::reinstall();               // (the project's plugins just loaded: one may have swapped the crash handler)
     session.edit().setCountInMode ((te::Edit::CountIn) juce::jlimit (0, 2, settings.getIntValue ("countIn", 1)));   // Settings > Recording
     top.refresh();
     bottom.refresh();
@@ -842,6 +843,7 @@ void MainComponent::addPluginByKey (const juce::String& key, te::AudioTrack* tar
             CrashReport::Doing doing ("Loading " + desc.name + " (" + desc.manufacturerName + ") on the master");
             pl = session.addMasterPlugin (desc, index);
         }
+        CrashReport::reinstall();           // (a plugin can swap the crash handler for its own as it loads)
         if (auto* ext = dynamic_cast<te::ExternalPlugin*> (pl.get()); ext != nullptr && ext->getAudioPluginInstance() == nullptr)
         {
             ext->deleteFromParent();
@@ -883,6 +885,7 @@ void MainComponent::addPluginByKey (const juce::String& key, te::AudioTrack* tar
         CrashReport::Doing doing ("Loading " + (builtIn ? id : desc.name + " (" + desc.manufacturerName + ", " + desc.pluginFormatName + ")"));
         pl = builtIn ? session.addBuiltIn (*target, id, instrument ? -1 : index) : session.addPlugin (*target, desc, instrument ? -1 : index);
     }
+    CrashReport::reinstall();               // (a plugin can swap the crash handler for its own as it loads)
     view.selectTrack (target);
 
     // a VST3 that won't load (missing, broken, or plugins are off): say so instead of showing nothing
