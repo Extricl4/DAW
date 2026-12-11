@@ -471,7 +471,7 @@ namespace
             hr (g, lay.hr.getX(), lay.hr.getY(), lay.hr.getWidth());
             g.setColour (Theme::text);
             g.setFont (Theme::font (12.5f));
-            g.drawText ("Play the selected track from my MIDI keyboard", lay.row, juce::Justification::centredLeft, true);
+            g.drawText ("Play the selected track", lay.row, juce::Justification::centredLeft, true);
         }
         void resized() override
         {
@@ -1012,6 +1012,9 @@ namespace
             k ("Back to where playback started", { "Num 0" });
             k ("Back to bar 1", { "Num 0", "Num 0" });
             k ("Back to the start", { "Home" });
+            k ("Add a marker at the playhead", { "Ctrl", "M" });
+            k ("Go to marker 1 to 9", { "Num 1-9" });
+            k ("Previous / next marker", { "Ctrl", juce::String::fromUTF8 ("\xe2\x86\x90 / \xe2\x86\x92") });
             k ("Selected notes a half step up / down", { "Home", "End" });
             k ("Undo", { "Ctrl", "Z" });
             k ("Redo", { "Ctrl", "Y" });
@@ -1230,8 +1233,8 @@ namespace
                 slbl (g, L.extras, "EXTRAS");
                 g.setColour (Theme::soft);
                 g.setFont (Theme::font (12.0f));
-                g.drawText ("Make it as loud as it can go without clipping", L.normLbl, juce::Justification::centredLeft, true);
-                g.drawText ("Let reverb and delay ring out at the end", L.tailLbl, juce::Justification::centredLeft, true);
+                g.drawText ("Normalize", L.normLbl, juce::Justification::centredLeft, true);
+                g.drawText ("Include effect tails", L.tailLbl, juce::Justification::centredLeft, true);
                 // .esum
                 g.setColour (Theme::field);
                 g.fillRoundedRectangle (L.sum.toFloat(), 7.0f);

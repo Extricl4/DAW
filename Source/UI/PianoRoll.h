@@ -39,6 +39,7 @@ public:
 
 private:
     friend class StressTest;
+    friend class UITest;
     friend class Bench;
     enum class Tool { select, draw, erase };
     enum class Mode { none, move, resize, box, erase, velocity, draw, keys, laneSize, scrub };
@@ -62,6 +63,17 @@ private:
     DButton velTab { DButton::Kind::ibPanel, "bottom" };       // its own window: shows / hides the velocity lane
     DButton namesBtn { DButton::Kind::btn, "Note names" };      // names on the notes / on the keys (a menu)
     bool namesOnNotes = true, namesOnKeys = true;
+    // drum kits: what each key plays (the plugin's own names, else the General MIDI drum map) in a column left of
+    // the keys; drum mode draws each hit as a diamond, like Cubase's drum editor
+    std::array<juce::String, 128> drumNames;
+    bool hasDrumNames = false, drumMode = false;
+    const void* drumsFor = nullptr;                // the instrument the names were read from
+    int namesW = 0;                                // the names column
+    DButton drumBtn { DButton::Kind::ib, {}, "M12 3.5l8 8.5-8 8.5-8-8.5z" };
+    void updateDrums (bool force = false);         // the part or its instrument changed
+    void setDrumMode (bool on, bool remember);
+    void layoutKeys();
+    int pianoW() const                         { return keyW - namesW; }
     bool showVel = false;
     int laneH = 130;                           // the velocity lane's height in its own window (drag its top edge)
     static constexpr int tabsH = 0;            // (no tab bar any more: the velocity lane has a button in the top bar)
@@ -122,7 +134,7 @@ private:
     void stopNotes();
     te::AudioTrack::Ptr soundingTrack;
     struct Releaser : juce::Timer { std::function<void()> fn; void timerCallback() override { stopTimer(); if (fn) fn(); } } releaser;
-    int velocityAtKey (int x) const            { return juce::jlimit (30, 127, 30 + (int) std::round (97.0 * juce::jlimit (0, keyW, x) / juce::jmax (1, keyW))); }
+    int velocityAtKey (int x) const            { return juce::jlimit (30, 127, 30 + (int) std::round (97.0 * juce::jlimit (0, pianoW(), x - namesW) / juce::jmax (1, pianoW()))); }
     void fit();
     juce::UndoManager* um()                    { return &view.session.edit().getUndoManager(); }
 

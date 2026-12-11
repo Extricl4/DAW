@@ -55,6 +55,7 @@ MainComponent::MainComponent (Session& s, juce::PropertiesFile& p) : session (s)
     };
 
     headers.onMenu = [this] (const juce::MouseEvent&, te::AudioTrack* t) { trackMenu (t); };
+    headers.onFolderMenu = [this] (te::AudioTrack& t) { view.selectTrack (&t); trackMenu (&t); };
     headers.onOpenChain = [this] (te::AudioTrack& t)
     {
         // the track's chain button: select it, open the Chain tab
@@ -269,7 +270,6 @@ void MainComponent::FocusFollower::mouseDown (const juce::MouseEvent& e)
 void MainComponent::SongEnd::timerCallback()
 {
     if (! mc.session.hasEdit()) return;
-    mc.session.holdPlayhead();
     auto& tc = mc.session.transport();
     const auto end = mc.view.endTime();
     const bool loopsBeforeEnd = tc.looping && tc.getLoopRange().getEnd() <= end && tc.getLoopRange().getLength() > te::TimeDuration();
@@ -296,6 +296,11 @@ void MainComponent::SongEnd::timerCallback()
                     c->setEnd (end, true);
             }
     }
+    // light when nothing moves: a few times a second; quick while playing, recording, cutting a take or holding the playhead
+    const bool busy = tc.isPlaying() || tc.isRecording() || trimTicks > 0;
+    const int want = busy ? 30 : 4;
+    if (getTimerInterval() != 1000 / want)
+        startTimerHz (want);
 }
 
 void MainComponent::timerCallback()
@@ -462,6 +467,14 @@ void MainComponent::mouseDrag (const juce::MouseEvent&) {}
 void MainComponent::mouseDown (const juce::MouseEvent&)
 {
     grabKeyboardFocus();
+}
+
+void MainComponent::goToBeat (double beat)
+{
+    session.setPlayhead (view.clampedTime (beat));
+    const auto x = view.beatToX (view.toBeat (session.transport().getPosition()));
+    if (x < 0 || x > arrange.lanes.getWidth() - 20)
+        arrange.scrollToPlayhead();
 }
 
 void MainComponent::togglePlay()
@@ -639,8 +652,16 @@ te::AudioTrack* MainComponent::newTrack (TrackKind kind)
 {
     auto* sel = view.selected();
     session.mark ("Add track");
-    auto idx = sel != nullptr ? session.tracks().indexOf (sel) + 1 : -1;
+    // after the selected track (a folder: after the tracks in it, unless the new one goes in it)
+    auto* folder = sel == nullptr ? nullptr : Session::kindOf (*sel) == TrackKind::folder ? sel : session.folderOf (*sel);
+    te::AudioTrack* after = sel;
+    if (folder != nullptr)
+        for (auto* c : session.tracksIn (*folder)) after = c;
+    if (kind == TrackKind::folder && folder != nullptr) after = session.tracksIn (*folder).isEmpty() ? folder : after;
+    auto idx = after != nullptr ? session.tracks().indexOf (after) + 1 : -1;
     auto* t = session.addTrack (kind, idx);
+    if (t != nullptr && folder != nullptr && kind != TrackKind::folder)
+        session.putInFolder (*t, *folder, false);         // a track added with a folder's track selected joins that folder
     view.selectTrack (t);
     return t;
 }
@@ -775,6 +796,16 @@ void MainComponent::addPluginByKey (const juce::String& key, te::AudioTrack* tar
         showBottom = true;
         setBottomTab (1);
         return;
+    }
+    if (target != nullptr && Session::kindOf (*target) == TrackKind::folder)
+    {
+        // a folder holds tracks, not plugins: an instrument gets a new track in the folder; an effect goes nowhere
+        if (! instrument)
+            return;
+        auto* folder = target;
+        target = session.addTrack (TrackKind::instrument, session.tracks().indexOf (folder) + session.tracksIn (*folder).size() + 1,
+                                   builtIn ? juce::String ("Synth") : desc.name);
+        if (target != nullptr) session.putInFolder (*target, *folder, false);
     }
     // an instrument goes on the selected instrument track (replacing what's there) or on a new one named after it
     if (target == nullptr || (instrument && Session::kindOf (*target) != TrackKind::instrument))
@@ -949,6 +980,39 @@ bool MainComponent::keyPressed (const juce::KeyPress& k)
     if (Dialogs::isDialogOpen())
         return false;                 // the settings or export dialog is open: it gets the keys, not the song
 
+    // markers: numpad 1-9 jumps to marker 1-9, Ctrl + left / right to the one before / after the playhead
+    {
+        static const int pads[] = { juce::KeyPress::numberPad1, juce::KeyPress::numberPad2, juce::KeyPress::numberPad3,
+                                    juce::KeyPress::numberPad4, juce::KeyPress::numberPad5, juce::KeyPress::numberPad6,
+                                    juce::KeyPress::numberPad7, juce::KeyPress::numberPad8, juce::KeyPress::numberPad9 };
+        for (int i = 0; i < 9; ++i)
+            if (k.getKeyCode() == pads[i] && ! cmd)
+            {
+                auto list = session.markers();
+                if (i < (int) list.size()) goToBeat (list[(size_t) i].beat);
+                return true;
+            }
+        if (cmd && (k.isKeyCode (juce::KeyPress::leftKey) || k.isKeyCode (juce::KeyPress::rightKey)))
+        {
+            const double now = view.toBeat (session.transport().getPosition());
+            const bool right = k.isKeyCode (juce::KeyPress::rightKey);
+            double to = right ? -1.0 : 0.0;                      // before the first marker: bar 1
+            bool found = false;
+            for (auto& m : session.markers())
+            {
+                if (right && m.beat > now + 1.0e-6)  { to = m.beat; found = true; break; }
+                if (! right && m.beat < now - 1.0e-6) { to = m.beat; found = true; }
+            }
+            if (found || ! right) goToBeat (to);
+            return true;
+        }
+        if (cmd && code == 'M')
+        {
+            session.addMarker (view.toBeat (session.transport().getPosition()));   // a marker at the playhead
+            return true;
+        }
+    }
+
     if (cmd)
     {
         if (code == 'Z' && mods.isShiftDown()) { session.redo(); return true; }
@@ -989,6 +1053,7 @@ bool MainComponent::keyPressed (const juce::KeyPress& k)
     if (k.isKeyCode (juce::KeyPress::upKey) || k.isKeyCode (juce::KeyPress::downKey))
     {
         auto list = session.tracks();
+        list.removeIf ([this] (te::AudioTrack* t) { return view.isFoldedAway (*t); });     // (folded away: skipped)
         auto i = list.indexOf (view.selected()) + (k.isKeyCode (juce::KeyPress::downKey) ? 1 : -1);
         if (! list.isEmpty())
             if (auto* t = list[juce::jlimit (0, list.size() - 1, i)]) view.selectTrack (t);
@@ -1042,10 +1107,11 @@ void MainComponent::addTrackMenu()
     BigMenuItem::add (m, 1, Theme::Icons::audio, "Audio track");
     BigMenuItem::add (m, 2, Theme::Icons::inst, "Instrument track");
     BigMenuItem::add (m, 3, Theme::Icons::fx, "FX track");
+    BigMenuItem::add (m, 4, Theme::Icons::folder, "Folder");
     m.showMenuAsync (atMouse (200), [safe = juce::Component::SafePointer<MainComponent> (this)] (int r)
     {
         if (safe == nullptr || r == 0) return;
-        safe->newTrack (r == 1 ? TrackKind::audio : r == 2 ? TrackKind::instrument : TrackKind::fx);
+        safe->newTrack (r == 1 ? TrackKind::audio : r == 2 ? TrackKind::instrument : r == 3 ? TrackKind::fx : TrackKind::folder);
     });
 }
 
@@ -1056,17 +1122,75 @@ void MainComponent::trackMenu (te::AudioTrack* t)
     const auto id = t->itemID;
     juce::PopupMenu m;
     m.addSectionHeader (t->getName());
+    const bool isFolder = Session::kindOf (*t) == TrackKind::folder;
     DButton::addItem (m, 1, "Rename", Theme::Icons::edit);
-    DButton::addItem (m, 2, "Duplicate", Theme::Icons::duplicate);
+    if (! isFolder)
+        DButton::addItem (m, 2, "Duplicate", Theme::Icons::duplicate);
+    // folders: fold / unfold, mute / solo all its tracks, add a track to it; a track: into a folder or out of it
+    std::vector<te::EditItemID> folderIds;
+    if (isFolder)
+    {
+        DButton::addItem (m, 10, session.isFolded (*t) ? "Unfold" : "Fold", session.isFolded (*t) ? Theme::Icons::chev : Theme::Icons::down);
+        m.addSeparator();
+        static const char* blank = "M12 12h0";               // keeps the text in line with the other items
+        DButton::addItem (m, 12, "Mute its tracks", t->isMuted (false) ? Theme::Icons::check : blank, true, t->isMuted (false) ? Theme::muteOn : juce::Colour());
+        DButton::addItem (m, 13, "Solo its tracks", t->isSolo (false) ? Theme::Icons::check : blank, true, t->isSolo (false) ? Theme::soloOn : juce::Colour());
+        m.addSeparator();
+        juce::PopupMenu add;
+        add.addItem (14, "Audio track");
+        add.addItem (15, "Instrument track");
+        add.addItem (16, "FX track");
+        m.addSubMenu ("Add a track to it", add, true, Theme::iconDrawable (Theme::Icons::plus, Theme::text));
+    }
+    else
+    {
+        m.addSeparator();
+        juce::PopupMenu into;
+        DButton::addItem (into, 20, "New folder", Theme::Icons::plus);
+        for (auto* f : session.tracks())
+            if (Session::kindOf (*f) == TrackKind::folder && session.folderOf (*t) != f)
+            {
+                // each folder in its own colour
+                DButton::addItem (into, 21 + (int) folderIds.size(), f->getName(), Theme::Icons::folder, true,
+                                  Theme::hasColour (*f) ? f->getColour() : juce::Colour());
+                folderIds.push_back (f->itemID);
+            }
+        m.addSubMenu ("Put in folder", into, true, Theme::iconDrawable (Theme::Icons::folder, Theme::text));
+        if (session.folderOf (*t) != nullptr)
+            DButton::addItem (m, 11, "Take out of the folder");
+    }
     m.addSeparator();
-    DButton::addItem (m, 3, "Remove track", Theme::Icons::trash, true, Theme::sOn);
-    m.showMenuAsync (atMouse (200), [safe = juce::Component::SafePointer<MainComponent> (this), id] (int r)
+    DButton::addItem (m, 3, isFolder ? "Remove folder" : "Remove track", Theme::Icons::trash, true, Theme::sOn);
+    m.showMenuAsync (atMouse (200), [safe = juce::Component::SafePointer<MainComponent> (this), id, folderIds] (int r)
     {
         if (safe == nullptr) return;
         auto* tr = safe->trackById (id);
         if (tr == nullptr) return;
         auto& s = safe->session;
-        if (r == 1)
+        if (r == 10)
+        {
+            s.setFolded (*tr, ! s.isFolded (*tr));
+            safe->view.refreshFolders();
+            safe->view.changed();
+        }
+        else if (r == 12) { s.mark ("Mute"); tr->setMute (! tr->isMuted (false)); }
+        else if (r == 13) { s.mark ("Solo"); tr->setSolo (! tr->isSolo (false)); }
+        else if (r >= 14 && r <= 16)
+        {
+            if (s.isFolded (*tr)) { s.setFolded (*tr, false); safe->view.refreshFolders(); }
+            safe->view.selectTrack (tr);
+            safe->newTrack (r == 14 ? TrackKind::audio : r == 15 ? TrackKind::instrument : TrackKind::fx);
+        }
+        else if (r == 11)
+            s.takeOutOfFolder (*tr);
+        else if (r == 20)
+            safe->view.selectTrack (s.newFolderWith ({ tr }));
+        else if (r > 20 && r - 21 < (int) folderIds.size())
+        {
+            if (auto* f = safe->trackById (folderIds[(size_t) (r - 21)]))
+                s.putInFolder (*tr, *f);
+        }
+        else if (r == 1)
             safe->headers.renameTrack (*tr);
         else if (r == 2)
         {
@@ -1142,6 +1266,7 @@ void MainComponent::showStartWindow()
     {
         if (safe == nullptr) return;
         safe->startWindow.reset();
+        if (safe->revealWindow) safe->revealWindow();      // at start-up, the main window opens now
         safe->reclaimKeyboard();
     };
     if (auto* top = getTopLevelComponent(); top != nullptr && top->isShowing())

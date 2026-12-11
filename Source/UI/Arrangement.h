@@ -18,7 +18,7 @@ private:
     void paintNotes (juce::Graphics&, te::MidiClip&, juce::Rectangle<int> body);
 };
 
-// Bar numbers, the loop strip, and click-or-drag to move the playhead.
+// Bar numbers, the loop strip, and click-or-drag to move the playhead; the tempo row; the marker row.
 class Ruler : public juce::Component
 {
 public:
@@ -28,12 +28,25 @@ public:
     void mouseDrag (const juce::MouseEvent&) override;
     void mouseUp (const juce::MouseEvent&) override;
     void mouseMove (const juce::MouseEvent&) override;
-    static constexpr int loopH = 22, barsBottom = 22, height = 40;    // bar numbers with the loop strip over them, then the tempo row
+    void mouseExit (const juce::MouseEvent&) override       { repaint(); }
+    void mouseDoubleClick (const juce::MouseEvent&) override;
+    // bar numbers with the loop strip over them, then the tempo row, then the markers
+    static constexpr int loopH = 22, barsBottom = 22, tempoBottom = 40, height = 58;
+    void renameMarker (juce::ValueTree);         // shows a box over the marker to type its name in
 private:
     ViewState& view;
-    enum class Drag { none, scrub, loopNew, loopA, loopB, loopMove } drag = Drag::none;
+    enum class Drag { none, scrub, loopNew, loopA, loopB, loopMove, marker } drag = Drag::none;
     struct Chip { double beat; juce::Rectangle<int> area; bool first; };
     std::vector<Chip> chips;
+    struct MarkerChip { juce::ValueTree state; juce::Rectangle<int> area; };
+    std::vector<MarkerChip> markerChips;
+    juce::ValueTree grabbedMarker;
+    double markerBeat0 = 0;
+    bool markerMoved = false;
+    std::unique_ptr<juce::TextEditor> nameBox;
+    juce::ValueTree naming;
+    juce::ValueTree markerAt (juce::Point<int>) const;
+    void markerClick (const juce::MouseEvent&);
     void tempoClick (const juce::MouseEvent&);
     double grabBeat = 0, loopA0 = 0, loopB0 = 0;
     void seek (double x);

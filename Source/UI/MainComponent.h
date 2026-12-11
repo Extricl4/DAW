@@ -29,6 +29,7 @@ public:
     void mouseMove (const juce::MouseEvent&) override;
 
     void showStartWindow();                         // the start window (your projects, New, Open other)
+    std::function<void()> revealWindow;             // the main window, kept hidden while the start window came first
 
     // Unsaved changes? Asks Save / Don't save / Cancel (without blocking), then runs `then` unless cancelled.
     void whenSafeToDiscard (std::function<void()> then);
@@ -107,6 +108,7 @@ private:
 
     // actions
     void togglePlay();
+    void goToBeat (double);                         // the playhead there (the view follows if it's out of sight)
     void toggleRecord();
     void addPluginByKey (const juce::String& key, te::AudioTrack* target, int index = -1, bool toMaster = false);
     void deleteSelectedClips();

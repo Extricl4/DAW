@@ -54,6 +54,8 @@ private:
     juce::Viewport scroller;
     std::vector<Group> groups;
     std::set<juce::String> closed;                // groups you folded ("fx:Delay")
+    std::set<juce::String> favourites;            // plugins you starred (their keys): a Favourites group on top
+    void toggleFavourite (const juce::String& key);
 
     void refill();
     void changeListenerCallback (juce::ChangeBroadcaster*) override { refill(); }

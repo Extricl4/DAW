@@ -6,6 +6,7 @@
 #include "HitFinder.h"
 #include "WavePeaks.h"
 #include "AudioSetup.h"
+#include "TrackColours.h"
 
 static const juce::Identifier kindProp ("mydawKind");
 
@@ -13,6 +14,7 @@ static std::atomic<Session*> currentSession { nullptr };
 
 // Mono / stereo and inputs, kept on each track (in the project): mono or stereo, the interface channel it records
 // from, and whether it monitors. The interface's channels are paired only where a stereo track needs them.
+static const juce::Identifier folderProp ("obsFolder"), foldedProp ("obsFolded");
 static const juce::Identifier stereoProp ("obsStereo"), inputProp ("obsInput"), monitorProp ("obsMonitor");
 
 static int firstChannelOf (te::InputDeviceInstance* inst)
@@ -117,6 +119,15 @@ void Session::adopt (std::unique_ptr<te::Edit> newEdit, const juce::File& f)
         ensureHeadroom (t, true);
         if (kindOf (*t) == TrackKind::fx)
             t->setSoloIsolate (true);                     // solo never mutes the effects a soloed track sends to
+    }
+    for (auto* t : tracks())
+    {
+        // a track in a folder that's gone (or isn't one): back out on its own
+        if (t->state.hasProperty (folderProp))
+        {
+            if (auto* f = folderOf (*t)) { if (t->getOutput().getDestinationTrack() != f) t->getOutput().setOutputToTrack (f); }
+            else { t->state.removeProperty (folderProp, nullptr); t->getOutput().setOutputToDefaultDevice (false); }
+        }
     }
     ensureHeadroom (nullptr, true);
     editPtr->clickTrackEmphasiseBars = true;              // the metronome accents beat 1
@@ -245,10 +256,15 @@ void Session::timerCallback()
 }
 
 //==============================================================================
+bool Session::isFolder (const te::Track& t)
+{
+    return t.state.getProperty (kindProp).toString() == "folder";
+}
+
 TrackKind Session::kindOf (const te::AudioTrack& t)
 {
     auto k = t.state.getProperty (kindProp).toString();
-    return k == "inst" ? TrackKind::instrument : k == "fx" ? TrackKind::fx : TrackKind::audio;
+    return k == "inst" ? TrackKind::instrument : k == "fx" ? TrackKind::fx : k == "folder" ? TrackKind::folder : TrackKind::audio;
 }
 
 te::AudioTrack* Session::addTrack (TrackKind kind, int insertIndex, juce::String name)
@@ -268,7 +284,7 @@ te::AudioTrack* Session::addTrack (TrackKind kind, int insertIndex, juce::String
     if (name.isEmpty())
     {
         // the first free "Audio N" (the design's rule)
-        const juce::String base = kind == TrackKind::instrument ? "Instrument " : kind == TrackKind::fx ? "FX " : "Audio ";
+        const juce::String base = kind == TrackKind::instrument ? "Instrument " : kind == TrackKind::fx ? "FX " : kind == TrackKind::folder ? "Folder " : "Audio ";
         auto taken = [&] (const juce::String& nm) { for (auto* x : all) if (x->getName() == nm) return true; return false; };
         int n = 1;
         while (taken (base + juce::String (n))) ++n;
@@ -276,7 +292,8 @@ te::AudioTrack* Session::addTrack (TrackKind kind, int insertIndex, juce::String
     }
 
     t->setName (name);
-    t->state.setProperty (kindProp, kind == TrackKind::instrument ? "inst" : kind == TrackKind::fx ? "fx" : "audio", &editPtr->getUndoManager());
+    t->state.setProperty (kindProp, kind == TrackKind::instrument ? "inst" : kind == TrackKind::fx ? "fx"
+                                    : kind == TrackKind::folder ? "folder" : "audio", &editPtr->getUndoManager());
 
     ensureHeadroom (t.get(), false);                      // the fader reaches +12 dB; a new track starts at 0 dB
 
@@ -316,6 +333,17 @@ te::AudioTrack* Session::addTrack (TrackKind kind, int insertIndex, juce::String
     }
     else if (kind == TrackKind::instrument)
         t->state.setProperty (stereoProp, true, nullptr);
+    else if (kind == TrackKind::folder)
+    {
+        // a colour of its own straight away, so it's clear which tracks are in which folder
+        static const int order[] = { 7, 6, 4, 1, 8, 3, 2, 5, 0, 9 };
+        std::set<juce::uint32> used;
+        for (auto* x : all) if (isFolder (*x)) used.insert (x->getColour().getARGB());
+        auto pick = TrackColours::list[order[0]];
+        for (int i : order)
+            if (used.count (TrackColours::list[i].getARGB()) == 0) { pick = TrackColours::list[i]; break; }
+        t->setColour (pick);
+    }
 
     return t.get();
 }
@@ -327,20 +355,85 @@ void Session::setPlayhead (te::TimePosition t)
     const bool soundFlowing = audio != nullptr && audio->running();
     heldPlayhead = t;
     heldFor = soundFlowing ? nullptr : editPtr.get();
+    if (heldFor != nullptr && ! holdTimer.isTimerRunning())
+        holdTimer.startTimerHz (20);                 // more often than the engine would put it back
 }
 
 void Session::holdPlayhead()
 {
     // No sound flowing: the engine never takes the new place, and a moment later it puts the playhead back where it
     // was. Saying where it is again (a few times a second) keeps it where you put it.
-    if (heldFor == nullptr) return;
+    if (heldFor == nullptr || editPtr == nullptr || heldFor != editPtr.get()) { heldFor = nullptr; holdTimer.stopTimer(); return; }
     auto& tc = transport();
     if (heldFor != editPtr.get() || (audio != nullptr && audio->running()) || tc.isPlaying() || tc.isRecording())
     {
         heldFor = nullptr;
+        holdTimer.stopTimer();
         return;
     }
     tc.setPosition (heldPlayhead);
+}
+
+//==============================================================================
+static const juce::Identifier markersType ("OBSMARKERS"), markerType ("MARKER"), markerBeat ("beat"), markerName ("name");
+
+std::vector<Session::Marker> Session::markers() const
+{
+    std::vector<Marker> out;
+    if (editPtr == nullptr) return out;
+    auto list = editPtr->state.getChildWithName (markersType);
+    for (auto m : list)
+        if (m.hasType (markerType))
+            out.push_back ({ m, (double) m.getProperty (markerBeat), m.getProperty (markerName).toString() });
+    std::stable_sort (out.begin(), out.end(), [] (const Marker& a, const Marker& b) { return a.beat < b.beat; });
+    return out;
+}
+
+juce::ValueTree Session::addMarker (double beat, juce::String name)
+{
+    if (editPtr == nullptr) return {};
+    auto* um = &editPtr->getUndoManager();
+    mark ("Add marker");
+    auto list = editPtr->state.getOrCreateChildWithName (markersType, um);
+    if (name.trim().isEmpty())
+    {
+        // Marker 1, 2, 3... (the first number no marker uses)
+        int n = 1;
+        for (bool used = true; used; ++n)
+        {
+            used = false;
+            for (auto& m : markers()) if (m.name == "Marker " + juce::String (n)) used = true;
+            if (! used) break;
+        }
+        name = "Marker " + juce::String (n);
+    }
+    juce::ValueTree m (markerType);
+    m.setProperty (markerBeat, juce::jmax (0.0, beat), nullptr);
+    m.setProperty (markerName, name.trim().substring (0, 40), nullptr);
+    list.appendChild (m, um);
+    return m;
+}
+
+void Session::moveMarker (juce::ValueTree m, double beat, bool ownUndoStep)
+{
+    if (editPtr == nullptr || ! m.isValid()) return;
+    if (ownUndoStep) mark ("Move marker");
+    m.setProperty (markerBeat, juce::jmax (0.0, beat), &editPtr->getUndoManager());
+}
+
+void Session::renameMarker (juce::ValueTree m, const juce::String& name)
+{
+    if (editPtr == nullptr || ! m.isValid() || name.trim().isEmpty() || name.trim() == m.getProperty (markerName).toString()) return;
+    mark ("Rename marker");
+    m.setProperty (markerName, name.trim().substring (0, 40), &editPtr->getUndoManager());
+}
+
+void Session::removeMarker (juce::ValueTree m)
+{
+    if (editPtr == nullptr || ! m.isValid()) return;
+    mark ("Delete marker");
+    auto parent = m.getParent();
+    if (parent.isValid()) parent.removeChild (m, &editPtr->getUndoManager());
 }
 
 void Session::renameTrack (te::AudioTrack& t, juce::String newName)
@@ -367,11 +460,97 @@ void Session::deleteTrack (te::AudioTrack& t)
 {
     if (transport().isRecording())
         transport().stop (false, false);          // finish the take first: never pull a track out from under a recording
+    if (kindOf (t) == TrackKind::folder)
+        for (auto* c : tracksIn (t))
+            takeOutOfFolder (*c, false);          // a folder goes; the tracks in it stay
+    else if (folderOf (t) != nullptr)
+        t.getOutput().setOutputToDefaultDevice (false);
     for (auto* inst : editPtr->getAllInputDevices())
         if (te::isOnTargetTrack (*inst, t, 0))
             [[maybe_unused]] auto r = inst->removeTarget (t.itemID, &editPtr->getUndoManager());
 
     editPtr->deleteTrack (&t);
+}
+
+//==============================================================================
+te::AudioTrack* Session::folderOf (const te::AudioTrack& t) const
+{
+    if (editPtr == nullptr || ! t.state.hasProperty (folderProp)) return nullptr;
+    auto id = te::EditItemID::fromVar (t.state.getProperty (folderProp));
+    for (auto* x : tracks())
+        if (x->itemID == id && x != &t && kindOf (*x) == TrackKind::folder) return x;
+    return nullptr;
+}
+
+juce::Array<te::AudioTrack*> Session::tracksIn (const te::AudioTrack& folder) const
+{
+    juce::Array<te::AudioTrack*> out;
+    if (editPtr == nullptr || kindOf (folder) != TrackKind::folder) return out;
+    const auto id = folder.itemID.toVar();
+    for (auto* x : tracks())
+        if (x != &folder && x->state.getProperty (folderProp) == id) out.add (x);
+    return out;
+}
+
+bool Session::isFolded (const te::AudioTrack& folder) const
+{
+    return (bool) folder.state.getProperty (foldedProp, false);
+}
+
+void Session::setFolded (te::AudioTrack& folder, bool folded)
+{
+    folder.state.setProperty (foldedProp, folded, nullptr);      // a view choice: kept in the project, not an undo step
+    sendChangeMessage();
+}
+
+void Session::putInFolder (te::AudioTrack& t, te::AudioTrack& folder, bool ownUndoStep)
+{
+    if (editPtr == nullptr || &t == &folder || kindOf (folder) != TrackKind::folder || kindOf (t) == TrackKind::folder) return;
+    if (ownUndoStep) mark ("Put in folder");
+    auto* um = &editPtr->getUndoManager();
+    // under the folder, after the tracks already in it
+    te::Track* after = &folder;
+    for (auto* c : tracksIn (folder)) if (c != &t) after = c;
+    if (after != &t)
+        editPtr->moveTrack (&t, te::TrackInsertPoint (nullptr, after));
+    t.state.setProperty (folderProp, folder.itemID.toVar(), um);
+    t.getOutput().setOutputToTrack (&folder);                  // it plays through the folder
+    sendChangeMessage();
+}
+
+void Session::takeOutOfFolder (te::AudioTrack& t, bool ownUndoStep)
+{
+    auto* folder = folderOf (t);
+    if (editPtr == nullptr || (folder == nullptr && ! t.state.hasProperty (folderProp))) return;
+    if (ownUndoStep) mark ("Take out of folder");
+    auto* um = &editPtr->getUndoManager();
+    if (folder != nullptr)
+    {
+        // just below the folder's other tracks, so they stay together
+        te::Track* after = folder;
+        for (auto* c : tracksIn (*folder)) if (c != &t) after = c;
+        if (after != &t)
+            editPtr->moveTrack (&t, te::TrackInsertPoint (nullptr, after));
+    }
+    t.state.removeProperty (folderProp, um);
+    t.getOutput().setOutputToDefaultDevice (false);
+    sendChangeMessage();
+}
+
+te::AudioTrack* Session::newFolderWith (juce::Array<te::AudioTrack*> list)
+{
+    if (editPtr == nullptr) return nullptr;
+    mark ("New folder");
+    list.removeIf ([this] (te::AudioTrack* t) { return t == nullptr || kindOf (*t) == TrackKind::folder; });
+    const auto all = tracks();
+    int at = list.isEmpty() ? -1 : all.size();
+    for (auto* t : list) at = juce::jmin (at, all.indexOf (t));
+    auto* folder = addTrack (TrackKind::folder, at);             // where the first of them was
+    if (folder == nullptr) return nullptr;
+    std::sort (list.begin(), list.end(), [&all] (te::AudioTrack* a, te::AudioTrack* b) { return all.indexOf (a) < all.indexOf (b); });
+    for (auto* t : list)
+        putInFolder (*t, *folder, false);
+    return folder;
 }
 
 te::AudioTrack* Session::duplicateTrack (te::AudioTrack& t)
@@ -565,7 +744,7 @@ void Session::applyMonoPlugin (te::AudioTrack& t)
     MonoPlugin* mono = nullptr;
     for (auto* p : t.pluginList.getPlugins())
         if (auto* m = dynamic_cast<MonoPlugin*> (p)) mono = m;
-    const bool want = ! isStereo (t) && kindOf (t) != TrackKind::fx;
+    const bool want = ! isStereo (t) && kindOf (t) != TrackKind::fx && kindOf (t) != TrackKind::folder;
     if (want && mono == nullptr)
     {
         // after the track's plugins, just before its volume and pan (and the faders' headroom stage): a mono
@@ -584,7 +763,7 @@ void Session::applyMonoPlugin (te::AudioTrack& t)
 
 void Session::setStereo (te::AudioTrack& t, bool stereo, bool ownUndoStep)
 {
-    if (kindOf (t) == TrackKind::fx || isStereo (t) == stereo)
+    if (kindOf (t) == TrackKind::fx || kindOf (t) == TrackKind::folder || isStereo (t) == stereo)
         return;
     // one undo step: the setting and the hidden mono plugin go back together
     if (ownUndoStep)
@@ -827,6 +1006,46 @@ void Session::valueTreePropertyChanged (juce::ValueTree& v, const juce::Identifi
     // undo / redo of mono / stereo or an input: put the tracks back on their inputs
     if ((id == stereoProp || id == inputProp || id == monitorProp) && v.hasType (te::IDs::TRACK) && ! applyingInputs)
         triggerAsyncUpdate();
+    // a folder or a track's output changed (undo / redo too): check every track plays where it belongs
+    if ((id == folderProp && v.hasType (te::IDs::TRACK)) || (id == te::IDs::name && v.hasType (te::IDs::DEVICE)))
+        folderSync.triggerAsyncUpdate();
+}
+
+void Session::valueTreeChildAdded (juce::ValueTree& parent, juce::ValueTree& child)
+{
+    if (editPtr != nullptr && parent == editPtr->state && child.hasType (te::IDs::TRACK)) folderSync.triggerAsyncUpdate();
+}
+
+void Session::valueTreeChildRemoved (juce::ValueTree& parent, juce::ValueTree& child, int)
+{
+    if (editPtr != nullptr && parent == editPtr->state && child.hasType (te::IDs::TRACK)) folderSync.triggerAsyncUpdate();
+}
+
+void Session::valueTreeChildOrderChanged (juce::ValueTree& parent, int, int)
+{
+    if (editPtr != nullptr && parent == editPtr->state) folderSync.triggerAsyncUpdate();
+}
+
+void Session::syncFolderOutputs()
+{
+    if (editPtr == nullptr) return;
+    auto quietly = [] (te::AudioTrack& t, const juce::String& name)
+    {
+        auto device = t.state.getChildWithName (te::IDs::OUTPUTDEVICES).getChildWithName (te::IDs::DEVICE);
+        if (device.isValid() && device.getProperty (te::IDs::name).toString() != name)
+            device.setProperty (te::IDs::name, name, nullptr);
+    };
+    for (auto* t : tracks())
+    {
+        auto* f = folderOf (*t);
+        auto* dest = t->getOutput().getDestinationTrack();
+        if (f != nullptr && kindOf (*t) != TrackKind::folder)
+        {
+            if (dest != f) quietly (*t, "track " + juce::String (f->getAudioTrackNumber()));
+        }
+        else if (dest != nullptr)
+            quietly (*t, te::DeviceManager::getDefaultAudioOutDeviceName (false));
+    }
 }
 
 void Session::changeListenerCallback (juce::ChangeBroadcaster*)
@@ -1149,7 +1368,6 @@ std::vector<Session::TempoMark> Session::tempoMarks() const
 void Session::setTempoMark (double beat, double bpm, int num, int den)
 {
     auto& ts = editPtr->tempoSequence;
-    auto* um = &editPtr->getUndoManager();
     auto bp = te::BeatPosition::fromBeats (beat);
     bpm = juce::jlimit (20.0, 300.0, bpm);
 

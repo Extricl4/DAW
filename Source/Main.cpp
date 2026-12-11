@@ -35,17 +35,27 @@ namespace
 class MainWindow : public juce::DocumentWindow
 {
 public:
-    MainWindow (Session& s, juce::PropertiesFile& p)
+    // showNow false: the window waits (the start window is shown first, on its own) until reveal()
+    MainWindow (Session& s, juce::PropertiesFile& p, bool showNow)
         : juce::DocumentWindow (APP_NAME, Theme::bg, juce::DocumentWindow::allButtons), props (p)
     {
         setUsingNativeTitleBar (true);
         setIcon (Theme::appIcon());                // the Obsidian gem
         auto* mc = new MainComponent (s, p);
         mc->setTitle = [this] (const juce::String& t) { if (getName() != t) setName (t); };
+        mc->revealWindow = [this] { reveal(); };
         setContentOwned (mc, false);
         main = mc;
         setResizable (true, false);
         setResizeLimits (900, 560, 10000, 10000);
+        if (showNow)
+            reveal();
+    }
+
+    void reveal()
+    {
+        if (revealed) return;
+        revealed = true;
         auto saved = props.getValue ("window");
         if (saved.isEmpty() || ! restoreWindowStateFromString (saved))
         {
@@ -53,12 +63,14 @@ public:
             setFullScreen (true);              // start maximised the first time
         }
         setVisible (true);
-        mc->grabKeyboardFocus();
+        toFront (true);
+        if (main != nullptr) main->grabKeyboardFocus();
     }
 
     ~MainWindow() override
     {
-        props.setValue ("window", getWindowStateAsString());
+        if (revealed)
+            props.setValue ("window", getWindowStateAsString());
     }
 
     void closeButtonPressed() override       { juce::JUCEApplication::getInstance()->systemRequestedQuit(); }
@@ -78,6 +90,7 @@ public:
 
 private:
     juce::PropertiesFile& props;
+    bool revealed = false;
 };
 
 // Engine choices that matter for sound and stability.
@@ -288,6 +301,21 @@ public:
         {
             session->newProject();
             makeDemoProject (*session);
+            if (commandLine.contains ("--demofolder"))          // (screenshots: a folder and some colours)
+            {
+                auto tr = session->tracks();
+                if (tr.size() >= 3)
+                {
+                    tr[0]->setColour (Theme::trackColours[0]);
+                    tr[1]->setColour (Theme::trackColours[6]);
+                    if (auto* f = session->newFolderWith ({ tr[0], tr[1] }))
+                    {
+                        session->renameTrack (*f, "Guitars");
+                        f->setColour (Theme::trackColours[7]);
+                    }
+                }
+                session->edit().getUndoManager().clearUndoHistory();
+            }
         }
         else if (commandLine.contains ("--stress") || commandLine.contains ("--bench") || commandLine.contains ("--uitest"))
         {
@@ -337,7 +365,15 @@ public:
                                      << APP_NAME << " to load the rest.\n\n";
         }
 
-        window = std::make_unique<MainWindow> (*session, *props);
+        // the start window (like Cubase's Hub) comes first, on its own, when the app starts with a new, empty project;
+        // the main window opens once you've picked something (or closed it)
+        const bool testRun = commandLine.contains ("--uitest") || commandLine.contains ("--stress") || commandLine.contains ("--bench")
+                          || commandLine.contains ("--demo") || commandLine.contains ("--selftest") || commandLine.contains ("--scantest");
+        const bool startWindowFirst = (! testRun && session->isFresh() && session->startupNote.isEmpty() && props->getBoolValue ("showStartWindow", true))
+                                   || commandLine.contains ("--startfirst");
+        window = std::make_unique<MainWindow> (*session, *props, ! startWindowFirst);
+        if (startWindowFirst)
+            juce::MessageManager::callAsync ([this] { if (window != nullptr && window->main != nullptr) window->main->showStartWindow(); });
 
         if (commandLine.contains ("--crashtest"))          // for testing the crash report and the backup
             juce::Timer::callAfterDelay (2500, [] { volatile int* p = nullptr; *p = 1; });
@@ -367,9 +403,7 @@ public:
                 juce::Timer::callAfterDelay (1500, [this] { if (engine != nullptr && props != nullptr) Dialogs::scanPlugins (*engine, *props); });
         }
 
-        // the start window (like Cubase's Hub), when the app starts with a new, empty project
-        if ((! testing && session->isFresh() && session->startupNote.isEmpty() && props->getBoolValue ("showStartWindow", true))
-            || commandLine.contains ("--startwindow"))
+        if (commandLine.contains ("--startwindow"))          // (screenshots: over the open window)
             juce::MessageManager::callAsync ([this] { if (window != nullptr && window->main != nullptr) window->main->showStartWindow(); });
 
         // it started: a later crash isn't a start-up problem (that's handled by the backup instead)

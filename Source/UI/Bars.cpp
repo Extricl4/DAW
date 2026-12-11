@@ -99,7 +99,7 @@ TopBar::TopBar (ViewState& v) : view (v)
     zoomIn.setTooltip ("Zoom in (+)");
     zoomOut.onClick = [this] { if (onZoomOut) onZoomOut(); };
     zoomIn.onClick = [this] { if (onZoomIn) onZoomIn(); };
-    position.setTooltip ("Where the playhead is: bar, beat, sixteenth and time");
+    position.setTooltip ("Position");
     panelTracks.setTooltip ("Tracks");
     panelBottom.setTooltip ("Controls");
     panelBrowser.setTooltip ("Browser");
@@ -226,8 +226,8 @@ BottomBar::BottomBar (ViewState& v) : view (v)
         e->setSelectAllWhenFocused (true);
         e->setColour (juce::TextEditor::textColourId, Theme::text);
     }
-    bpm.setTooltip ("Tempo where the playhead is. Type a new one and press Enter");
-    sig.setTooltip ("Time signature where the playhead is. Type one like 3/4, 6/8 or 7/8 and press Enter");
+    bpm.setTooltip ("Tempo");
+    sig.setTooltip ("Time signature");
     bpm.onReturnKey = [this] { commitBpm(); unfocusAllComponents(); };
     bpm.onFocusLost = [this] { commitBpm(); };
     bpm.onEscapeKey = [this] { refresh(); unfocusAllComponents(); };

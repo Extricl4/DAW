@@ -91,14 +91,30 @@ struct ViewState : public juce::ChangeBroadcaster
         return juce::jmax (0.0, bs + std::round ((beat - bs) / g) * g);
     }
 
+    // tracks in a folded folder: out of sight (no height); worked out again whenever tracks or folders change
+    std::set<te::EditItemID> foldedAway;
+    void refreshFolders()
+    {
+        foldedAway.clear();
+        if (! session.hasEdit()) return;
+        for (auto* t : session.tracks())
+            if (auto* f = session.folderOf (*t); f != nullptr && session.isFolded (*f))
+                foldedAway.insert (t->itemID);
+    }
+    bool isFoldedAway (const te::Track& t) const    { return foldedAway.count (t.itemID) > 0; }
+
+    static constexpr int folderH = 34;          // a folder's row: its arrow, name and settings
     int heightOf (const te::Track& t) const
     {
+        if (isFoldedAway (t)) return 0;
+        if (Session::isFolder (t)) return folderH;
         auto it = heights.find (t.itemID);
         return it != heights.end() ? it->second : baseHeight;
     }
 
     void setHeight (const te::Track& t, int h)
     {
+        if (Session::isFolder (t)) return;          // folders keep their slim row
         heights[t.itemID] = juce::jlimit (minHeight, maxHeight, h);
         changed();
     }
@@ -113,7 +129,7 @@ struct ViewState : public juce::ChangeBroadcaster
     }
 
     bool showsAuto (const te::Track& t) const   { return autoShown.count (t.itemID) > 0; }
-    int rowHeight (const te::Track& t) const    { return heightOf (t) + (showsAuto (t) ? autoH : 0); }   // track plus its automation lane
+    int rowHeight (const te::Track& t) const    { return isFoldedAway (t) ? 0 : heightOf (t) + (showsAuto (t) && ! Session::isFolder (t) ? autoH : 0); }   // track plus its automation lane
 
     int trackTop (int index) const
     {

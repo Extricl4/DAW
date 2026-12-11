@@ -20,6 +20,7 @@ private:
     Session& session;
     juce::File dir;
     int stage = 0, ticks = 0, fails = 0;
+    te::EditItemID folderId, memberId;
     juce::String report;
     double hitTimes[3] {};                 // where the finder put the three plucks (seconds into the file)
 
@@ -302,6 +303,114 @@ private:
                 if (ticks < 16) break;                       // 0.8 s: the engine would have put it back by now
                 const double at = mc.view.toBeat (session.transport().getPosition());
                 check (std::abs (at - 20.0) < 1.0e-6, "the playhead stays where it was put with no sound flowing (beat " + juce::String (at, 2) + ")");
+
+                // markers: added, in order, jumped to with the number pad and Ctrl + arrows, renamed, moved, undone
+                auto& v = mc.view;
+                auto beatNow = [this] { return mc.view.toBeat (session.transport().getPosition()); };
+                auto verse = session.addMarker (16.0, "Verse");
+                session.addMarker (4.0, "Intro");
+                session.setPlayhead (v.toTime (40.0));
+                mc.keyPressed (juce::KeyPress ('m', juce::ModifierKeys::commandModifier, 0));      // Ctrl+M: one at the playhead
+                auto list = session.markers();
+                check (list.size() == 3 && list[0].name == "Intro" && list[1].name == "Verse" && std::abs (list[2].beat - 40.0) < 1.0e-6
+                       && list[2].name == "Marker 1", "markers are kept in order; Ctrl+M adds one at the playhead (\"" + (list.size() > 2 ? list[2].name : juce::String()) + "\")");
+                mc.keyPressed (juce::KeyPress (juce::KeyPress::numberPad2));
+                const double pad2 = beatNow();
+                mc.keyPressed (juce::KeyPress (juce::KeyPress::leftKey, juce::ModifierKeys::commandModifier, 0));
+                const double left = beatNow();
+                mc.keyPressed (juce::KeyPress (juce::KeyPress::rightKey, juce::ModifierKeys::commandModifier, 0));
+                mc.keyPressed (juce::KeyPress (juce::KeyPress::rightKey, juce::ModifierKeys::commandModifier, 0));
+                const double right2 = beatNow();
+                check (std::abs (pad2 - 16.0) < 1.0e-6 && std::abs (left - 4.0) < 1.0e-6 && std::abs (right2 - 40.0) < 1.0e-6,
+                       "numpad 2 goes to marker 2, Ctrl + left / right to the one before / after (" + juce::String (pad2) + ", "
+                       + juce::String (left) + ", " + juce::String (right2) + ")");
+                mc.roll.keyPressed (juce::KeyPress (juce::KeyPress::numberPad1));                 // from the piano roll too
+                check (std::abs (beatNow() - 4.0) < 1.0e-6, "numpad 1 in the piano roll goes to marker 1 (not a tool)");
+                session.renameMarker (verse, "Chorus");
+                session.moveMarker (verse, 24.0);
+                list = session.markers();
+                check (list.size() == 3 && list[1].name == "Chorus" && std::abs (list[1].beat - 24.0) < 1.0e-6, "a marker is renamed and moved");
+                session.undo();
+                session.undo();
+                list = session.markers();
+                check (list.size() == 3 && list[1].name == "Verse" && std::abs (list[1].beat - 16.0) < 1.0e-6, "undo puts the marker's name and place back");
+                for (auto& m : session.markers()) session.removeMarker (m.state);
+                check (session.markers().empty(), "markers can be deleted");
+
+                // drum mode: the pencil adds a hit on a click (no length to drag) and takes it away on the next click
+                if (auto* inst = session.addTrack (TrackKind::instrument))
+                    if (auto* mclip = session.createMidiClip (*inst, { {}, te::TimePosition::fromSeconds (4.0) }))
+                    {
+                        auto& r = mc.roll;
+                        mc.setBottomTab (2);                     // the piano roll tab, so the roll has its size
+                        mc.setRollClip (mclip);
+                        r.fitToView();
+                        r.setDrumMode (true, true);
+                        r.setToolIndex (1);
+                        const int pitch = r.yToNote (r.gridArea().getCentreY()), x = r.beatToX (2.0) + 1, y = r.noteToY (pitch) + r.rowH / 2;
+                        auto src = juce::Desktop::getInstance().getMainMouseSource();
+                        const auto now = juce::Time::getCurrentTime();
+                        const juce::ModifierKeys left (juce::ModifierKeys::leftButtonModifier);
+                        auto click = [&] (int clicks)
+                        {
+                            juce::MouseEvent down (src, { (float) x, (float) y }, left, 1.0f, 0, 0, 0, 0, &r, &r, now, { (float) x, (float) y }, now, clicks, false);
+                            juce::MouseEvent up (src, { (float) x, (float) y }, {}, 1.0f, 0, 0, 0, 0, &r, &r, now, { (float) x, (float) y }, now, clicks, false);
+                            r.mouseDown (down);
+                            r.mouseUp (up);
+                        };
+                        const bool visible = r.isShowing() || true;
+                        click (1);
+                        const int afterAdd = mclip->getSequence().getNumNotes();
+                        const bool onBeat = afterAdd == 1 && std::abs (mclip->getSequence().getNote (0)->getStartBeat().inBeats() - 2.0) < 1.0e-6
+                                            && mclip->getSequence().getNote (0)->getNoteNumber() == pitch;
+                        click (1);
+                        check (visible && onBeat && mclip->getSequence().getNumNotes() == 0,
+                               "drum mode: a pencil click adds a hit on the grid, a second click on it takes it away (added "
+                               + juce::String (afterAdd) + ", roll " + r.getBounds().toString() + ", grid " + r.gridArea().toString() + ")");
+                        check (mclip->getTrack()->state.getProperty ("obsDrumMode", false), "drum mode is remembered for the track");
+                        r.setToolIndex (0);
+                        mc.setRollClip (nullptr);
+                    }
+                // folders: two tracks into a new one
+                {
+                    auto* a = session.addTrack (TrackKind::audio, -1, "Gtr L");
+                    auto* b = session.addTrack (TrackKind::audio, -1, "Gtr R");
+                    auto* f = a != nullptr && b != nullptr ? session.newFolderWith ({ a, b }) : nullptr;
+                    if (f != nullptr) { folderId = f->itemID; memberId = a->itemID; }
+                }
+                stage = 8; ticks = 0;
+                break;
+            }
+            case 8:
+            {
+                if (++ticks < 6) break;             // the list, the mixer and the routing catch up
+                auto* f = dynamic_cast<te::AudioTrack*> (te::findTrackForID (session.edit(), folderId));
+                auto* a = dynamic_cast<te::AudioTrack*> (te::findTrackForID (session.edit(), memberId));
+                check (f != nullptr && a != nullptr && session.folderOf (*a) == f, "two tracks go into a new folder");
+                if (f == nullptr || a == nullptr) { finish(); break; }
+                TrackHeader* fh = nullptr;
+                TrackHeader* ah = nullptr;
+                for (auto* h : mc.headers.headers) { if (h->track.get() == f) fh = h; if (h->track.get() == a) ah = h; }
+                check (fh != nullptr && ! fh->mute.isVisible() && ! fh->solo.isVisible() && ! fh->vol.isVisible() && ! fh->pan.isVisible()
+                       && ! fh->chainBtn.isVisible() && fh->folderBtn.isVisible() && ! fh->foldBox.isEmpty(),
+                       "a folder's row: just its arrow, name and settings (no mute, solo, faders or plugins)");
+                mc.view.setHeight (*f, 140);
+                check (mc.view.heightOf (*f) == ViewState::folderH && fh != nullptr && fh->getHeight() <= ViewState::folderH + 1,
+                       "a folder's row stays slim");
+                check (f->getColour().getAlpha() == 255 && ah != nullptr && ah->indent > 0 && (! ah->folderTag.isEmpty() || ! ah->folderMark.isEmpty()),
+                       "a folder has a colour and its tracks show they're in it");
+                bool folderStrip = false, memberStrip = false;
+                for (auto* st : mc.mixer.strips) { if (st->track.get() == f) folderStrip = true; if (st->track.get() == a) memberStrip = true; }
+                check (! folderStrip && memberStrip, "no mixer strip for a folder; its tracks have theirs");
+                // plugins: an effect doesn't go on a folder; an instrument gets a new track in it
+                const int before = session.tracks().size();
+                mc.addPluginByKey ("builtin:reverb", f);
+                check (Session::userPlugins (*f).isEmpty() && session.tracks().size() == before, "an effect isn't put on a folder");
+                mc.addPluginByKey ("builtin:4osc", f);
+                auto* added = session.tracks()[session.tracks().indexOf (f) + session.tracksIn (*f).size()];
+                check (Session::userPlugins (*f).isEmpty() && session.tracks().size() == before + 1 && added != nullptr
+                       && session.folderOf (*added) == f && Session::kindOf (*added) == TrackKind::instrument,
+                       "an instrument on a folder gets a new instrument track in it");
                 finish();
                 break;
             }

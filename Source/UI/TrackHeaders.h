@@ -3,7 +3,7 @@
 #include "Widgets.h"
 
 // One row of the track list (.trow), and its automation row under it (.arow) when shown.
-class TrackHeader : public juce::Component
+class TrackHeader : public juce::Component, public juce::SettableTooltipClient
 {
 public:
     TrackHeader (ViewState&, te::AudioTrack&);
@@ -11,6 +11,7 @@ public:
     void resized() override;
     void mouseDown (const juce::MouseEvent&) override;
     void mouseMove (const juce::MouseEvent&) override;
+    void mouseExit (const juce::MouseEvent&) override;
     void mouseDrag (const juce::MouseEvent&) override;
     void mouseUp (const juce::MouseEvent&) override;
     void refresh (int number);
@@ -22,8 +23,10 @@ public:
     std::function<void (te::AudioTrack&, float db, juce::Point<int> where)> onVolumeTip;   // dragging the volume: the dB bubble
     std::function<void()> onVolumeTipEnd;
     std::function<void (te::AudioTrack&)> onOpenChain;
+    std::function<void (te::AudioTrack&)> onFolderMenu;                   // a folder's settings button
 
 private:
+    friend class UITest;
     ViewState& view;
     int number = 1;
     DButton mute { DButton::Kind::sq, "M", nullptr, DButton::Tone::m }, solo { DButton::Kind::sq, "S", nullptr, DButton::Tone::s },
@@ -31,6 +34,8 @@ private:
             arm { DButton::Kind::sq, {}, nullptr, DButton::Tone::arm }, mon { DButton::Kind::sq, {}, Theme::Icons::monitor, DButton::Tone::mon },
             channels { DButton::Kind::sq, {}, nullptr, DButton::Tone::ch },
             chainBtn { DButton::Kind::sq, {}, Theme::Icons::setPlugins };      // opens the track's chain
+    DButton folderBtn { DButton::Kind::ib, {}, "M6 12h.01M12 12h.01M18 12h.01" };   // a folder's settings (a menu)
+    bool isFolder = false;
     juce::Label name;
     WellSlider vol, pan { true };
     // automation row
@@ -41,12 +46,16 @@ private:
     float shownVol = -1000.0f, shownPan = -1000.0f;
 
     bool compact() const        { return view.heightOf (*track) < 56; }
+    juce::Rectangle<int> colourBox;             // the small box around the track's icon: click to pick its colour
+    juce::Rectangle<int> foldBox;               // a folder's arrow: fold / unfold it
+    int indent = 0;                             // tracks in a folder sit a little to the right
+    void pickColour();
     // drag the line between two tracks to make the one above it taller or shorter
     te::AudioTrack* edgeAt (int y) const;
     te::EditItemID resizing;
     int resizeStart = 0, resizeDownY = 0;
     juce::Rectangle<int> row (int which) const;
-    juce::Rectangle<int> nameArea;
+    juce::Rectangle<int> nameArea, folderTag, folderMark;      // folderTag: the folder's name chip, for a track in a folder
 };
 
 // The track list (.side): a 40 px cap level with the ruler, the rows, and empty space below (right-click: add a track).
@@ -71,11 +80,12 @@ public:
     bool isInterestedInDragSource (const SourceDetails& d) override { return d.description.toString().startsWith ("plugin:"); }
     void itemDropped (const SourceDetails&) override;
 
-    static constexpr int capH = 40;
+    static constexpr int capH = 58;            // level with the ruler (Ruler::height)
     juce::Component* lanes = nullptr;                                    // used as the anchor for wheel zoom
     std::function<void (const juce::MouseEvent&, te::AudioTrack*)> onMenu;   // nullptr = empty area
     std::function<void (const juce::String&, te::AudioTrack*)> onPluginDropped;
     std::function<void (te::AudioTrack&)> onOpenChain;                       // a track's chain button
+    std::function<void (te::AudioTrack&)> onFolderMenu;                      // a folder's settings button
     void renameTrack (te::AudioTrack&);
 
 private:

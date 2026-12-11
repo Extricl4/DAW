@@ -239,6 +239,7 @@ private:
             step();
         checkMono();
         checkSongEnd();
+        checkFolders();
 
         if (done % 5 == 0 && done % 25 != 0)
             checkClipPictures();
@@ -300,10 +301,34 @@ private:
     int stalePictures = 0;
 
     // every audio / instrument track: mono exactly when its hidden mono plugin is there (also after undo / redo)
-    int monoMismatches = 0, pastEnd = 0;
+    int monoMismatches = 0, pastEnd = 0, folderMismatches = 0;
+    // a track in a folder plays through it; folders aren't in folders; folded-away tracks take no room
+    void checkFolders()
+    {
+        session.folderSync.handleUpdateNowIfNeeded();     // what the app does a moment after a change
+        for (auto* t : tracks())
+        {
+            auto* f = session.folderOf (*t);
+            const bool ok = (f == nullptr || (t->getOutput().getDestinationTrack() == f && Session::kindOf (*t) != TrackKind::folder))
+                         && (f != nullptr || t->getOutput().getDestinationTrack() == nullptr)
+                         && (! mc.view.isFoldedAway (*t) || mc.view.rowHeight (*t) == 0)
+                         && (! Session::isFolder (*t) || (Session::userPlugins (*t).isEmpty() && mc.view.heightOf (*t) == (mc.view.isFoldedAway (*t) ? 0 : ViewState::folderH)));
+            if (! ok && ++folderMismatches <= 5)
+            {
+                auto* dest = t->getOutput().getDestinationTrack();
+                std::cout << "FOLDER MISMATCH after step " << done << " on " << t->getName() << ": folder "
+                          << (f != nullptr ? f->getName() : juce::String ("none")) << ", plays into " << (dest != nullptr ? dest->getName() : juce::String ("master"))
+                          << ", kind " << (int) Session::kindOf (*t) << ", folded away " << (int) mc.view.isFoldedAway (*t)
+                          << ", row " << mc.view.rowHeight (*t) << ", prop " << t->state.getProperty ("obsFolder").toString()
+                          << ", plugins " << Session::userPlugins (*t).size() << std::endl;
+            }
+        }
+    }
     // the song ends after bar 300: stopped, the playhead is never past it (playing, only for a moment); nor the view
     void checkSongEnd()
     {
+        mc.arrange.handleUpdateNowIfNeeded();        // what the app does a moment after a change (before the next frame)
+        mc.songEnd.timerCallback();
         auto& v = mc.view;
         const auto at = session.transport().getPosition(), end = v.endTime();
         const bool moving = session.transport().isPlaying() || session.transport().isRecording();
@@ -341,16 +366,17 @@ private:
         if (stalePictures > 0) std::cout << "FAILED: " << stalePictures << " times a clip showed an out-of-date picture\n";
         if (monoMismatches > 0) std::cout << "FAILED: " << monoMismatches << " times a track's mono setting and its mono plugin disagreed\n";
         if (pastEnd > 0) std::cout << "FAILED: " << pastEnd << " times the playhead or the view was past the song's end\n";
+        if (folderMismatches > 0) std::cout << "FAILED: " << folderMismatches << " times a folder and its tracks disagreed\n";
         if (guideFailed) std::cout << "FAILED: notes played in the piano roll made no sound\n";
         std::cout << std::flush;
         audio.reset();
-        juce::JUCEApplication::getInstance()->setApplicationReturnValue (stalePictures + monoMismatches + pastEnd + (guideFailed ? 1 : 0) > 0 ? 1 : 0);
+        juce::JUCEApplication::getInstance()->setApplicationReturnValue (stalePictures + monoMismatches + pastEnd + folderMismatches + (guideFailed ? 1 : 0) > 0 ? 1 : 0);
         juce::MessageManager::callAsync ([this] { delete this; });     // before the app (and the engine) close
         juce::JUCEApplication::quit();
        #if JUCE_LINUX
         // JUCE's Linux message loop can miss a quit that arrives while a nested loop has just run (it then waits
         // for an event that never comes). Only a test run ends this way, so it ends itself if that happens.
-        const int code = stalePictures + monoMismatches + pastEnd + (guideFailed ? 1 : 0) > 0 ? 1 : 0;
+        const int code = stalePictures + monoMismatches + pastEnd + folderMismatches + (guideFailed ? 1 : 0) > 0 ? 1 : 0;
         std::thread ([code]
         {
             std::this_thread::sleep_for (std::chrono::seconds (20));
@@ -364,7 +390,8 @@ private:
     {
         auto& s = session;
         auto& v = view();
-        const int pick = rng.nextInt (mouseWeight > 0 ? 100 + mouseWeight : 100);
+        int pick = rng.nextInt (mouseWeight > 0 ? 100 + mouseWeight : 100);
+        if (focusNew && rng.nextInt (4) == 0) pick = 98;          // --focus-new: much more of the newest things
         juce::String what;
         if (verbose) std::cout << "step " << done << " pick " << pick << std::endl;
 
@@ -520,7 +547,12 @@ private:
                 else if (! list.isEmpty() && rng.nextInt (3) == 0)
                     list[rng.nextInt (list.size())]->setEnabled (rng.nextBool());
                 else
-                    mc.addPluginByKey (keys[rng.nextInt ((int) std::size (keys))], t);
+                {
+                    // on a folder: an instrument (it gets a new track in the folder); an effect would only show a notice
+                    juce::String key = keys[rng.nextInt ((int) std::size (keys))];
+                    if (Session::isFolder (*t) && key != "builtin:4osc" && key != "builtin:sampler") key = "builtin:4osc";
+                    mc.addPluginByKey (key, t);
+                }
                 // close any window it opened, now or a little later
                 for (auto* p : t->pluginList.getPlugins())
                     if (rng.nextBool()) p->hideWindowForShutdown();
@@ -645,8 +677,39 @@ private:
             // tonight's additions: renaming, track heights, the song's end, the start window
             what = "rename / height / song end / start window";
             auto list = tracks();
-            switch (rng.nextInt (5))
+            switch (rng.nextInt (8))
             {
+                case 5: case 6:
+                {
+                    // folders: a new one, a track in or out, fold / unfold, or a folder removed (keeping its tracks)
+                    counts["folders"]++;
+                    auto* t = list[rng.nextInt (juce::jmax (1, list.size()))];
+                    if (t == nullptr) break;
+                    te::AudioTrack* folder = nullptr;
+                    for (auto* x : list) if (Session::kindOf (*x) == TrackKind::folder) folder = x;
+                    const int op = rng.nextInt (8);
+                    if (verbose) std::cout << "   folder op " << op << " on " << t->getName() << (folder != nullptr ? " folder " + folder->getName() : juce::String()) << std::endl;
+                    switch (op)
+                    {
+                        case 0: if (Session::kindOf (*t) != TrackKind::folder) s.newFolderWith ({ t }); break;
+                        case 1: if (folder != nullptr) s.putInFolder (*t, *folder); break;
+                        case 2: s.takeOutOfFolder (*t); break;
+                        case 3: if (folder != nullptr) { s.setFolded (*folder, ! s.isFolded (*folder)); mc.view.refreshFolders(); mc.view.changed(); } break;
+                        case 5: if (folder != nullptr) { s.mark ("Mute"); if (rng.nextBool()) folder->setMute (! folder->isMuted (false)); else folder->setSolo (! folder->isSolo (false)); } break;
+                        case 6:
+                            // the folder's settings › Add a track to it
+                            if (folder != nullptr && s.tracks().size() < 24)
+                            {
+                                if (s.isFolded (*folder)) { s.setFolded (*folder, false); mc.view.refreshFolders(); }
+                                mc.view.selectTrack (folder);
+                                mc.newTrack (rng.nextBool() ? TrackKind::audio : TrackKind::instrument);
+                            }
+                            break;
+                        default: if (folder != nullptr && rng.nextInt (3) == 0) { s.mark ("Remove track"); mc.setRollClip (nullptr); mc.editor.setClip (nullptr); s.deleteTrack (*folder); } break;
+                    }
+                    break;
+                }
+                case 7: if (auto* t = list[rng.nextInt (juce::jmax (1, list.size()))]) { s.mark ("Track colour"); t->setColour (rng.nextBool() ? Theme::trackColours[rng.nextInt (10)] : juce::Colour()); } break;
                 case 0: if (auto* t = list[rng.nextInt (juce::jmax (1, list.size()))]) s.renameTrack (*t, rng.nextBool() ? "Lead" : "Rhythm " + juce::String (rng.nextInt (9))); break;
                 case 1: if (auto* t = list[rng.nextInt (juce::jmax (1, list.size()))]) mc.view.setHeight (*t, 20 + rng.nextInt (180)); break;
                 case 2:
@@ -787,7 +850,7 @@ private:
     }
 
 public:
-    bool verbose = false, stay = false;
+    bool verbose = false, stay = false, focusNew = false;
     int mouseWeight = 0;                       // --mouse: how much of the run is mouse work (out of 100 + this)
 };
 
@@ -800,6 +863,7 @@ void startStressTest (MainComponent& m, Session& s, const juce::String& commandL
     std::cout << "STRESS: " << steps << " steps, seed " << seed << std::endl;
     auto* t = new StressTest (m, s, steps, seed);      // deletes itself when done
     t->verbose = commandLine.contains ("--verbose");
+    t->focusNew = commandLine.contains ("--focus-new");
     t->stay = commandLine.contains ("--stay");
     t->mouseWeight = commandLine.contains ("--mouse") ? 100 : 0;
 }

@@ -7,7 +7,8 @@ namespace
 {
     const char* kindIcon (TrackKind k)
     {
-        return k == TrackKind::instrument ? Icons::inst : k == TrackKind::fx ? Icons::fx : Icons::audio;
+        return k == TrackKind::instrument ? Icons::inst : k == TrackKind::fx ? Icons::fx
+             : k == TrackKind::folder ? Icons::folder : Icons::audio;
     }
     // the lane's shape button: Smooth (a curve), Straight (a line), Steps
     const char* shapeIcon (ViewState::Shape s)
@@ -19,6 +20,11 @@ namespace
 TrackHeader::TrackHeader (ViewState& v, te::AudioTrack& t) : track (&t), view (v)
 {
     setInterceptsMouseClicks (true, true);
+    isFolder = Session::isFolder (t);
+    addChildComponent (folderBtn);
+    folderBtn.iconStroke = 3.2f;
+    folderBtn.setTooltip ("Folder settings");
+    folderBtn.onClick = [this] { if (onFolderMenu) onFolderMenu (*track); };
     for (auto* b : { &mute, &solo, &autoBtn, &arm, &mon, &channels, &chainBtn })
         addAndMakeVisible (b);
     chainBtn.iconSize = 12.0f; chainBtn.iconStroke = 2.0f;
@@ -79,7 +85,7 @@ TrackHeader::TrackHeader (ViewState& v, te::AudioTrack& t) : track (&t), view (v
     {
         if (auto* vp = track->getVolumePlugin()) vp->setPan ((float) pan.slider.getValue());
         pan.setTag (Fmt::pan (pan.slider.getValue()));
-        pan.setTooltip ("Pan " + Fmt::pan (pan.slider.getValue()) + " (double-click for centre)");
+        pan.setTooltip ("Pan " + Fmt::pan (pan.slider.getValue()));
     };
 
     // automation row
@@ -94,7 +100,7 @@ TrackHeader::TrackHeader (ViewState& v, te::AudioTrack& t) : track (&t), view (v
         }
     };
     addChildComponent (autoRead);
-    autoRead.setTooltip ("Read: follow this line when playing");
+    autoRead.setTooltip ("Read automation");
     autoRead.onClick = [this]
     {
         if (auto* p = view.autoParamOf (*track))
@@ -125,23 +131,41 @@ void TrackHeader::refresh (int n)
 {
     number = n;
     const auto kind = Session::kindOf (*track);
-    const bool fx = kind == TrackKind::fx;
+    const bool folder = kind == TrackKind::folder;
+    const bool fx = kind == TrackKind::fx || folder;              // folders, like FX tracks, take no input
+    indent = view.session.folderOf (*track) != nullptr ? 12 : 0;
+    folderBtn.setVisible (folder);
+    if (folder)
+    {
+        // a folder's row: its arrow, its icon, its name, how many tracks, and its settings. Nothing else.
+        for (juce::Component* c : { (juce::Component*) &mute, (juce::Component*) &solo, (juce::Component*) &autoBtn, (juce::Component*) &arm,
+                                    (juce::Component*) &mon, (juce::Component*) &channels, (juce::Component*) &chainBtn, (juce::Component*) &vol,
+                                    (juce::Component*) &pan, (juce::Component*) &autoParam, (juce::Component*) &autoRead, (juce::Component*) &autoShape })
+            c->setVisible (false);
+        if (! name.isBeingEdited())
+            name.setText (track->getName(), juce::dontSendNotification);
+        name.setFont (font (12.5f, 700));
+        name.setTooltip ("Double-click to rename");
+        resized();
+        repaint();
+        return;
+    }
     mute.setPressed (track->isMuted (false));
     solo.setPressed (track->isSolo (false));
     arm.setPressed (view.session.isArmed (*track));
     mon.setPressed (view.session.isMonitoring (*track));
     channels.stereo = view.session.isStereoInput (*track);
     channels.repaint();
-    channels.setTooltip (channels.stereo ? "Stereo (click for mono)" : "Mono (click for stereo)");
+    channels.setTooltip (channels.stereo ? "Stereo" : "Mono");
     arm.setVisible (! fx && ! compact());
     mon.setVisible (! fx && ! compact());
     channels.setVisible (! fx && ! compact());       // audio and instrument tracks
     chainBtn.setVisible (! compact());
     {
         const int n = Session::userPlugins (*track).size();
-        chainBtn.setTooltip ("Open its chain" + (n == 0 ? juce::String (" (no plugins yet)") : " (" + juce::String (n) + (n == 1 ? " plugin)" : " plugins)")));
+        chainBtn.setTooltip (n == 0 ? juce::String ("Plugins") : "Plugins (" + juce::String (n) + ")");
     }
-    pan.setVisible (! fx && ! compact());
+    pan.setVisible ((! fx || folder) && ! compact());
     if (! name.isBeingEdited())
         name.setText (track->getName(), juce::dontSendNotification);
     name.setTooltip ("Double-click to rename");
@@ -172,7 +196,7 @@ void TrackHeader::refresh (int n)
         auto shape = view.shapeOf (*track);
         autoShape.iconPath = shapeIcon (shape);
         autoShape.setTooltip (juce::String (shape == ViewState::Shape::smooth ? "Smooth curves" : shape == ViewState::Shape::steps ? "Steps" : "Straight lines")
-                              + " (click to change)");
+);
         autoShape.repaint();
         autoValue = current != nullptr ? Session::valueText (*current, current->getCurrentValue()) : juce::String();
     }
@@ -203,14 +227,30 @@ juce::Rectangle<int> TrackHeader::row (int which) const
 {
     const int h = view.heightOf (*track);
     if (compact())
-        return { 10, (h - 1 - 22) / 2, getWidth() - 20, 22 };
-    return which == 0 ? juce::Rectangle<int> (10, 8, getWidth() - 20, 22) : juce::Rectangle<int> (10, 38, getWidth() - 20, 20);
+        return { 10 + indent, (h - 1 - 22) / 2, getWidth() - 20 - indent, 22 };
+    return which == 0 ? juce::Rectangle<int> (10 + indent, 8, getWidth() - 20 - indent, 22) : juce::Rectangle<int> (10 + indent, 38, getWidth() - 20 - indent, 20);
 }
 
 void TrackHeader::resized()
 {
     auto centred = [] (juce::Rectangle<int> r, int w, int h) { return r.withWidth (w).withSizeKeepingCentre (w, h); };
+    if (isFolder)
+    {
+        // [>] [icon] Name  3 tracks ............ [...]
+        auto r = getLocalBounds().withHeight (view.heightOf (*track) - 1).reduced (8, 0);
+        foldBox = r.removeFromLeft (18).withSizeKeepingCentre (18, 22);
+        r.removeFromLeft (4);
+        colourBox = r.removeFromLeft (20).withSizeKeepingCentre (20, 20);
+        r.removeFromLeft (8);
+        folderBtn.setBounds (r.removeFromRight (28).withSizeKeepingCentre (28, 24));
+        r.removeFromRight (4);
+        nameArea = r.withSizeKeepingCentre (r.getWidth(), 22);
+        name.setBounds (nameArea.withTrimmedRight (juce::jmin (110, nameArea.getWidth() / 3)));   // room to type; the count shows after the text
+        return;
+    }
     auto r1 = row (0);
+    colourBox = r1.withWidth (14).withSizeKeepingCentre (20, 20);
+    foldBox = Session::kindOf (*track) == TrackKind::folder ? r1.withTrimmedLeft (18).withWidth (16).withSizeKeepingCentre (18, 20) : juce::Rectangle<int>();
     r1.removeFromLeft (14 + 4 + 16 + 4);              // icon and number
     mute.setBounds (centred (r1.removeFromLeft (22), 22, 20)); r1.removeFromLeft (4);
     solo.setBounds (centred (r1.removeFromLeft (22), 22, 20)); r1.removeFromLeft (4);
@@ -218,20 +258,36 @@ void TrackHeader::resized()
     vol.setBounds (centred (r1.removeFromRight (124), 124, 20));
     r1.removeFromRight (4);
     nameArea = r1;
+    // in a folder: room for the folder's name at the right, if the name still fits beside it
+    folderTag = {};
+    if (auto* f = indent > 0 ? view.session.folderOf (*track) : nullptr)
+    {
+        const int tw = juce::jmin (96, juce::GlyphArrangement::getStringWidthInt (font (10.5f, 600), f->getName()) + 6 + 11 + 4 + 6);
+        const int nw = juce::GlyphArrangement::getStringWidthInt (font (12.5f, 500), track->getName()) + 10;
+        if (r1.getWidth() - tw - 6 >= juce::jmin (nw, 70))
+            folderTag = r1.removeFromRight (tw).withSizeKeepingCentre (tw, 18);
+        r1.removeFromRight (folderTag.isEmpty() ? 0 : 6);
+    }
     name.setBounds (r1);
 
     auto r2 = row (1);
     r2.removeFromLeft (34 + 4);
     arm.setBounds (centred (r2.removeFromLeft (22), 22, 20)); r2.removeFromLeft (4);
     mon.setBounds (centred (r2.removeFromLeft (22), 22, 20)); r2.removeFromLeft (4);
-    if (Session::kindOf (*track) == TrackKind::fx)
-        chainBtn.setBounds (centred (r2.removeFromLeft (22), 22, 20));       // FX tracks: where arm would be
+    if (Session::kindOf (*track) == TrackKind::fx || Session::kindOf (*track) == TrackKind::folder)
+        chainBtn.setBounds (centred (r2.removeFromLeft (22), 22, 20));       // FX tracks and folders: where arm would be
     else
     {
         channels.setBounds (centred (r2.removeFromLeft (22), 22, 20)); r2.removeFromLeft (4);
         chainBtn.setBounds (centred (r2.removeFromLeft (22), 22, 20));
     }
     pan.setBounds (centred (r2.removeFromRight (124), 124, 20));
+    folderMark = {};
+    if (folderTag.isEmpty() && indent > 0 && ! compact())
+    {
+        auto free = r2.withLeft (chainBtn.getRight() + 4).withRight (pan.getX() - 4);
+        if (free.getWidth() >= 16) folderMark = free.withWidth (18).withSizeKeepingCentre (18, 18);
+    }
 
     if (view.showsAuto (*track))
     {
@@ -251,18 +307,124 @@ void TrackHeader::paint (juce::Graphics& g)
     const int h = view.heightOf (*track);
     const bool picked = track->itemID == view.selectedTrack;
     auto main = getLocalBounds().withHeight (h);
+    if (isFolder)
+    {
+        // the folder's row: its colour as a band, the arrow, the icon on the colour, the name, how many tracks
+        const auto c = hasColour (*track) ? track->getColour() : juce::Colour (0xff8a8e94);
+        g.setColour (picked ? sel : rail);
+        g.fillRect (main);
+        g.setColour (c.withAlpha (picked ? 0.20f : 0.14f));
+        g.fillRect (main);
+        g.setColour (c);
+        g.fillRect (main.withWidth (4));
+        g.setColour (line2);
+        g.fillRect (main.withTop (h - 1));
+        const bool folded = view.session.isFolded (*track);
+        const bool overFold = foldBox.contains (getMouseXYRelative()) && isMouseOver (true);
+        icon (g, folded ? Icons::chev : Icons::down, foldBox.toFloat().withSizeKeepingCentre (12.0f, 12.0f), overFold ? Theme::white : Theme::soft, 2.6f);
+        const bool overBox = colourBox.contains (getMouseXYRelative()) && isMouseOver (true);
+        g.setColour (overBox ? c.brighter (0.15f) : c);
+        g.fillRoundedRectangle (colourBox.toFloat(), 4.0f);
+        icon (g, kindIcon (TrackKind::folder), colourBox.toFloat().withSizeKeepingCentre (14.0f, 14.0f), textOn (c).withAlpha (0.85f));
+        // after the name: how many tracks, and M / S when the folder mutes or solos them
+        const int n = view.session.tracksIn (*track).size();
+        juce::String info = juce::String (n) + (n == 1 ? " track" : " tracks");
+        const int textW = juce::GlyphArrangement::getStringWidthInt (font (12.5f, 700), track->getName()) + 10;
+        auto infoArea = nameArea.withTrimmedLeft (juce::jmin (textW, name.getWidth()) + 6);
+        g.setFont (font (11.0f));
+        g.setColour (Theme::dim);
+        const int iw = juce::GlyphArrangement::getStringWidthInt (g.getCurrentFont(), info);
+        g.drawText (info, infoArea, juce::Justification::centredLeft, true);
+        auto tags = infoArea.withTrimmedLeft (iw + 8);
+        auto tag = [&] (const char* t, juce::Colour col)
+        {
+            auto r = tags.removeFromLeft (18).withSizeKeepingCentre (18, 16).toFloat();
+            tags.removeFromLeft (4);
+            g.setColour (col);
+            g.fillRoundedRectangle (r, 3.0f);
+            g.setColour (juce::Colour (0xff17181a));
+            g.setFont (font (10.0f, 700));
+            g.drawText (t, r, juce::Justification::centred, false);
+        };
+        if (track->isMuted (false)) tag ("M", Theme::muteOn);
+        if (track->isSolo (false))  tag ("S", Theme::soloOn);
+        return;
+    }
     g.setColour (picked ? sel : (number % 2 == 0 ? rail2 : rail));
     g.fillRect (main);
+    if (auto* f = indent > 0 ? view.session.folderOf (*track) : nullptr)
+    {
+        g.setColour ((hasColour (*f) ? f->getColour() : juce::Colour (0xff8a8e94)).withAlpha (0.06f));   // a hint of its folder's colour
+        g.fillRect (main);
+    }
     g.setColour (line2);
     g.fillRect (main.removeFromBottom (1));
 
-    // the kind of track and its number
+    // the track's colour: a strip down the left, and the box around its icon (click it to pick a colour)
+    const bool coloured = hasColour (*track);
+    const auto colour = track->getColour();
+    if (coloured)
+    {
+        g.setColour (colour);
+        g.fillRect (main.withX (indent > 0 ? 6 : 0).withWidth (3).withTrimmedBottom (1));
+    }
+    {
+        auto box = colourBox.toFloat();
+        const bool over = colourBox.contains (getMouseXYRelative()) && isMouseOver (true);
+        if (coloured)
+        {
+            g.setColour (over ? colour.brighter (0.15f) : colour);
+            g.fillRoundedRectangle (box, 4.0f);
+        }
+        else
+        {
+            g.setColour (over ? juce::Colour (0xff34373c) : juce::Colour (0x00000000));
+            g.fillRoundedRectangle (box, 4.0f);
+            g.setColour (over ? juce::Colour (0xff6a6e74) : juce::Colour (0xff45484d));
+            g.drawRoundedRectangle (box.reduced (0.5f), 4.0f, 1.0f);
+        }
+    }
     auto r1 = row (0);
-    icon (g, kindIcon (Session::kindOf (*track)), r1.removeFromLeft (14).withSizeKeepingCentre (14, 14).toFloat(), dim);
+    icon (g, kindIcon (Session::kindOf (*track)), r1.removeFromLeft (14).withSizeKeepingCentre (14, 14).toFloat(),
+          coloured ? textOn (colour).withAlpha (0.85f) : dim);
     r1.removeFromLeft (4);
-    g.setColour (Theme::mute);
-    g.setFont (Theme::mono (11.0f));
-    g.drawText (juce::String (number), r1.removeFromLeft (16), juce::Justification::centred, false);
+    if (Session::kindOf (*track) == TrackKind::folder)
+    {
+        // the folder's arrow: down when open, right when folded
+        const bool folded = view.session.isFolded (*track);
+        const bool over = foldBox.contains (getMouseXYRelative()) && isMouseOver (true);
+        icon (g, folded ? Icons::chev : Icons::down, foldBox.toFloat().withSizeKeepingCentre (11.0f, 11.0f), over ? Theme::white : Theme::soft, 2.6f);
+        r1.removeFromLeft (16);
+    }
+    else
+    {
+        g.setColour (Theme::mute);
+        g.setFont (Theme::mono (11.0f));
+        g.drawText (juce::String (number), r1.removeFromLeft (16), juce::Justification::centred, false);
+    }
+    if (indent > 0)
+        if (auto* f = view.session.folderOf (*track))
+        {
+            // in a folder: a bar down the left in the folder's colour, and the folder's name in the second row
+            const auto fc = Theme::hasColour (*f) ? f->getColour() : juce::Colour (0xff8a8e94);
+            g.setColour (fc);
+            g.fillRect (0, 0, 4, getHeight());
+            if (folderTag.isEmpty() && ! folderMark.isEmpty())
+                icon (g, kindIcon (TrackKind::folder), folderMark.toFloat().withSizeKeepingCentre (13.0f, 13.0f), fc, 2.2f);   // no room for its name
+            if (! folderTag.isEmpty())
+            {
+                // a small chip with the folder's name, at the right of the name
+                auto chip = folderTag.toFloat();
+                g.setColour (fc.withAlpha (0.16f));
+                g.fillRoundedRectangle (chip, 4.0f);
+                auto in = folderTag.reduced (6, 0);
+                icon (g, kindIcon (TrackKind::folder), in.removeFromLeft (11).withSizeKeepingCentre (11, 11).toFloat(), fc, 2.2f);
+                in.removeFromLeft (4);
+                g.setColour (fc.brighter (0.25f));
+                g.setFont (font (10.5f, 600));
+                g.drawText (f->getName(), in, juce::Justification::centredLeft, true);
+            }
+        }
 
     if (view.showsAuto (*track))
     {
@@ -296,7 +458,99 @@ te::AudioTrack* TrackHeader::edgeAt (int y) const
 
 void TrackHeader::mouseMove (const juce::MouseEvent& e)
 {
-    setMouseCursor (edgeAt (e.y) != nullptr ? juce::MouseCursor::UpDownResizeCursor : juce::MouseCursor::NormalCursor);
+    const bool onBox = colourBox.contains (e.getPosition()), onFold = foldBox.contains (e.getPosition());
+    setMouseCursor (edgeAt (e.y) != nullptr ? juce::MouseCursor::UpDownResizeCursor
+                    : onBox || onFold ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
+    juce::String tip = onBox ? (isFolder ? "Folder colour" : "Track colour") : onFold ? (view.session.isFolded (*track) ? "Unfold" : "Fold") : juce::String();
+    if (tip.isEmpty() && (e.x < 12 || folderMark.contains (e.getPosition()) || folderTag.contains (e.getPosition())))
+        if (auto* f = indent > 0 ? view.session.folderOf (*track) : nullptr)
+            tip = "In the folder \"" + f->getName() + "\"";
+    setTooltip (tip);
+    repaint (colourBox.getUnion (foldBox).expanded (2));
+}
+
+void TrackHeader::mouseExit (const juce::MouseEvent&)
+{
+    repaint (colourBox.expanded (2));
+}
+
+namespace
+{
+    // the colour picker (.cpick): ten swatches in two rows, and No colour
+    struct ColourPicker : public juce::Component
+    {
+        ColourPicker (juce::Colour now, std::function<void (juce::Colour)> pick) : current (now), onPick (std::move (pick))
+        {
+            setSize (5 * 26 + 4 * 6, 2 * 26 + 6 + 8 + 26);
+        }
+        juce::Colour current;
+        std::function<void (juce::Colour)> onPick;
+        int hover = -1;
+        juce::Rectangle<int> swatch (int i) const   { return { (i % 5) * 32, (i / 5) * 32, 26, 26 }; }
+        juce::Rectangle<int> none() const           { return { 0, 2 * 26 + 6 + 8, getWidth(), 26 }; }
+        int at (juce::Point<int> p) const
+        {
+            for (int i = 0; i < 10; ++i) if (swatch (i).contains (p)) return i;
+            return none().contains (p) ? 10 : -1;
+        }
+        void paint (juce::Graphics& g) override
+        {
+            for (int i = 0; i < 10; ++i)
+            {
+                auto r = swatch (i).toFloat();
+                const auto c = Theme::trackColours[i];
+                g.setColour (i == hover ? c.brighter (0.15f) : c);
+                g.fillRoundedRectangle (r, 6.0f);
+                if (c == current)
+                {
+                    g.setColour (juce::Colours::white);
+                    g.drawRoundedRectangle (r.reduced (1.0f), 5.0f, 2.0f);
+                    juce::Path tick;
+                    tick.startNewSubPath (r.getCentreX() - 5.0f, r.getCentreY());
+                    tick.lineTo (r.getCentreX() - 1.5f, r.getCentreY() + 3.5f);
+                    tick.lineTo (r.getCentreX() + 5.0f, r.getCentreY() - 4.0f);
+                    g.setColour (Theme::textOn (c));
+                    g.strokePath (tick, juce::PathStrokeType (2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+                }
+            }
+            auto n = none().toFloat();
+            g.setColour (hover == 10 ? juce::Colour (0xff34373c) : juce::Colour (0xff2a2c30));
+            g.fillRoundedRectangle (n, 6.0f);
+            g.setColour (current.getAlpha() == 0 ? juce::Colour (0xff8a8e94) : juce::Colour (0xff45484d));
+            g.drawRoundedRectangle (n.reduced (0.5f), 6.0f, 1.0f);
+            g.setColour (Theme::soft);
+            g.setFont (Theme::font (12.0f));
+            g.drawText ("No colour", n, juce::Justification::centred, false);
+        }
+        void mouseMove (const juce::MouseEvent& e) override  { auto h = at (e.getPosition()); if (h != hover) { hover = h; repaint(); } }
+        void mouseExit (const juce::MouseEvent&) override    { hover = -1; repaint(); }
+        void mouseUp (const juce::MouseEvent& e) override
+        {
+            const int i = at (e.getPosition());
+            if (i < 0 || ! onPick) return;
+            onPick (i < 10 ? Theme::trackColours[i] : juce::Colour());
+        }
+    };
+}
+
+void TrackHeader::pickColour()
+{
+    auto id = track->itemID;
+    auto& v = view;
+    auto picker = std::make_unique<ColourPicker> (track->getColour(), [&v, id] (juce::Colour c)
+    {
+        if (auto* t = te::findTrackForID (v.session.edit(), id))
+        {
+            if (t->getColour() != c)
+            {
+                v.session.mark ("Track colour");
+                t->setColour (c);
+            }
+        }
+        Pop::close();
+        v.changed();
+    });
+    Pop::show (std::move (picker), "Track colour", localPointToGlobal (colourBox.getBottomLeft().translated (0, 4)));
 }
 
 void TrackHeader::mouseDrag (const juce::MouseEvent& e)
@@ -314,6 +568,19 @@ void TrackHeader::mouseUp (const juce::MouseEvent&)
 void TrackHeader::mouseDown (const juce::MouseEvent& e)
 {
     resizing = {};
+    if (! e.mods.isPopupMenu() && foldBox.contains (e.getPosition()) && edgeAt (e.y) == nullptr)
+    {
+        view.session.setFolded (*track, ! view.session.isFolded (*track));
+        view.refreshFolders();
+        view.changed();
+        return;
+    }
+    if (! e.mods.isPopupMenu() && colourBox.contains (e.getPosition()) && edgeAt (e.y) == nullptr)
+    {
+        view.selectTrack (track.get());
+        pickColour();
+        return;
+    }
     if (! e.mods.isPopupMenu())
         if (auto* t = edgeAt (e.y))
         {
@@ -383,6 +650,7 @@ void TrackHeaders::renameTrack (te::AudioTrack& t)
 
 void TrackHeaders::rebuild()
 {
+    view.refreshFolders();
     auto tracks = view.session.tracks();
     juce::OwnedArray<TrackHeader> next;
     for (auto* t : tracks)
@@ -408,6 +676,7 @@ void TrackHeaders::rebuild()
             };
             h->onVolumeTipEnd = [this] { bubble.setVisible (false); };
             h->onOpenChain = [this] (te::AudioTrack& tr) { if (onOpenChain) onOpenChain (tr); };
+            h->onFolderMenu = [this] (te::AudioTrack& tr) { if (onFolderMenu) onFolderMenu (tr); };
             addAndMakeVisible (h);
         }
         next.add (h);
@@ -431,7 +700,7 @@ void TrackHeaders::layout()
             h->setBounds (b);
             h->refresh (headers.indexOf (h) + 1);
         }
-        h->setVisible (y + th > capH && y < getHeight());
+        h->setVisible (th > 0 && y + th > capH && y < getHeight());
         y += th;
     }
 }

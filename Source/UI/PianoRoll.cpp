@@ -1,4 +1,5 @@
 #include "PianoRoll.h"
+#include "Browser.h"
 
 static bool isBlack (int n)    { n %= 12; return n == 1 || n == 3 || n == 6 || n == 8 || n == 10; }
 
@@ -26,8 +27,10 @@ PianoRoll::PianoRoll (ViewState& v) : view (v), vblank (this, [this]
     setOpaque (true);
     setWantsKeyboardFocus (true);
     for (auto& t : tools) addAndMakeVisible (t);
-    for (auto* c : std::initializer_list<juce::Component*> { &snapBtn, &gridBox, &hearBtn, &lenBox, &quantizeBtn, &popBtn })
+    for (auto* c : std::initializer_list<juce::Component*> { &snapBtn, &gridBox, &hearBtn, &lenBox, &quantizeBtn, &popBtn, &drumBtn })
         addAndMakeVisible (c);
+    drumBtn.setTooltip ("Drum mode");
+    drumBtn.onClick = [this] { setDrumMode (! drumMode, true); };
 
     const char* tips[] = { "Cursor (1): click to select, drag notes to move them, drag the right edge to resize, drag empty space to select several",
                            "Pencil (2): click to add a note, drag to set its length",
@@ -51,7 +54,7 @@ PianoRoll::PianoRoll (ViewState& v) : view (v), vblank (this, [this]
         rollGrid = v[juce::jlimit (0, 7, gridBox.getSelectedItemIndex())];
         repaint();
     };
-    hearBtn.setTooltip ("Monitor: hear notes when you click, draw, move or play them");
+    hearBtn.setTooltip ("Hear notes");
     hearBtn.setPressed (hear);
     hearBtn.onClick = [this] { hear = ! hear; hearBtn.setPressed (hear); };
     Theme::setKind (lenBox, "fsel");
@@ -62,7 +65,7 @@ PianoRoll::PianoRoll (ViewState& v) : view (v), vblank (this, [this]
         const double v[] = { 0.0, 4.0, 2.0, 1.0, 0.5, 0.25, 0.125 };
         noteLen = v[juce::jlimit (0, 6, lenBox.getSelectedItemIndex())];
     };
-    quantizeBtn.setTooltip ("Move note starts to the nearest grid line (Q)");
+    quantizeBtn.setTooltip ("Quantize (Q)");
     quantizeBtn.onClick = [this] { quantize(); };
     popBtn.iconStroke = 2.2f;
     popBtn.setTooltip ("Open in its own window");
@@ -71,7 +74,7 @@ PianoRoll::PianoRoll (ViewState& v) : view (v), vblank (this, [this]
     addAndMakeVisible (namesBtn);
     namesOnNotes = view.session.settings.getBoolValue ("rollNamesNotes", true);
     namesOnKeys = view.session.settings.getBoolValue ("rollNamesKeys", true);
-    namesBtn.setTooltip ("Show note names on the notes, on the piano keys, or both");
+    namesBtn.setTooltip ("Note names");
     namesBtn.onClick = [this]
     {
         juce::PopupMenu m;
@@ -92,7 +95,7 @@ PianoRoll::PianoRoll (ViewState& v) : view (v), vblank (this, [this]
     showVel = view.session.settings.getBoolValue ("rollVelocityShown", false);    // only when you ask for it
     laneH = juce::jlimit (60, 400, view.session.settings.getIntValue ("rollVelocityHeight", 130));
     velTab.setPressed (showVel);
-    velTab.setTooltip ("Velocity lane: show / hide (drag its top edge to make it taller)");
+    velTab.setTooltip ("Velocity lane");
     velTab.onClick = [this]
     {
         showVel = ! showVel;
@@ -104,12 +107,101 @@ PianoRoll::PianoRoll (ViewState& v) : view (v), vblank (this, [this]
     view.addChangeListener (this);
 }
 
+void PianoRoll::layoutKeys()
+{
+    namesW = hasDrumNames ? (big ? 130 : 108) : 0;
+    keyW = (big ? 96 : 72) + namesW;
+}
+
+namespace
+{
+    // the General MIDI drum map (most drum plugins follow it for the main pieces)
+    const char* gmDrum (int n)
+    {
+        static const char* names[] = { "Kick 2", "Kick", "Side stick", "Snare", "Clap", "Snare 2", "Low floor tom", "Hi-hat closed",
+                                       "High floor tom", "Hi-hat pedal", "Low tom", "Hi-hat open", "Low-mid tom", "High-mid tom",
+                                       "Crash", "High tom", "Ride", "China", "Ride bell", "Tambourine", "Splash", "Cowbell", "Crash 2",
+                                       "Vibraslap", "Ride 2", "High bongo", "Low bongo", "Mute high conga", "Open high conga", "Low conga",
+                                       "High timbale", "Low timbale", "High agogo", "Low agogo", "Cabasa", "Maracas", "Short whistle",
+                                       "Long whistle", "Short guiro", "Long guiro", "Claves", "High wood block", "Low wood block",
+                                       "Mute cuica", "Open cuica", "Mute triangle", "Open triangle" };
+        return n >= 35 && n <= 81 ? names[n - 35] : nullptr;
+    }
+    bool looksLikeNoteName (const juce::String& s)          // "C3", "F#-1": a plugin naming keys the usual way, not a drum map
+    {
+        auto t = s.trim();
+        if (t.length() < 2 || t.length() > 4 || juce::String ("CDEFGAB").indexOfChar (t[0]) < 0) return false;
+        auto rest = t.substring (1);
+        if (rest.startsWithChar ('#') || rest.startsWithChar ('b')) rest = rest.substring (1);
+        return rest.isNotEmpty() && rest.removeCharacters ("-").containsOnly ("0123456789");
+    }
+}
+
+void PianoRoll::updateDrums (bool force)
+{
+    te::Plugin* inst = nullptr;
+    auto* track = clip != nullptr ? dynamic_cast<te::AudioTrack*> (clip->getTrack()) : nullptr;
+    if (track != nullptr) inst = view.session.instrumentOf (*track);
+    if (! force && inst == drumsFor) return;
+    drumsFor = inst;
+    const bool hadNames = hasDrumNames;
+    hasDrumNames = false;
+    for (auto& n : drumNames) n = {};
+    bool drumKit = false;
+    if (auto* ext = dynamic_cast<te::ExternalPlugin*> (inst))
+    {
+        drumKit = PluginKinds::of (ext->desc).group == "Drums";
+        if (auto* pi = ext->getAudioPluginInstance())
+        {
+            // the plugin's own names for its keys (VST3 drum kits often have them)
+            int named = 0;
+            for (int n = 0; n < 128; ++n)
+                if (auto name = pi->getNameForMidiNoteNumber (n, 1); name.has_value() && name->trim().isNotEmpty() && ! looksLikeNoteName (*name))
+                {
+                    drumNames[(size_t) n] = name->trim();
+                    ++named;
+                }
+            if (named >= 4) hasDrumNames = true;
+            else for (auto& n : drumNames) n = {};
+        }
+    }
+    if (inst != nullptr && juce::SystemStats::getEnvironmentVariable ("OBSIDIAN_TEST_DRUMKIT", {}).isNotEmpty())
+        drumKit = true;                                                // tests: any instrument counts as a drum kit
+    if (! hasDrumNames && drumKit)
+    {
+        for (int n = 0; n < 128; ++n)
+            if (auto* gm = gmDrum (n)) drumNames[(size_t) n] = gm;
+        hasDrumNames = true;
+    }
+    // drum mode: on by itself for a drum kit, unless you switched it for this track
+    bool on = hasDrumNames && drumKit;
+    if (track != nullptr && track->state.hasProperty ("obsDrumMode"))
+        on = (bool) track->state.getProperty ("obsDrumMode");
+    setDrumMode (on, false);
+    if (hadNames != hasDrumNames)
+    {
+        layoutKeys();
+        resized();
+    }
+    repaint();
+}
+
+void PianoRoll::setDrumMode (bool on, bool remember)
+{
+    drumMode = on;
+    drumBtn.setPressed (on);
+    if (remember && clip != nullptr)
+        if (auto* t = clip->getTrack())
+            t->state.setProperty ("obsDrumMode", on, nullptr);    // per track, kept in the project
+    repaint();
+}
+
 void PianoRoll::setBig (bool b)
 {
     // its own window: 22 px rows, 96 px keys, a 26 px ruler, and the velocity lane under a Velocity tab
     big = b;
     rowH = b ? 22 : 16;
-    keyW = b ? 96 : 72;
+    layoutKeys();
     rulerH = b ? 26 : 22;
     popBtn.iconPath = b ? Theme::Icons::popin : Theme::Icons::popout;
     popBtn.setTooltip (b ? "Put it back in the main window" : "Open in its own window");
@@ -142,6 +234,7 @@ void PianoRoll::setClip (te::MidiClip* c)
     watched = c != nullptr ? c->state : juce::ValueTree();
     if (watched.isValid()) watched.addListener (this);
     view.pianoClip = c != nullptr ? c->itemID : te::EditItemID();
+    updateDrums (true);
     needsFit = c != nullptr;
     if (needsFit && gridArea().getWidth() > 100) { fit(); needsFit = false; }
     repaint();
@@ -238,6 +331,11 @@ juce::Rectangle<int> PianoRoll::noteRect (te::MidiNote& n) const
     if (isSel (n) && mode == Mode::move)   { s += dBeat; p += dPitch; }
     if (isSel (n) && mode == Mode::resize) { l = juce::jmax (step() * 0.25, l + dLen); }
     auto x0 = beatToX (s), x1 = beatToX (s + l);
+    if (drumMode)
+    {
+        const int half = juce::jmax (3, rowH / 2);                    // a diamond around the hit
+        return { x0 - half, noteToY (p) + 1, half * 2, rowH - 2 };
+    }
     return { x0, noteToY (p) + 1, juce::jmax (3, x1 - x0 - 1), rowH - 2 };
 }
 
@@ -252,7 +350,7 @@ te::MidiNote* PianoRoll::noteAt (juce::Point<int> p, bool& onEdge) const
         auto r = noteRect (*notes[i]);
         if (r.expanded (0, 1).contains (p))
         {
-            onEdge = p.x >= r.getRight() - juce::jmin (6, r.getWidth() / 3);
+            onEdge = ! drumMode && p.x >= r.getRight() - juce::jmin (6, r.getWidth() / 3);
             return notes[i];
         }
     }
@@ -309,7 +407,8 @@ void PianoRoll::resized()
     const int qw = juce::GlyphArrangement::getStringWidthInt (Theme::font (12.0f), "Quantize") + 22;
     quantizeBtn.setBounds (x, cy - 13, qw, 26);     x += qw + 8;
     const int nw = juce::GlyphArrangement::getStringWidthInt (Theme::font (12.0f), namesBtn.text) + 22;
-    namesBtn.setBounds (x, cy - 13, nw, 26);
+    namesBtn.setBounds (x, cy - 13, nw, 26);  x += nw + 8;
+    drumBtn.setBounds (x, cy - 15, 30, 30);
     popBtn.setBounds (r.getRight() - 28, cy - 13, 28, 26);
     if (big)
         velTab.setBounds (r.getRight() - 28 - 6 - 32, cy - 15, 32, 30);        // next to the window button
@@ -333,7 +432,7 @@ int PianoRoll::keyAt (juce::Point<int> p) const
 {
     // black keys reach 60% across; past them the white key below or above wins
     int n = yToNote (p.y);
-    if (isBlack (n) && p.x > keyW * 0.6)
+    if (isBlack (n) && p.x > namesW && p.x - namesW > pianoW() * 0.6)
     {
         const int y = noteToY (n);
         n += (p.y - y < rowH / 2) ? 1 : -1;
@@ -359,12 +458,34 @@ void PianoRoll::paintKeys (juce::Graphics& g)
     g.setColour (juce::Colour (0xff0b0c0d));
     g.fillRect (0, grid.getY(), keyW, grid.getHeight());
     const int lowest = juce::jmax (0, yToNote (grid.getBottom()) - 1);
+    const float ox = (float) namesW, pw = (float) pianoW();
+    if (namesW > 0)
+    {
+        // the drum kit's names for its keys, one per row (the rows with a sound a little lighter)
+        g.setFont (Theme::font (big ? 11.0f : 10.0f, 500));
+        for (int n = juce::jmin (127, topNote + 1); n >= lowest; --n)
+        {
+            auto row = juce::Rectangle<int> (0, noteToY (n), namesW, rowH);
+            const bool named = drumNames[(size_t) n].isNotEmpty(), on = lit.count (n) > 0;
+            g.setColour (on ? juce::Colour (0xff5a2427) : named ? juce::Colour (0xff25272b) : juce::Colour (0xff1c1d20));
+            g.fillRect (row);
+            g.setColour (juce::Colour (0xff141517));
+            g.fillRect (row.removeFromBottom (1));
+            if (named && rowH >= 9)
+            {
+                g.setColour (on ? juce::Colours::white : Theme::soft);
+                g.drawText (drumNames[(size_t) n], row.withTrimmedLeft (8).withTrimmedRight (4), juce::Justification::centredLeft, true);
+            }
+        }
+        g.setColour (juce::Colour (0xff0b0c0d));
+        g.fillRect (namesW - 1, grid.getY(), 1, grid.getHeight());
+    }
     auto white = [&] (int n)
     {
         float y = (float) noteToY (n), h = (float) rowH;
         if (n < 127 && isBlack (n + 1)) { y -= rowH * 0.5f; h += rowH * 0.5f; }
         if (n > 0 && isBlack (n - 1))   h += rowH * 0.5f;
-        auto r = juce::Rectangle<float> (0.0f, y, (float) keyW, h);
+        auto r = juce::Rectangle<float> (ox, y, pw, h);
         const bool on = lit.count (n) > 0;
         juce::Path shape;
         shape.addRoundedRectangle (r.getX(), r.getY(), r.getWidth(), r.getHeight(), 4.0f, 4.0f, false, true, false, true);
@@ -380,7 +501,7 @@ void PianoRoll::paintKeys (juce::Graphics& g)
         {
             g.setColour (on ? juce::Colour (0xffffe1e2) : n % 12 == 0 ? juce::Colour (0xff3d4045) : juce::Colour (0xff7d8086));
             g.setFont (Theme::font (big ? 10.5f : 9.0f, n % 12 == 0 ? 700 : 600));
-            g.drawText (noteName (n), juce::Rectangle<float> (0.0f, (float) noteToY (n), (float) keyW - 6.0f, (float) rowH),
+            g.drawText (noteName (n), juce::Rectangle<float> (ox, (float) noteToY (n), pw - 6.0f, (float) rowH),
                         juce::Justification::centredRight, false);
         }
     };
@@ -389,7 +510,7 @@ void PianoRoll::paintKeys (juce::Graphics& g)
     for (int n = topNote + 1; n >= lowest; --n)
     {
         if (n > 127 || ! isBlack (n)) continue;
-        auto r = juce::Rectangle<float> (0.0f, noteToY (n) + rowH * 0.08f, keyW * 0.6f, rowH * 0.84f);
+        auto r = juce::Rectangle<float> (ox, noteToY (n) + rowH * 0.08f, pw * 0.6f, rowH * 0.84f);
         const bool on = lit.count (n) > 0;
         g.setColour (juce::Colours::black.withAlpha (0.6f));
         g.fillRoundedRectangle (r.translated (1.0f, 1.0f), 3.0f);
@@ -421,6 +542,9 @@ void PianoRoll::paintKeys (juce::Graphics& g)
 
 void PianoRoll::paint (juce::Graphics& g)
 {
+    if (clip != nullptr)
+        if (auto* t = dynamic_cast<te::AudioTrack*> (clip->getTrack()); t != nullptr && view.session.instrumentOf (*t) != drumsFor)
+            juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<PianoRoll> (this)] { if (safe != nullptr) safe->updateDrums(); });
     g.fillAll (Theme::panel);
 
     // toolbar (.cbar)
@@ -484,6 +608,28 @@ void PianoRoll::paint (juce::Graphics& g)
         if (! r.intersects (grid.toFloat())) continue;
         const bool sel = isSel (*n);
         const float op = 0.4f + 0.6f * n->getVelocity() / 127.0f;
+        if (drumMode)
+        {
+            // .dnote: a diamond on the hit, like the Obsidian gem turned on its point
+            juce::Path d;
+            const auto c = r.getCentre();
+            const float hw = r.getWidth() * 0.5f, hh = r.getHeight() * 0.5f + 0.5f;
+            d.startNewSubPath (c.x, c.y - hh);
+            d.lineTo (c.x + hw, c.y);
+            d.lineTo (c.x, c.y + hh);
+            d.lineTo (c.x - hw, c.y);
+            d.closeSubPath();
+            g.setColour (juce::Colours::black.withAlpha (0.5f * op));
+            g.fillPath (d, juce::AffineTransform::translation (0.0f, 1.0f));
+            juce::ColourGradient grad (sel ? juce::Colour (0xfff2666a) : juce::Colour (0xffea5257), 0, r.getY(),
+                                       sel ? juce::Colour (0xffe8494e) : Theme::rec, 0, r.getBottom(), false);
+            grad.multiplyOpacity (op);
+            g.setGradientFill (grad);
+            g.fillPath (d);
+            g.setColour ((sel ? juce::Colours::white : juce::Colour (0xff8f2226)).withMultipliedAlpha (op));
+            g.strokePath (d, juce::PathStrokeType (1.0f));
+            continue;
+        }
         g.setColour (juce::Colours::black.withAlpha (0.5f * op));
         g.fillRoundedRectangle (r.translated (0.0f, 1.0f), 3.0f);
         juce::ColourGradient grad (sel ? juce::Colour (0xfff2666a) : juce::Colour (0xffea5257), 0, r.getY(),
@@ -591,7 +737,7 @@ void PianoRoll::paint (juce::Graphics& g)
     g.reduceClipRegion (va.withTop (va.getY() - 3));
     for (auto* n : clip->getSequence().getNotes())
     {
-        auto x = (float) noteRect (*n).getX();
+        auto x = (float) (drumMode ? noteRect (*n).getCentreX() : noteRect (*n).getX());
         auto h = (float) va.getHeight() * n->getVelocity() / 127.0f;
         g.setColour (isSel (*n) ? juce::Colour (0xffff9497) : Theme::rec);
         g.fillRoundedRectangle (juce::Rectangle<float> (x - 1.0f, va.getBottom() - h, 3.0f, h), 1.0f);
@@ -666,6 +812,14 @@ void PianoRoll::mouseDown (const juce::MouseEvent& e)
         return;
     }
 
+    if (n != nullptr && tool == Tool::draw && drumMode)
+    {
+        // drum mode: the pencil toggles hits, like a drumstick
+        view.session.mark ("Delete notes");
+        selected.removeFirstMatchingValue (n->state);
+        seq.removeNote (*n, um());
+        return;
+    }
     if (n == nullptr && tool == Tool::draw)
     {
         view.session.mark ("Add note");
@@ -676,7 +830,7 @@ void PianoRoll::mouseDown (const juce::MouseEvent& e)
             selected = { added->state };
             grabbed = added->state;
             grabStart = start; grabLen = newNoteLength(); grabPitch = pitch;
-            mode = Mode::resize;
+            mode = drumMode ? Mode::none : Mode::resize;                  // (a drum hit has no length to drag)
             play (pitch);
         }
         return;
@@ -921,7 +1075,8 @@ void PianoRoll::setToolIndex (int i)
 bool PianoRoll::keyPressed (const juce::KeyPress& k)
 {
     // 1, 2, 3: the roll's own tools while the roll is the active area (4, the arrangement's split, does nothing here)
-    if (! k.getModifiers().isAnyModifierKeyDown())
+    const bool numberPad = k.getKeyCode() >= juce::KeyPress::numberPad0 && k.getKeyCode() <= juce::KeyPress::numberPad9;
+    if (! k.getModifiers().isAnyModifierKeyDown() && ! numberPad)          // (the number pad jumps to markers)
     {
         const auto c = k.getTextCharacter();
         if (c >= '1' && c <= '3') { setToolIndex (c - '1'); return true; }

@@ -29,8 +29,8 @@ AudioEditor::AudioEditor (ViewState& v) : view (v), vblank (this, [this]
     gain.setTag ("Vol");
     gain.slider.setRange (-24.0, 12.0, 0.1);
     gain.slider.setDoubleClickReturnValue (true, 0.0);
-    gain.setTooltip ("Clip volume. Double-click for 0 dB");
-    gain.slider.setTooltip ("Clip volume. Double-click for 0 dB");
+    gain.setTooltip ("Clip volume");
+    gain.slider.setTooltip ("Clip volume");
     gain.slider.onDragStart = [this] { view.session.mark ("Clip volume"); };
     gain.slider.onValueChange = [this]
     {
@@ -38,7 +38,7 @@ AudioEditor::AudioEditor (ViewState& v) : view (v), vblank (this, [this]
         repaint (gainText);
     };
 
-    normalize.setTooltip ("Turn the clip up until its loudest point is just under 0 dB");
+    normalize.setTooltip ("Normalize");
     normalize.onClick = [this]
     {
         if (clip == nullptr) return;

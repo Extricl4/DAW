@@ -335,7 +335,28 @@ public:
                 g.setColour (juce::Colour (0xff34373c));
                 g.fillRoundedRectangle (row.r.toFloat(), 6.0f);
             }
-            auto r = row.r.withTrimmedLeft (10).withTrimmedRight (8);
+            {
+                // the star: gold when it's a favourite; on the row under the mouse, an outline to click
+                const bool fav = owner.favourites.count (it.key) > 0;
+                if (fav || i == hover)
+                {
+                    auto sr = starArea (row).toFloat();
+                    juce::Path star;
+                    star.addStar (sr.getCentre(), 5, 3.2f, 7.4f, 0.0f);
+                    const bool onStar = i == hover && starArea (row).contains (getMouseXYRelative());
+                    if (fav)
+                    {
+                        g.setColour (onStar ? juce::Colour (0xfff2d36b) : juce::Colour (0xffe6c03c));
+                        g.fillPath (star);
+                    }
+                    else
+                    {
+                        g.setColour (onStar ? Theme::soft : juce::Colour (0xff6a6e74));
+                        g.strokePath (star, juce::PathStrokeType (1.3f, juce::PathStrokeType::curved));
+                    }
+                }
+            }
+            auto r = row.r.withTrimmedLeft (10).withTrimmedRight (8 + 22);
             // a plain square in the maker's colour
             auto box = r.removeFromLeft (26).withSizeKeepingCentre (22, 22).toFloat();
             g.setColour (PluginColours::forMaker (it.by));
@@ -360,6 +381,7 @@ public:
         }
     }
 
+    static juce::Rectangle<int> starArea (const Row& row)  { return row.r.withTrimmedRight (6).removeFromRight (22).withSizeKeepingCentre (22, 22); }
     int rowAt (juce::Point<int> p) const
     {
         for (int i = 0; i < (int) rows.size(); ++i)
@@ -385,12 +407,27 @@ public:
             setMouseCursor (h >= 0 ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
         }
     }
-    void mouseMove (const juce::MouseEvent& e) override  { setHover (rowAt (e.getPosition())); }
+    void mouseMove (const juce::MouseEvent& e) override
+    {
+        setHover (rowAt (e.getPosition()));
+        if (hover >= 0 && rows[(size_t) hover].item >= 0)
+        {
+            const bool onStar = starArea (rows[(size_t) hover]).contains (e.getPosition());
+            if (onStar) setTooltip ("Favourite: shown on top");
+            setMouseCursor (onStar ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::DraggingHandCursor);
+            repaint (starArea (rows[(size_t) hover]).expanded (2));
+        }
+    }
     void mouseExit (const juce::MouseEvent&) override    { setHover (-1); }
-    void mouseDown (const juce::MouseEvent& e) override  { pressed = rowAt (e.getPosition()); dragging = false; }
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        pressed = rowAt (e.getPosition());
+        dragging = false;
+        onStarDown = pressed >= 0 && rows[(size_t) pressed].item >= 0 && starArea (rows[(size_t) pressed]).contains (e.getPosition());
+    }
     void mouseDrag (const juce::MouseEvent& e) override
     {
-        if (dragging || pressed < 0 || rows[(size_t) pressed].item < 0 || e.getDistanceFromDragStart() < 5) return;
+        if (onStarDown || dragging || pressed < 0 || rows[(size_t) pressed].item < 0 || e.getDistanceFromDragStart() < 5) return;
         auto& row = rows[(size_t) pressed];
         auto& it = owner.groups[(size_t) row.group].items[(size_t) row.item];
         if (auto* c = juce::DragAndDropContainer::findParentDragContainerFor (this))
@@ -425,14 +462,21 @@ public:
             owner.resized();
             return;
         }
+        auto key = owner.groups[(size_t) row.group].items[(size_t) row.item].key;
+        if (onStarDown)
+        {
+            if (starArea (row).contains (e.getPosition()))
+                juce::MessageManager::callAsync ([b = juce::Component::SafePointer<Browser> (&owner), key] { if (b != nullptr) b->toggleFavourite (key); });
+            return;                                       // (the list is rebuilt: after this click is done)
+        }
         if (owner.onAdd)
-            owner.onAdd (owner.groups[(size_t) row.group].items[(size_t) row.item].key);
+            owner.onAdd (key);
     }
 
 private:
     Browser& owner;
     int hover = -1, pressed = -1;
-    bool dragging = false;
+    bool dragging = false, onStarDown = false;
 };
 
 //==============================================================================
@@ -455,8 +499,8 @@ Browser::Browser (te::Engine& e) : engine (e), list (std::make_unique<List> (*th
     search.onEscapeKey = [this] { search.clear(); refill(); unfocusAllComponents(); };
     addChildComponent (scanBtn);
     for (auto* b : { &typeBtn, &makerBtn }) addAndMakeVisible (b);
-    typeBtn.setTooltip ("Group the plugins by what they do");
-    makerBtn.setTooltip ("Group the plugins by who made them");
+    typeBtn.setTooltip ("By type");
+    makerBtn.setTooltip ("By maker");
     auto group = [this] (bool m)
     {
         byMaker = m;
@@ -489,7 +533,24 @@ void Browser::setSettings (juce::PropertiesFile& p)
     closed.clear();
     for (auto& k : juce::StringArray::fromLines (p.getValue ("browserFolded")))
         if (k.isNotEmpty()) closed.insert (k);
+    favourites.clear();
+    for (auto& k : juce::StringArray::fromLines (p.getValue ("browserFavourites")))
+        if (k.isNotEmpty()) favourites.insert (k);
     refill();
+}
+
+void Browser::toggleFavourite (const juce::String& key)
+{
+    if (favourites.count (key) > 0) favourites.erase (key); else favourites.insert (key);
+    if (settings != nullptr)
+    {
+        juce::StringArray all;
+        for (auto& k : favourites) all.add (k);
+        settings->setValue ("browserFavourites", all.joinIntoString ("\n"));
+    }
+    const auto keep = scroller.getViewPositionY();
+    refill();
+    scroller.setViewPosition (0, keep);                 // the list stays where it was
 }
 
 void Browser::showScanState()
@@ -568,15 +629,22 @@ void Browser::refill()
         std::sort (groups.begin(), groups.end(), [] (auto& a, auto& b) { return a.name.compareNatural (b.name, false) < 0; });
     }
     groups.erase (std::remove_if (groups.begin(), groups.end(), [] (auto& g) { return g.items.empty(); }), groups.end());
+    {
+        // the ones you starred, together on top (they stay in their own groups too)
+        Group fav { "Favourites", {} };
+        for (auto& g : groups)
+            for (auto& it : g.items)
+                if (favourites.count (it.key) > 0) fav.items.push_back (it);
+        if (! fav.items.empty())
+            groups.insert (groups.begin(), fav);
+    }
     for (auto& g : groups)
         std::sort (g.items.begin(), g.items.end(), [] (auto& a, auto& b) { return a.name.compareNatural (b.name, false) < 0; });
 
     knownTotal = total;
-    list->emptyText = total == 0 ? juce::String (instruments ? "No VST3 instruments found yet."
-                                                             : "No VST3 effects found yet.")
-                                       + (Dialogs::pluginScanStatus().running ? "\n" + Dialogs::pluginScanStatus().now
-                                                                              : juce::String (" Your plugin folders are set in Settings > Plugins."))
-                                 : juce::String ("Nothing matches.");
+    list->emptyText = total == 0 ? juce::String (instruments ? "No instruments found" : "No effects found")
+                                       + (Dialogs::pluginScanStatus().running ? "\n" + Dialogs::pluginScanStatus().now : juce::String())
+                                 : juce::String ("Nothing matches");
     showScanState();
     resized();
     list->repaint();

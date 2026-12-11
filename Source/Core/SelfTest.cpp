@@ -186,7 +186,9 @@ int runSelfTest (te::Engine& engine, juce::PropertiesFile& props)
     s.deleteTrack (*dup);
     check (s.tracks().size() == 2, "delete a track");
 
-    // ---- save and reopen
+    // ---- save and reopen (with a marker and a track colour, which must come back too)
+    s.addMarker (8.0, "Chorus");
+    audio->setColour (juce::Colour (0xff74c45a));
     check (s.save(), "save");
     auto file = s.getFile();
     t0 = steady_clock::now();
@@ -194,6 +196,11 @@ int runSelfTest (te::Engine& engine, juce::PropertiesFile& props)
     say ("open project: " + juce::String ((juce::int64) duration_cast<milliseconds> (steady_clock::now() - t0).count()) + " ms");
     auto tr = s.tracks();
     check (tr.size() == 2 && Session::kindOf (*tr[1]) == TrackKind::instrument, "tracks and their kinds survive save/open");
+    {
+        auto ms = s.markers();
+        check (ms.size() == 1 && ms[0].name == "Chorus" && std::abs (ms[0].beat - 8.0) < 1e-9, "markers survive save/open");
+        check (! tr.isEmpty() && tr[0]->getColour() == juce::Colour (0xff74c45a), "track colours survive save/open");
+    }
     check (tr.size() == 2 && tr[0]->getClips().size() == 2 && tr[1]->getClips().size() == 1, "clips survive save/open");
     if (tr.size() == 2)
     {
@@ -419,8 +426,14 @@ int runSelfTest (te::Engine& engine, juce::PropertiesFile& props)
         auto render = [&] (const juce::String& name)
         {
             Levels lv;
+            s.edit().updateMuteSoloStatuses();       // (the engine does this a moment after a mute or solo by itself)
             auto f = tmp.getChildFile (name + ".wav");
-            if (te::Renderer::renderToFile (s.edit(), f, false))
+            f.deleteFile();                          // a silent render may write nothing: never read an old file
+            // the way Export renders (the engine's quick render-everything ignores mute)
+            Session::ExportOptions eo;
+            eo.file = f;
+            eo.tailSeconds = 0.0;
+            if (! s.exportAudio (eo).isEmpty())
                 if (auto reader = std::unique_ptr<juce::AudioFormatReader> (juce::WavAudioFormat().createReaderFor (f.createInputStream().release(), true)))
                 {
                     juce::AudioBuffer<float> b ((int) reader->numChannels, (int) reader->lengthInSamples);
@@ -507,6 +520,72 @@ int runSelfTest (te::Engine& engine, juce::PropertiesFile& props)
                 const float setting = bv != nullptr ? Headroom::shownFromEngine (te::volumeFaderPositionToDB (bv->volParam->getCurrentExplicitValue())) : 0.0f;
                 check (stage && std::abs (setting + 3.0f) < 0.02f && std::abs (pointDb + 10.0f) < 0.05f,
                        "an older project keeps its volumes (-3 dB) and its automation (-10 dB)");
+            }
+
+            // ---- folders: a track in a folder plays through it, so the folder's fader and mute set it; solo still works
+            {
+                s.newProject();
+                auto* t1 = s.addTrack (TrackKind::audio);
+                auto* t2 = s.addTrack (TrackKind::audio);
+                if (t1 != nullptr && t2 != nullptr)
+                {
+                    s.importFile (tone, *t1, {});
+                    s.importFile (tone, *t2, {});
+                    t2->setMute (true);
+                    auto base = render ("folder-none");
+                    t1->setMute (true);
+                    check (render ("folder-both-muted").l < 1.0e-5f, "muted tracks are silent");
+                    t1->setMute (false);
+                    auto* folder = s.newFolderWith ({ t1 });
+                    const auto order = s.tracks();
+                    check (folder != nullptr && s.folderOf (*t1) == folder && t1->getOutput().getDestinationTrack() == folder
+                           && s.tracksIn (*folder).size() == 1 && order.indexOf (folder) + 1 == order.indexOf (t1),
+                           "a track goes into a new folder, right under it");
+                    if (folder != nullptr)
+                    {
+                        auto* other = s.addTrack (TrackKind::folder);
+                        check (folder->getColour().getAlpha() == 255 && other != nullptr && other->getColour().getAlpha() == 255
+                               && other->getColour() != folder->getColour(), "each new folder gets a colour of its own");
+                        if (other != nullptr) s.deleteTrack (*other);
+                        auto in = render ("folder-in");
+                        check (near (in.l, base.l), "in a folder it sounds the same");
+                        s.setVolumeDb (folder, -6.0f);
+                        auto down = render ("folder-down");
+
+                        check (near (down.l, base.l * juce::Decibels::decibelsToGain (-6.0f)), "the folder's fader sets the tracks in it");
+                        s.setVolumeDb (folder, 0.0f);
+                        folder->setMute (true);
+                        check (render ("folder-muted").l < 1.0e-5f, "muting the folder mutes the tracks in it");
+                        folder->setMute (false);
+                        t2->setMute (false);
+                        t1->setSolo (true);
+                        auto soloIn = render ("folder-solo-in");
+                        t1->setSolo (false);
+                        folder->setSolo (true);
+                        auto soloFolder = render ("folder-solo");
+                        folder->setSolo (false);
+                        t2->setMute (true);
+                        check (near (soloIn.l, base.l) && near (soloFolder.l, base.l), "solo a track in a folder, or the folder: it plays, the rest doesn't");
+                        s.setFolded (*folder, true);
+                        check (s.isFolded (*folder), "a folder folds");
+                        s.takeOutOfFolder (*t1);
+                        const bool out = s.folderOf (*t1) == nullptr && t1->getOutput().getDestinationTrack() == nullptr;
+                        s.undo();
+                        check (out && s.folderOf (*t1) == folder && t1->getOutput().getDestinationTrack() == folder, "take a track out of its folder, and undo it");
+                        check (s.save() && s.open (s.getFile()), "save and reopen with a folder");
+                        auto tr = s.tracks();
+                        te::AudioTrack* f2 = nullptr, *c2 = nullptr;
+                        for (auto* t : tr) { if (Session::kindOf (*t) == TrackKind::folder) f2 = t; else if (s.folderOf (*t) != nullptr) c2 = t; }
+                        check (f2 != nullptr && c2 != nullptr && s.isFolded (*f2) && c2->getOutput().getDestinationTrack() == f2,
+                               "folders, what's in them and folding survive save/open");
+                        if (f2 != nullptr && c2 != nullptr)
+                        {
+                            s.deleteTrack (*f2);
+                            check (s.folderOf (*c2) == nullptr && c2->getOutput().getDestinationTrack() == nullptr && s.tracks().contains (c2),
+                                   "removing a folder keeps its tracks (they play on their own again)");
+                        }
+                    }
+                }
             }
         }
     }

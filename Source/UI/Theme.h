@@ -1,4 +1,5 @@
 #pragma once
+#include "../Core/TrackColours.h"
 #include <JuceHeader.h>
 
 namespace te = tracktion;
@@ -62,6 +63,12 @@ namespace Theme
 
     // --- icons: the design's SVG paths (a 24 x 24 box, round 2-unit strokes)
     void icon (juce::Graphics&, const char* svgPath, juce::Rectangle<float> box, juce::Colour, float strokeWidth = 2.0f);
+
+    // track colours: ten to pick from (the track header's colour box), or none
+    inline const auto& trackColours = TrackColours::list;
+    inline bool hasColour (const te::Track& t)       { return t.getColour().getAlpha() > 0; }
+    // text that reads well on a coloured background
+    inline juce::Colour textOn (juce::Colour c)      { return c.getPerceivedBrightness() > 0.62f ? juce::Colour (0xff17181a) : juce::Colours::white; }
     void iconFill (juce::Graphics&, const char* svgPath, juce::Rectangle<float> box, juce::Colour, float viewBox = 24.0f);
     juce::Path iconPath (const char* svgPath);
     std::unique_ptr<juce::Drawable> iconDrawable (const char* svgPath, juce::Colour, float strokeWidth = 2.0f);
@@ -119,6 +126,7 @@ namespace Theme
         inline constexpr const char* setAudio = "M4 9v6M8 6v12M12 3v18M16 7v10M20 10v4";
         inline constexpr const char* setPlugins = "M9 3v4M15 3v4M6 7h12v5a6 6 0 0 1-12 0zM12 18v3";
         inline constexpr const char* setRecording = "M12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z";
+        inline constexpr const char* folder = "M3.5 7.5h6l2 2h9v9.5h-17z";
         inline constexpr const char* setGeneral = "M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6";
         inline constexpr const char* setKeys = "M3 6h18v12H3zM7 10h.01M11 10h.01M15 10h.01M7 14h10";
         inline constexpr const char* setUpdates = "M12 3v12M7 10l5 5 5-5M5 21h14";

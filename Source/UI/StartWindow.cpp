@@ -269,20 +269,11 @@ struct StartWindow::Content : public juce::Component
         g.setColour (Theme::white);
         g.setFont (Theme::font (16.0f, 600));
         g.drawText ("Your projects", right.withY (30).withHeight (24), juce::Justification::centredLeft, false);
-        if (! list.files.isEmpty())
-        {
-            g.setColour (Theme::faint);
-            g.setFont (Theme::font (11.5f));
-            g.drawText ("Click one to open it", right.withY (30).withHeight (24), juce::Justification::centredRight, false);
-        }
-        else
+        if (list.files.isEmpty())
         {
             g.setColour (Theme::soft);
             g.setFont (Theme::font (14.0f, 600));
-            g.drawText ("No saved projects yet", right.withY (220).withHeight (22), juce::Justification::centred, false);
-            g.setColour (Theme::dim);
-            g.setFont (Theme::font (12.0f));
-            g.drawText ("The ones you save show up here, newest first.", right.withY (246).withHeight (20), juce::Justification::centred, false);
+            g.drawText ("No saved projects yet", right.withY (228).withHeight (22), juce::Justification::centred, false);
         }
     }
 };

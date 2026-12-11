@@ -36,13 +36,25 @@ void ClipView::paint (juce::Graphics& g)
     // selected: even more see-through (the white edge and the lighter name strip show it's selected)
     g.setColour (sel ? juce::Colour (0x2e3a3d42) : audio ? juce::Colour (0x6c2b2e32) : juce::Colour (0x6c2e3135));
     g.fillPath (shape);
+    // the track's colour: a light tint on the body, the name strip in the colour
+    auto* owner = clip->getTrack();
+    const bool coloured = owner != nullptr && Theme::hasColour (*owner);
+    const auto colour = coloured ? owner->getColour() : juce::Colour();
+    if (coloured)
+    {
+        g.setColour (colour.withAlpha (sel ? 0.10f : 0.14f));
+        g.fillPath (shape);
+    }
     {
         juce::Graphics::ScopedSaveState s (g);
         g.reduceClipRegion (shape);
         auto head = getLocalBounds().reduced (1, 0).withTrimmedTop (1).withHeight (15);
-        g.setColour (sel ? juce::Colour (0xe65b6068) : juce::Colour (0xd8454950));
+        if (coloured)
+            g.setColour (sel ? colour.brighter (0.25f) : colour.withAlpha (0.9f));
+        else
+            g.setColour (sel ? juce::Colour (0xe65b6068) : juce::Colour (0xd8454950));
         g.fillRect (head.withY (0).withHeight (16));
-        g.setColour (Theme::text);
+        g.setColour (coloured ? Theme::textOn (colour) : Theme::text);
         g.setFont (Theme::font (10.5f, 600));
         auto label = head.reduced (6, 0);
         if (getX() < 0) label.setLeft (juce::jmin (label.getRight() - 20, -getX() + 6));   // the name stays in view when the clip starts off-screen
@@ -53,7 +65,7 @@ void ClipView::paint (juce::Graphics& g)
         else if (auto* m = dynamic_cast<te::MidiClip*> (clip.get()))
             paintNotes (g, *m, juce::Rectangle<int>::leftTopRightBottom (0, 1 + 19, getWidth() + 2, getHeight() - 1 - 5));
     }
-    g.setColour (sel ? juce::Colours::white : juce::Colour (0xff5d6168));
+    g.setColour (sel ? juce::Colours::white : coloured ? colour.withAlpha (0.75f) : juce::Colour (0xff5d6168));
     g.drawRoundedRectangle (r.reduced (0.5f), 4.0f, 1.0f);
 }
 
@@ -230,7 +242,7 @@ void Ruler::paint (juce::Graphics& g)
 
     // the tempo row: one marker per tempo / signature change
     g.setColour (juce::Colour (0xff1b1c1f));
-    g.fillRect (0, barsBottom, w, h - barsBottom);
+    g.fillRect (0, barsBottom, w, tempoBottom - barsBottom);
     g.setColour (juce::Colour (0xff2c2e32));
     g.fillRect (0, barsBottom, w, 1);
     chips.clear();
@@ -253,8 +265,135 @@ void Ruler::paint (juce::Graphics& g)
         g.setColour (Theme::soft);
         g.drawText (text, chip.withTrimmedLeft (7).withTrimmedRight (4), juce::Justification::centredLeft, true);
     }
+    // the marker row: a flag per marker, its name on an amber tab (cut short where the next one starts)
+    g.setColour (juce::Colour (0xff18191b));
+    g.fillRect (0, tempoBottom, w, h - tempoBottom);
+    g.setColour (juce::Colour (0xff2c2e32));
+    g.fillRect (0, tempoBottom, w, 1);
+    markerChips.clear();
+    {
+        auto list = view.session.markers();
+        g.setFont (Theme::font (10.5f, 600));
+        const auto mouse = getMouseXYRelative();
+        for (size_t i = 0; i < list.size(); ++i)
+        {
+            const int x = juce::roundToInt (view.beatToX (list[i].beat));
+            const int next = i + 1 < list.size() ? juce::roundToInt (view.beatToX (list[i + 1].beat)) - 3 : x + 400;
+            const int tw = juce::jmin (juce::jmax (12, next - x), juce::GlyphArrangement::getStringWidthInt (g.getCurrentFont(), list[i].name) + 14);
+            juce::Rectangle<int> chip (x, tempoBottom + 2, tw, h - tempoBottom - 4);
+            markerChips.push_back ({ list[i].state, chip });
+            if (chip.getRight() < 0 || chip.getX() > w) continue;
+            const bool over = chip.contains (mouse) && isMouseOver();
+            const bool grabbed = list[i].state == grabbedMarker;
+            const auto amber = juce::Colour (0xffe6b33c);
+            juce::Path p;
+            p.addRoundedRectangle ((float) chip.getX(), (float) chip.getY(), (float) chip.getWidth(), (float) chip.getHeight(), 3.0f, 3.0f,
+                                   false, true, false, true);
+            g.setColour (grabbed || over ? amber.brighter (0.2f) : amber.withAlpha (0.9f));
+            g.fillPath (p);
+            g.setColour (juce::Colour (0xff1c1608));
+            if (! (nameBox != nullptr && naming == list[i].state))
+                g.drawText (list[i].name, chip.withTrimmedLeft (6).withTrimmedRight (3), juce::Justification::centredLeft, true);
+            g.setColour (amber);
+            g.fillRect (x, tempoBottom + 1, 1, h - tempoBottom - 1);
+        }
+    }
     g.setColour (Theme::rulerLine);
     g.fillRect (0, h - 1, w, 1);
+}
+
+juce::ValueTree Ruler::markerAt (juce::Point<int> p) const
+{
+    for (auto it = markerChips.rbegin(); it != markerChips.rend(); ++it)
+        if (it->area.contains (p)) return it->state;
+    return {};
+}
+
+void Ruler::renameMarker (juce::ValueTree m)
+{
+    if (! m.isValid()) return;
+    repaint();                                            // first, so the chip's position is up to date
+    juce::Rectangle<int> area;
+    for (auto& c : markerChips) if (c.state == m) area = c.area;
+    if (area.isEmpty())
+        area = { juce::roundToInt (view.beatToX ((double) m.getProperty ("beat"))), tempoBottom + 2, 120, height - tempoBottom - 4 };
+    naming = m;
+    nameBox = std::make_unique<juce::TextEditor>();
+    Theme::setKind (*nameBox, "rn");
+    nameBox->setFont (Theme::font (11.5f, 600));
+    nameBox->setText (m.getProperty ("name").toString(), false);
+    nameBox->setBounds (area.withWidth (juce::jmax (140, area.getWidth())).withY (tempoBottom + 1).withHeight (height - tempoBottom - 2));
+    nameBox->setIndents (5, 1);
+    addAndMakeVisible (*nameBox);
+    auto done = [this] (bool keep)
+    {
+        if (nameBox == nullptr) return;
+        auto text = nameBox->getText();
+        auto which = naming;
+        juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<Ruler> (this)]
+        {
+            if (safe != nullptr) { safe->nameBox.reset(); safe->naming = {}; safe->repaint(); }
+        });
+        if (keep) view.session.renameMarker (which, text);
+    };
+    nameBox->onReturnKey = [done] { done (true); };
+    nameBox->onFocusLost = [done] { done (true); };
+    nameBox->onEscapeKey = [done] { done (false); };
+    nameBox->selectAll();
+    nameBox->grabKeyboardFocus();
+}
+
+void Ruler::markerClick (const juce::MouseEvent& e)
+{
+    juce::Component::SafePointer<Ruler> safe (this);
+    auto m = markerAt (e.getPosition());
+    if (e.mods.isPopupMenu())
+    {
+        const double beat = view.snapBeat (juce::jmax (0.0, view.xToBeat (e.x)));
+        juce::PopupMenu menu;
+        if (m.isValid())
+        {
+            menu.addSectionHeader (m.getProperty ("name").toString());
+            DButton::addItem (menu, 1, "Go to marker");
+            DButton::addItem (menu, 2, juce::String::fromUTF8 ("Rename\xe2\x80\xa6"), Theme::Icons::edit);
+            DButton::addItem (menu, 3, "Delete marker", Theme::Icons::trash, true, Theme::sOn);
+        }
+        else
+            DButton::addItem (menu, 4, "Add marker here", Theme::Icons::plus, beat <= view.endBeat());
+        menu.showMenuAsync (juce::PopupMenu::Options().withMinimumWidth (200).withTargetScreenArea ({ e.getScreenX(), e.getScreenY(), 1, 1 }),
+                            [safe, m, beat] (int r)
+        {
+            if (safe == nullptr) return;
+            auto& s = safe->view.session;
+            if (r == 1) s.setPlayhead (safe->view.clampedTime ((double) m.getProperty ("beat")));
+            if (r == 2) safe->renameMarker (m);
+            if (r == 3) s.removeMarker (m);
+            if (r == 4) safe->renameMarker (s.addMarker (beat));
+            safe->repaint();
+        });
+        return;
+    }
+    if (m.isValid())
+    {
+        grabbedMarker = m;                            // click: the playhead goes there; drag: the marker moves
+        markerBeat0 = (double) m.getProperty ("beat");
+        markerMoved = false;
+        drag = Drag::marker;
+        repaint();
+    }
+}
+
+void Ruler::mouseDoubleClick (const juce::MouseEvent& e)
+{
+    if (e.y < tempoBottom || e.mods.isPopupMenu()) return;
+    if (auto m = markerAt (e.getPosition()); m.isValid())
+        renameMarker (m);                            // double-click a marker: rename it
+    else
+    {
+        const double beat = view.snapBeat (juce::jmax (0.0, view.xToBeat (e.x)));
+        if (beat <= view.endBeat())
+            renameMarker (view.session.addMarker (beat));   // double-click the empty row: a new marker, named straight away
+    }
 }
 
 void Ruler::tempoClick (const juce::MouseEvent& e)
@@ -314,15 +453,23 @@ void Ruler::mouseMove (const juce::MouseEvent& e)
         setMouseCursor (edge ? juce::MouseCursor::LeftRightResizeCursor
                              : (e.x > xa && e.x < xb ? juce::MouseCursor::DraggingHandCursor : juce::MouseCursor::PointingHandCursor));
     }
+    else if (e.y >= tempoBottom)
+        setMouseCursor (markerAt (e.getPosition()).isValid() ? juce::MouseCursor::DraggingHandCursor : juce::MouseCursor::NormalCursor);
     else
         setMouseCursor (juce::MouseCursor::PointingHandCursor);
-    repaint (0, barsBottom, getWidth(), height - barsBottom);      // marker hover
+    repaint (0, barsBottom, getWidth(), height - barsBottom);      // chip hover
 }
 
 void Ruler::mouseDown (const juce::MouseEvent& e)
 {
     auto& tc = view.session.transport();
     grabBeat = view.xToBeat (e.x);
+    if (e.y >= tempoBottom)
+    {
+        drag = Drag::none;
+        markerClick (e);
+        return;
+    }
     if (e.y >= barsBottom)
     {
         drag = Drag::none;
@@ -366,6 +513,17 @@ void Ruler::mouseDrag (const juce::MouseEvent& e)
         case Drag::loopA:    setLoop (beat, loopB0); break;
         case Drag::loopB:    setLoop (loopA0, beat); break;
         case Drag::loopMove: { auto d = view.snapBeat (loopA0 + (beat - grabBeat)) - loopA0; setLoop (loopA0 + d, loopB0 + d); break; }
+        case Drag::marker:
+        {
+            if (! grabbedMarker.isValid() || e.getDistanceFromDragStartX() == 0 && ! markerMoved) break;
+            const double to = juce::jlimit (0.0, view.endBeat(), view.snapBeat (markerBeat0 + (beat - grabBeat)));
+            if (std::abs (to - (double) grabbedMarker.getProperty ("beat")) > 1.0e-9)
+            {
+                view.session.moveMarker (grabbedMarker, to, ! markerMoved);    // the whole drag is one undo step
+                markerMoved = true;
+            }
+            break;
+        }
         case Drag::none:     break;
     }
 }
@@ -373,6 +531,15 @@ void Ruler::mouseDrag (const juce::MouseEvent& e)
 void Ruler::mouseUp (const juce::MouseEvent& e)
 {
     auto& tc = view.session.transport();
+    if (drag == Drag::marker)
+    {
+        if (! markerMoved && grabbedMarker.isValid() && e.getNumberOfClicks() < 2)
+            view.session.setPlayhead (view.clampedTime ((double) grabbedMarker.getProperty ("beat")));
+        grabbedMarker = {};
+        drag = Drag::none;
+        repaint();
+        return;
+    }
     if (drag == Drag::scrub)
         tc.setUserDragging (false);
     else if (! e.mouseWasDraggedSinceMouseDown() && drag != Drag::none)
@@ -567,6 +734,7 @@ juce::int64 Lanes::lookOf (const ClipView& cv, const te::Track* track) const
     h = h * 1000003 + cv.getHeight();
     h = h * 31 + (view.isSelected (*cv.clip) ? 1 : 0);
     h = h * 31 + (track != nullptr && track->itemID == view.selectedTrack ? 1 : 0);
+    h = h * 1000003 + (track != nullptr ? (juce::int64) track->getColour().getARGB() : 0);     // its colour
     h = h * 31 + (cv.preview.isEmpty() ? 0 : 1);
     h = h * 1000003 + juce::jmin (0, cv.getX());    // the name follows the left edge when the clip starts off-screen
     return h;
@@ -641,8 +809,8 @@ void Lanes::noteChange (const juce::ValueTree& changed)
             changedClips.insert (te::EditItemID::fromID (v));
             return;
         }
-        if (v.hasType (te::IDs::AUTOMATIONCURVE) || v.hasType (te::IDs::PLUGIN))
-            return;                 // automation and effects: no clip looks any different
+        if (v.hasType (te::IDs::AUTOMATIONCURVE) || v.hasType (te::IDs::PLUGIN) || v.hasType ("OBSMARKERS"))
+            return;                 // automation, effects and markers: no clip looks any different
     }
     allChanged = true;
 }
@@ -685,6 +853,16 @@ void Lanes::paint (juce::Graphics& g)
         b += len;
     }
 
+    // the markers: a faint dashed amber line down the timeline
+    for (auto& m : view.session.markers())
+    {
+        const int x = (int) std::floor (view.beatToX (m.beat));
+        if (x < clip.getX() - 1 || x > clip.getRight()) continue;
+        g.setColour (juce::Colour (0x55e6b33c));
+        for (int y = clip.getY() - clip.getY() % 6; y < clip.getBottom(); y += 6)
+            g.fillRect (x, y, 1, 3);
+    }
+
     // the lanes (.lane): a faint tint on every other one, blue on the selected one, a line under each;
     // the automation lane (.alane) under a track that shows it
     auto tracks = view.session.tracks();
@@ -696,6 +874,28 @@ void Lanes::paint (juce::Graphics& g)
         {
             if (tracks[i]->itemID == view.selectedTrack)  { g.setColour (juce::Colour (0x1a6ea5e6)); g.fillRect (0, y, w, th - 1); }
             else if (i % 2 == 1)                          { g.setColour (juce::Colour (0x03ffffff)); g.fillRect (0, y, w, th - 1); }
+            if (auto* f = view.session.folderOf (*tracks[i]))
+            {
+                // a track in a folder: a hint of the folder's colour along its lane
+                g.setColour ((Theme::hasColour (*f) ? f->getColour() : juce::Colour (0xff8a8e94)).withAlpha (0.045f));
+                g.fillRect (0, y, w, th - 1);
+            }
+            if (Session::kindOf (*tracks[i]) == TrackKind::folder && th > 8)
+            {
+                // a folder's row: its colour, and where the parts inside it are, at a glance
+                const auto col = Theme::hasColour (*tracks[i]) ? tracks[i]->getColour() : juce::Colour (0xff8a8e94);
+                g.setColour (col.withAlpha (0.10f));
+                g.fillRect (0, y, w, th - 1);
+                for (auto* child : view.session.tracksIn (*tracks[i]))
+                    for (auto* c : child->getClips())
+                    {
+                        auto r = c->getEditTimeRange();
+                        const float x0 = (float) view.beatToX (view.toBeat (r.getStart())), x1 = (float) view.beatToX (view.toBeat (r.getEnd()));
+                        if (x1 < (float) clip.getX() || x0 > (float) clip.getRight()) continue;
+                        g.setColour (col.withAlpha (0.35f));
+                        g.fillRoundedRectangle (juce::Rectangle<float> (x0, (float) y + 7.0f, juce::jmax (2.0f, x1 - x0 - 1.0f), (float) th - 15.0f), 3.0f);
+                    }
+            }
             g.setColour (Theme::laneLine);
             g.fillRect (0, y + th - 1, w, 1);
             if (rh > th)
@@ -1510,7 +1710,11 @@ void Lanes::filesDropped (const juce::StringArray& files, int x, int y)
         const auto kind = f.hasFileExtension ("mid;midi") ? TrackKind::instrument : TrackKind::audio;
         auto* t = track;
         if (t == nullptr || Session::kindOf (*t) != kind)       // below the tracks, or the wrong kind: a new track per file
+        {
             t = s.addTrack (kind, -1, f.getFileNameWithoutExtension());
+            if (t != nullptr && track != nullptr && Session::kindOf (*track) == TrackKind::folder)
+                s.putInFolder (*t, *track, false);              // dropped on a folder: into the folder
+        }
         if (t == nullptr) continue;
         if (auto* clip = s.importFile (f, *t, at))
         {
@@ -1611,6 +1815,14 @@ void ArrangeView::valueTreeChildOrderChanged (juce::ValueTree& parent, int, int)
 
 void ArrangeView::handleAsyncUpdate()
 {
+    view.refreshFolders();
+    // a tempo or time signature change moves where bar 300 ends: the view and a stopped playhead stay inside
+    view.clampScroll();
+    {
+        auto& tc = view.session.transport();
+        if (! tc.isPlaying() && ! tc.isRecording() && tc.getPosition() > view.endTime())
+            view.session.setPlayhead (view.endTime());
+    }
     lanes.rebuild();
     ruler.repaint();
     updateScrollBars();

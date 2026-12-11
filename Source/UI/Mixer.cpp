@@ -39,7 +39,7 @@ MixerStrip::MixerStrip (ViewState& v, te::AudioTrack* t) : track (t), view (v)
     {
         if (auto* vp = vol()) vp->setPan ((float) pan.slider.getValue());
         pan.setTag (Fmt::pan (pan.slider.getValue()));
-        pan.slider.setTooltip ("Pan " + Fmt::pan (pan.slider.getValue()) + " (double-click for centre)");
+        pan.slider.setTooltip ("Pan " + Fmt::pan (pan.slider.getValue()));
     };
 
     Theme::setKind (rename, "rn");
@@ -63,6 +63,8 @@ MixerStrip::MixerStrip (ViewState& v, te::AudioTrack* t) : track (t), view (v)
         {
             for (auto* b : { &send, &arm, &mon })
                 addAndMakeVisible (b);
+            arm.setVisible (kind != TrackKind::folder);          // a folder takes no input
+            mon.setVisible (kind != TrackKind::folder);
             send.iconSize = 12.0f;
             send.iconStroke = 2.4f;
             mon.iconSize = 11.0f;
@@ -73,7 +75,7 @@ MixerStrip::MixerStrip (ViewState& v, te::AudioTrack* t) : track (t), view (v)
             arm.onClick  = [this] { view.session.setArmed (*track, ! view.session.isArmed (*track)); refresh(); };
             mon.onClick  = [this] { view.session.setMonitoring (*track, ! view.session.isMonitoring (*track)); refresh(); };
         }
-        if (kind != TrackKind::fx)
+        if (kind != TrackKind::fx && kind != TrackKind::folder)
         {
             addAndMakeVisible (channels);
             channels.onClick = [this] { view.session.setStereoInput (*track, ! view.session.isStereoInput (*track)); refresh(); };
@@ -114,7 +116,7 @@ void MixerStrip::refresh()
     }
     fader.setTooltip ("Volume " + Fmt::db (fader.getValue(), 1) + " dB");
     pan.setTag (Fmt::pan (pan.slider.getValue()));
-    pan.slider.setTooltip ("Pan " + Fmt::pan (pan.slider.getValue()) + " (double-click for centre)");
+    pan.slider.setTooltip ("Pan " + Fmt::pan (pan.slider.getValue()));
     twoMeters = true;
     shownName = track != nullptr ? track->getName() : juce::String ("Master");
     if (track != nullptr)
@@ -139,7 +141,7 @@ void MixerStrip::refresh()
             const bool st = view.session.isStereoInput (*track);
             channels.stereo = st;
             channels.repaint();
-            channels.setTooltip (st ? "Stereo (click for mono)" : "Mono (click for stereo)");
+            channels.setTooltip (st ? "Stereo" : "Mono");
             twoMeters = st;
         }
     }
@@ -223,6 +225,13 @@ void MixerStrip::paint (juce::Graphics& g)
     g.fillAll (Theme::ctl);
     g.setColour (juce::Colour (0xff3e4044));
     g.drawRect (r, 1);
+
+    // the track's colour: a bar along the top
+    if (track != nullptr && Theme::hasColour (*track))
+    {
+        g.setColour (track->getColour());
+        g.fillRect (r.reduced (1, 0).withTrimmedTop (1).withHeight (3));
+    }
 
     // .sname
     if (! rename.isVisible())
@@ -325,6 +334,7 @@ MixerPanel::MixerPanel (ViewState& v) : view (v)
     setOpaque (true);
     addAndMakeVisible (viewport);
     viewport.setViewedComponent (&content, false);
+    content.painter = [this] (juce::Graphics& g) { paintFolders (g); };
     viewport.setScrollBarsShown (false, true);
     viewport.setScrollBarThickness (8);
 }
@@ -367,6 +377,7 @@ void MixerPanel::editChanged()
 void MixerPanel::rebuild()
 {
     auto tracks = view.session.tracks();
+    tracks.removeIf ([] (te::AudioTrack* t) { return Session::isFolder (*t); });     // folders hold tracks; they have no strip
     juce::OwnedArray<MixerStrip> next;
     for (auto* t : tracks)
     {
@@ -398,10 +409,42 @@ void MixerPanel::resized()
     // .mix: strips 104 px wide, 5 px apart, 8 px in from the edges; the master last
     viewport.setBounds (getLocalBounds().withTrimmedTop (cbarH));
     const int h = juce::jmax (240, viewport.getHeight() - (viewport.isHorizontalScrollBarShown() ? 8 : 0));
+    // tracks in folders: a row on top for the folders' names
+    bool folders = false;
+    for (auto* s : strips) if (s->track != nullptr && view.session.folderOf (*s->track) != nullptr) { folders = true; break; }
+    const int top = folders ? 28 : 8;
     int x = 8;
-    for (auto* s : strips) { s->setBounds (x, 8, 104, h - 16); x += 104 + 5; }
-    if (master != nullptr) { master->setBounds (x, 8, 104, h - 16); x += 104; }
+    for (auto* s : strips) { s->setBounds (x, top, 104, h - top - 8); x += 104 + 5; }
+    if (master != nullptr) { master->setBounds (x, top, 104, h - top - 8); x += 104; }
     content.setSize (juce::jmax (x + 8, viewport.getWidth()), h);
+    content.repaint();
+}
+
+void MixerPanel::paintFolders (juce::Graphics& g)
+{
+    // one bar over each run of strips from the same folder
+    for (int i = 0; i < strips.size();)
+    {
+        auto* f = strips[i]->track != nullptr ? view.session.folderOf (*strips[i]->track) : nullptr;
+        int j = i + 1;
+        while (j < strips.size() && f != nullptr && strips[j]->track != nullptr && view.session.folderOf (*strips[j]->track) == f) ++j;
+        if (f != nullptr)
+        {
+            const auto c = Theme::hasColour (*f) ? f->getColour() : juce::Colour (0xff8a8e94);
+            auto r = juce::Rectangle<int> (strips[i]->getX(), 6, strips[j - 1]->getRight() - strips[i]->getX(), 18);
+            g.setColour (c.withAlpha (0.16f));
+            g.fillRoundedRectangle (r.toFloat(), 4.0f);
+            g.setColour (c);
+            g.fillRoundedRectangle (r.toFloat().withWidth (3.0f), 1.5f);
+            auto in = r.reduced (9, 0);
+            Theme::icon (g, Theme::Icons::folder, in.removeFromLeft (12).withSizeKeepingCentre (12, 12).toFloat(), c, 2.2f);
+            in.removeFromLeft (5);
+            g.setColour (c.brighter (0.25f));
+            g.setFont (Theme::font (11.0f, 600));
+            g.drawText (f->getName(), in, juce::Justification::centredLeft, true);
+        }
+        i = j;
+    }
 }
 
 void MixerPanel::timerCallback()
@@ -599,7 +642,7 @@ public:
         addAndMakeVisible (dropZone);
         outPill.iconFirst = false;
         openInst.setTooltip ("Open the instrument window");
-        dropZone.setTooltip ("Drop a plugin here, or click to open the Browser");
+        dropZone.setTooltip ("Add a plugin");
         dropZone.setMouseCursor (juce::MouseCursor::PointingHandCursor);
         dropZone.addMouseListener (this, false);
     }
@@ -609,7 +652,12 @@ public:
         cards.clear();
         over = -1;
         isInst = track != nullptr && Session::kindOf (*track) == TrackKind::instrument;
-        inPill.setVisible (! isInst);
+        isFolder = track != nullptr && Session::isFolder (*track);
+        // a folder holds tracks, not plugins: just a line saying so
+        for (juce::Component* c : { (juce::Component*) &dropZone, (juce::Component*) &outPill })
+            c->setVisible (! isFolder);
+        inPill.setVisible (! isInst && ! isFolder);
+        if (isFolder) { openInst.setVisible (false); slot.setVisible (false); layout(); return; }
         slot.setVisible (isInst);
         inPill.onClick = nullptr;
         inPill.setTooltip ({});
@@ -621,7 +669,7 @@ public:
             auto i = s.inputChoice (*track);
             auto names = s.inputChoices (*track);
             inPill.text = i >= 0 && i < names.size() ? names[i] : juce::String ("No input");
-            inPill.setTooltip ("The input this track records from. Click to change it");
+            inPill.setTooltip ("Input");
             inPill.onClick = [this, id = track->itemID, &s]
             {
                 auto* t = dynamic_cast<te::AudioTrack*> (te::findTrackForID (s.edit(), id));
@@ -707,6 +755,7 @@ public:
         const int cy = getHeight() / 2;
         int x = 24;
         links.clear();
+        if (isFolder) { wireX = -1000; repaint(); return 0; }
         if (isInst)
         {
             const int w = slot.idealWidth();
@@ -751,6 +800,7 @@ public:
     void paint (juce::Graphics& g) override
     {
         const float cy = (float) (getHeight() / 2);
+        if (isFolder) return;               // a folder holds no plugins: nothing to show
         // .link: a 1.5 px line; where a drop would go, a 2 px bar in the middle
         for (int i = 0; i < (int) links.size(); ++i)
         {
@@ -789,7 +839,7 @@ public:
     bool isInterestedInDragSource (const SourceDetails& d) override
     {
         auto s = d.description.toString();
-        return s.startsWith ("plugin:") || s.startsWith ("chaincard:");
+        return ! isFolder && (s.startsWith ("plugin:") || s.startsWith ("chaincard:"));
     }
     int slotAt (juce::Point<int> p) const
     {
@@ -834,7 +884,7 @@ private:
     struct DropZone : juce::Component, juce::SettableTooltipClient {} dropZone;
     std::vector<int> links;
     int wireX = 0, over = -1;
-    bool isInst = false;
+    bool isInst = false, isFolder = false;
 };
 
 ChainPanel::ChainPanel (ViewState& v) : view (v), row (std::make_unique<Row> (*this))
@@ -938,10 +988,15 @@ void ChainPanel::fillTarget()
     target.clear (juce::dontSendNotification);
     auto tracks = view.session.tracks();
     for (int i = 0; i < tracks.size(); ++i)
-        target.addItem (tracks[i]->getName(), i + 2);
+        if (! Session::isFolder (*tracks[i]))
+            target.addItem (tracks[i]->getName(), i + 2);
     target.addItem ("Stereo out (Master)", 1);
     if (master) target.setSelectedId (1, juce::dontSendNotification);
-    else if (auto* t = view.selected()) target.setSelectedId (tracks.indexOf (t) + 2, juce::dontSendNotification);
+    else if (auto* t = view.selected())
+    {
+        if (Session::isFolder (*t)) target.setText (t->getName(), juce::dontSendNotification);
+        else                        target.setSelectedId (tracks.indexOf (t) + 2, juce::dontSendNotification);
+    }
 }
 
 void ChainPanel::rebuild()
@@ -952,6 +1007,7 @@ void ChainPanel::rebuild()
     int on = 0;
     for (auto* p : list) if (p->isEnabled()) ++on;
     bypassAll.setPressed (list.size() > 0 && on == 0);
+    bypassAll.setVisible (master || view.selected() == nullptr || ! Session::isFolder (*view.selected()));
     row->build (master ? nullptr : view.selected(), master, list, view.session);
     resized();
     repaint();
@@ -1078,7 +1134,7 @@ namespace Pops
                 {
                     g.setColour (Theme::mute);
                     g.setFont (Theme::font (12.0f));
-                    g.drawFittedText (o.items.isEmpty() ? "No VST3 instruments found yet. Scan for them in Settings > Plugins." : "Nothing matches.",
+                    g.drawFittedText (o.items.isEmpty() ? "No instruments found" : "Nothing matches",
                                       getLocalBounds().reduced (8, 0), juce::Justification::centredLeft, 2);
                     return;
                 }

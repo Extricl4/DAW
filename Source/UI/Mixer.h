@@ -55,9 +55,15 @@ public:
     void visibilityChanged() override              { if (isVisible()) startTimerHz (30); else stopTimer(); }
     std::function<void (te::AudioTrack&)> onMenu;
 private:
+    friend class UITest;
     ViewState& view;
     juce::Viewport viewport;
-    juce::Component content;
+    struct Content : juce::Component
+    {
+        std::function<void (juce::Graphics&)> painter;
+        void paint (juce::Graphics& g) override   { if (painter) painter (g); }
+    } content;
+    void paintFolders (juce::Graphics&);           // over the strips of a folder's tracks: the folder's name in its colour
     juce::OwnedArray<MixerStrip> strips;
     std::unique_ptr<MixerStrip> master;
     juce::ValueTree watched;

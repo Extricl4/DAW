@@ -6,7 +6,7 @@ namespace te = tracktion;
 class AudioSetup;
 class HitFinder;
 class WavePeaks;
-enum class TrackKind { audio, instrument, fx };
+enum class TrackKind { audio, instrument, fx, folder };
 
 // Everything about the open project: loading/saving, tracks, clips, inputs, plugins, tempo.
 // The UI talks to the engine through this class so the rules live in one place.
@@ -32,9 +32,18 @@ public:
     // a moment later, so then it's held there.)
     void setPlayhead (te::TimePosition);
     void holdPlayhead();                            // a few times a second (see setPlayhead)
+    bool holdingPlayhead() const                    { return heldFor != nullptr; }
     bool isFresh() const                            { return fresh; }     // the new project nothing was done to yet
     void rememberRecent (const juce::File&);        // top of the recent projects (the start window lists them)
     void renameTrack (te::AudioTrack&, juce::String newName);   // one undo step; its recordings ("<name> Recording 1") follow
+
+    // ---- markers: named places along the song (Intro, Verse, Solo), kept in the project, each change one undo step
+    struct Marker { juce::ValueTree state; double beat; juce::String name; };
+    std::vector<Marker> markers() const;                         // in order along the song
+    juce::ValueTree addMarker (double beat, juce::String name = {});
+    void moveMarker (juce::ValueTree, double beat, bool ownUndoStep = true);
+    void renameMarker (juce::ValueTree, const juce::String&);
+    void removeMarker (juce::ValueTree);
     te::TransportControl& transport() const         { return editPtr->getTransport(); }
     juce::File getFile() const                      { return file; }
     juce::String getTitle() const                   { return file.getFileNameWithoutExtension(); }
@@ -56,9 +65,24 @@ public:
     // ---- tracks
     juce::Array<te::AudioTrack*> tracks() const     { return te::getAudioTracks (*editPtr); }
     static TrackKind kindOf (const te::AudioTrack&);
+    static bool isFolder (const te::Track&);
     te::AudioTrack* addTrack (TrackKind, int insertIndex = -1, juce::String name = {});
     void deleteTrack (te::AudioTrack&);
     te::AudioTrack* duplicateTrack (te::AudioTrack&);
+
+    // ---- folders: a folder track holds the tracks under it (they play through it, so its fader and mute set them
+    // all) and folds them away. One level: a folder doesn't go in a folder.
+    te::AudioTrack* folderOf (const te::AudioTrack&) const;            // the folder it's in, or none
+    juce::Array<te::AudioTrack*> tracksIn (const te::AudioTrack& folder) const;
+    bool isFolded (const te::AudioTrack& folder) const;
+    void setFolded (te::AudioTrack& folder, bool);
+    te::AudioTrack* newFolderWith (juce::Array<te::AudioTrack*>);   // one undo step
+    void putInFolder (te::AudioTrack&, te::AudioTrack& folder, bool ownUndoStep = true);
+    void takeOutOfFolder (te::AudioTrack&, bool ownUndoStep = true);
+    // Each track in a folder plays into it, the rest into the main output. (The engine keeps a destination as "track
+    // 3", which undo and moved tracks can leave pointing at the wrong one: this puts them right, outside the undo
+    // history.) Runs by itself a moment after any change to the tracks.
+    void syncFolderOutputs();
 
     // ---- clips
     bool canImport (const juce::File&) const;
@@ -165,8 +189,16 @@ public:
 private:
     std::unique_ptr<te::Edit> editPtr;
     juce::File file;
+    struct HoldTimer : public juce::Timer { Session& s; explicit HoldTimer (Session& x) : s (x) {} void timerCallback() override { s.holdPlayhead(); } };
+    HoldTimer holdTimer { *this };
     te::TimePosition heldPlayhead;                   // where setPlayhead put it, while no sound is flowing
     te::Edit* heldFor = nullptr;
+    friend class StressTest;
+    struct FolderSync : public juce::AsyncUpdater { Session& s; explicit FolderSync (Session& x) : s (x) {} void handleAsyncUpdate() override { s.syncFolderOutputs(); } };
+    FolderSync folderSync { *this };
+    void valueTreeChildAdded (juce::ValueTree&, juce::ValueTree&) override;
+    void valueTreeChildRemoved (juce::ValueTree&, juce::ValueTree&, int) override;
+    void valueTreeChildOrderChanged (juce::ValueTree&, int, int) override;
     bool fresh = false;                              // a new project you haven't saved yet
     void closeEdit();
 
