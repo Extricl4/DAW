@@ -348,6 +348,7 @@ MixerPanel::MixerPanel (ViewState& v) : view (v)
     addAndMakeVisible (viewport);
     viewport.setViewedComponent (&content, false);
     content.painter = [this] (juce::Graphics& g) { paintFolders (g); };
+    content.onEmptyClick = [this] { if (view.selectedTrack.isValid()) view.selectTrack (nullptr); };   // between the strips: nothing selected
     viewport.setScrollBarsShown (false, true);
     viewport.setScrollBarThickness (8);
 }

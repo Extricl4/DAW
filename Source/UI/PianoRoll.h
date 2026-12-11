@@ -70,6 +70,7 @@ private:
     te::EditItemID drumsFor;                       // the instrument the names were read from (by ID: a pointer could be reused)
     bool drumCheckQueued = false;
     int namesW = 0;                                // the names column
+    juce::Rectangle<int> titleArea;                // the track's name in the toolbar
     DButton drumBtn { DButton::Kind::ib, {}, "M12 3.5l8 8.5-8 8.5-8-8.5z" };
     void updateDrums (bool force = false);         // the part or its instrument changed
     void setDrumMode (bool on, bool remember);

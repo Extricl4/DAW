@@ -67,6 +67,10 @@ public:
     static TrackKind kindOf (const te::AudioTrack&);
     static bool isFolder (const te::Track&);
     bool isHidden (const te::AudioTrack&) const;               // in a folder that's folded
+    // Moves a track (a folder: with its tracks) to just under `after` as the track list shows it (nullptr: to the top).
+    // Under an open folder's row or one of its tracks it goes into that folder if `intoFolder` (else just below the
+    // folder's tracks); elsewhere it comes out of its folder. A folder never lands inside another one. One undo step.
+    void moveTrack (te::AudioTrack&, te::AudioTrack* after, bool intoFolder);
     te::AudioTrack* addTrack (TrackKind, int insertIndex = -1, juce::String name = {});
     void deleteTrack (te::AudioTrack&);
     te::AudioTrack* duplicateTrack (te::AudioTrack&);

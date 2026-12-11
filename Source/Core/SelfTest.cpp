@@ -610,6 +610,43 @@ int runSelfTest (te::Engine& engine, juce::PropertiesFile& props)
                     }
                 }
                 {
+                    // moving tracks: up, down, into a folder and out, a folder with its tracks; undo
+                    s.newProject();
+                    auto* a = s.addTrack (TrackKind::audio, -1, "A");
+                    auto* b = s.addTrack (TrackKind::audio, -1, "B");
+                    auto* c = s.addTrack (TrackKind::audio, -1, "C");
+                    auto names = [&] { juce::StringArray n; for (auto* t : s.tracks()) n.add (t->getName()); return n.joinIntoString (","); };
+                    if (a != nullptr && b != nullptr && c != nullptr)
+                    {
+                        s.moveTrack (*c, nullptr, false);
+                        check (names() == "C,A,B", "move a track to the top (" + names() + ")");
+                        s.moveTrack (*c, b, false);
+                        check (names() == "A,B,C", "move it to the bottom (" + names() + ")");
+                        auto* f = s.newFolderWith ({ a });
+                        if (f != nullptr)
+                        {
+                            f->setName ("F");
+                            s.moveTrack (*c, a, true);
+                            s.syncFolderOutputs();
+                            check (names() == "F,A,C,B" && s.folderOf (*c) == f && c->getOutput().getDestinationTrack() == f,
+                                   "move a track under a folder's track: it goes into the folder (" + names() + ")");
+                            s.moveTrack (*b, c, false);
+                            check (names() == "F,A,C,B" && s.folderOf (*b) == nullptr, "just below a folder, outside it: it stays out (" + names() + ")");
+                            s.moveTrack (*f, b, false);
+                            s.syncFolderOutputs();
+                            check (names() == "B,F,A,C" && s.folderOf (*a) == f && s.folderOf (*c) == f && a->getOutput().getDestinationTrack() == f,
+                                   "move a folder: its tracks go with it (" + names() + ")");
+                            s.moveTrack (*c, nullptr, false);
+                            s.syncFolderOutputs();
+                            check (names() == "C,B,F,A" && s.folderOf (*c) == nullptr && c->getOutput().getDestinationTrack() == nullptr,
+                                   "move a track out of its folder (" + names() + ")");
+                            s.undo();
+                            s.syncFolderOutputs();
+                            check (names() == "B,F,A,C" && s.folderOf (*c) == f, "undo puts it back in its folder (" + names() + ")");
+                        }
+                    }
+                }
+                {
                     // remove a folder, then undo (with a track added above it, so the track numbers move): its track
                     // plays through it again
                     s.newProject();

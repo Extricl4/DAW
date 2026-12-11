@@ -54,6 +54,7 @@ private:
     te::AudioTrack* edgeAt (int y) const;
     te::EditItemID resizing;
     int resizeStart = 0, resizeDownY = 0;
+    bool maybeMove = false, moving = false;     // held in the middle: dragged far enough, it moves
     juce::Rectangle<int> row (int which) const;
     juce::Rectangle<int> nameArea, folderTag, folderMark;      // folderTag: the folder's name chip, for a track in a folder
 };
@@ -88,8 +89,16 @@ public:
     std::function<void (te::AudioTrack&)> onFolderMenu;                      // a folder's settings button
     void renameTrack (te::AudioTrack&);
 
+    // moving a track: hold it in the middle and drag it up or down (a line shows where it goes)
+    void trackDrag (TrackHeader&, juce::Point<int> screenPos);
+    void trackDrop (TrackHeader&);
+    void trackDragCancel()                      { dropLine = -1; repaint(); }
+
 private:
     friend class UITest;
+    int dropLine = -1, dropIndent = 0;          // where the dragged track would go (-1: nowhere)
+    te::EditItemID dropAfter;                   // the row it would go under (none: the top)
+    bool dropInto = false;
     ViewState& view;
     juce::OwnedArray<TrackHeader> headers;
     juce::ValueTree watched;

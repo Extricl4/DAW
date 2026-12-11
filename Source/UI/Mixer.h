@@ -62,7 +62,9 @@ private:
     struct Content : juce::Component
     {
         std::function<void (juce::Graphics&)> painter;
+        std::function<void()> onEmptyClick;
         void paint (juce::Graphics& g) override   { if (painter) painter (g); }
+        void mouseDown (const juce::MouseEvent& e) override   { if (! e.mods.isPopupMenu() && onEmptyClick) onEmptyClick(); }
     } content;
     void paintFolders (juce::Graphics&);           // over the strips of a folder's tracks: the folder's name in its colour
     juce::OwnedArray<MixerStrip> strips;

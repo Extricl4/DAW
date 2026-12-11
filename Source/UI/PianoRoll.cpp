@@ -421,6 +421,9 @@ void PianoRoll::resized()
     popBtn.setBounds (r.getRight() - 28, cy - 13, 28, 26);
     if (big)
         velTab.setBounds (r.getRight() - 28 - 6 - 32, cy - 15, 32, 30);        // next to the window button
+    // which track's part this is: between the drum button and the buttons on the right
+    const int right = big ? velTab.getX() - 12 : popBtn.getX() - 12;
+    titleArea = juce::Rectangle<int> (drumBtn.getRight() + 14, cy - 11, juce::jmax (0, right - drumBtn.getRight() - 14), 22);
     if (big && showVel && velH != juce::jmin (laneH, juce::jmax (40, getHeight() - barH - rulerH - tabsH - 120)))
         juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<PianoRoll> (this)] { if (safe != nullptr) safe->layoutVelocity(); });
 }
@@ -571,6 +574,27 @@ void PianoRoll::paint (juce::Graphics& g)
     g.setColour (Theme::dim);
     g.setFont (Theme::font (12.0f));
     g.drawText ("Note length", lenLabel, juce::Justification::centredLeft, false);
+    if (clip != nullptr && titleArea.getWidth() > 40)
+        if (auto* t = clip->getTrack())
+        {
+            // the track it's for: its colour, its name, and the part's name when that's different
+            auto r = titleArea;
+            const auto c = Theme::hasColour (*t) ? t->getColour() : juce::Colour (0xff8a8e94);
+            g.setColour (c);
+            g.fillRoundedRectangle (r.removeFromLeft (10).withSizeKeepingCentre (10, 10).toFloat(), 3.0f);
+            r.removeFromLeft (7);
+            g.setColour (Theme::white);
+            g.setFont (Theme::font (12.5f, 700));
+            const auto name = t->getName();
+            const int nw = juce::jmin (r.getWidth(), juce::GlyphArrangement::getStringWidthInt (g.getCurrentFont(), name) + 2);
+            g.drawText (name, r.removeFromLeft (nw), juce::Justification::centredLeft, true);
+            if (clip->getName().isNotEmpty() && clip->getName() != name && r.getWidth() > 30)
+            {
+                g.setColour (Theme::dim);
+                g.setFont (Theme::font (12.0f));
+                g.drawText (juce::String::fromUTF8 ("  \xc2\xb7  ") + clip->getName(), r, juce::Justification::centredLeft, true);
+            }
+        }
 
     if (clip == nullptr)
         return;                                  // nothing open: an empty editor, no text

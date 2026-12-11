@@ -33,8 +33,10 @@ void ClipView::paint (juce::Graphics& g)
     const bool audio = isAudioClip (*clip);
     juce::Path shape;
     shape.addRoundedRectangle (r, 4.0f);
-    // selected: even more see-through (the white edge and the lighter name strip show it's selected)
-    g.setColour (sel ? juce::Colour (0x2e3a3d42) : audio ? juce::Colour (0x6c2b2e32) : juce::Colour (0x6c2e3135));
+    // recorded audio is see-through (selected: even more; the white edge and the lighter name strip show it);
+    // MIDI parts are solid
+    g.setColour (! audio ? (sel ? juce::Colour (0xff383b40) : juce::Colour (0xff2e3135))
+                         : sel ? juce::Colour (0x2e3a3d42) : juce::Colour (0x6c2b2e32));
     g.fillPath (shape);
     // the track's colour: a light tint on the body, the name strip in the colour
     auto* owner = clip->getTrack();
@@ -1361,8 +1363,14 @@ void Lanes::mouseDown (const juce::MouseEvent& e)
         return;
     }
 
-    if (track != nullptr && track->itemID != view.selectedTrack)
-        view.selectTrack (track);
+    // a part clicked: its track is the selected one; empty space clicked with the cursor: nothing is selected
+    if (hit.clip != nullptr || view.tool == ViewState::Tool::draw)
+    {
+        if (track != nullptr && track->itemID != view.selectedTrack)
+            view.selectTrack (track);
+    }
+    else if (view.tool == ViewState::Tool::select && view.selectedTrack.isValid())
+        view.selectTrack (nullptr);
 
     if (view.tool == ViewState::Tool::split && hit.clip != nullptr)
     {

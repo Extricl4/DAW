@@ -493,6 +493,79 @@ juce::Array<te::AudioTrack*> Session::tracksIn (const te::AudioTrack& folder) co
     return out;
 }
 
+void Session::moveTrack (te::AudioTrack& t, te::AudioTrack* after, bool intoFolder)
+{
+    if (editPtr == nullptr || after == &t) return;
+    juce::Array<te::AudioTrack*> moving { &t };
+    if (isFolder (t)) moving.addArray (tracksIn (t));
+    if (after != nullptr && moving.contains (after)) return;          // onto itself (or into its own folder)
+
+    te::AudioTrack* joins = nullptr;
+    if (after != nullptr)
+    {
+        auto* f = isFolder (*after) ? after : folderOf (*after);
+        if (f != nullptr && isFolded (*f))
+        {
+            after = f;                                                // under a folded folder: after the tracks in it
+            for (auto* c : tracksIn (*f)) after = c;
+        }
+        else if (f != nullptr && (isFolder (t) || ! intoFolder))
+        {
+            after = f;                                                // below the folder's tracks (a folder never goes inside one)
+            for (auto* c : tracksIn (*f)) if (! moving.contains (c)) after = c;
+        }
+        else if (f != nullptr)
+            joins = f;                                                // under an open folder's row or one of its tracks: into it
+    }
+
+    mark ("Move track");
+    auto* um = &editPtr->getUndoManager();
+    // straight in the project's list of tracks (the engine's own move puts "to the top" in the wrong place when
+    // the project has other things before its first track)
+    auto moveAfter = [this, um] (te::AudioTrack& m, te::Track* prev)
+    {
+        auto parent = m.state.getParent();
+        const int cur = parent.indexOf (m.state);
+        if (cur < 0) return;
+        int target = -1;
+        if (prev != nullptr)
+        {
+            const int p = parent.indexOf (prev->state);
+            if (p < 0) return;
+            target = p < cur ? p + 1 : p;
+        }
+        else
+        {
+            auto all = tracks();
+            const int first = all.isEmpty() ? cur : parent.indexOf (all.getFirst()->state);
+            target = first < cur ? first : cur;                       // where the first track is now
+        }
+        if (target >= 0 && target != cur)
+            parent.moveChild (cur, target, um);
+    };
+    te::Track* prev = after;
+    for (auto* m : moving)
+    {
+        moveAfter (*m, prev);
+        prev = m;
+    }
+    if (! isFolder (t))
+    {
+        if (joins != nullptr && folderOf (t) != joins)
+        {
+            t.state.setProperty (folderProp, joins->itemID.toVar(), um);
+            t.getOutput().setOutputToTrack (joins);
+        }
+        else if (joins == nullptr && folderOf (t) != nullptr)
+        {
+            t.state.removeProperty (folderProp, um);
+            t.getOutput().setOutputToDefaultDevice (false);
+        }
+    }
+    folderSync.triggerAsyncUpdate();                                  // the track numbers moved: the routing follows
+    sendChangeMessage();
+}
+
 bool Session::isHidden (const te::AudioTrack& t) const
 {
     auto* f = folderOf (t);

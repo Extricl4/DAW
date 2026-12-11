@@ -1,5 +1,5 @@
 #pragma once
-#include <JuceHeader.h>
+#include <juce_core/juce_core.h>          // (not the whole of JUCE: this file also sees Windows' own headers)
 
 // What goes into the crash report: which program file the crash happened in (the app, a plugin, an audio
 // driver), what kind of crash, every step of the way there, and what the app was doing at the time.

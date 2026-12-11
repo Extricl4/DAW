@@ -494,7 +494,7 @@ private:
         {
             what = "open in editor";
             if (auto* c = anyClip()) mc.openClip (*c);
-            if (rng.nextInt (8) == 0) mc.toggleRollWindow();
+            if (rng.nextInt (8) == 0) { if (mc.rollWins.size() < 3 && rng.nextBool()) mc.toggleRollWindow(); else if (! mc.rollWins.empty()) mc.closeRollWindow (mc.rollWins[(size_t) rng.nextInt ((int) mc.rollWins.size())].roll.get()); }
         }
         else if (pick < 62)
         {
@@ -858,11 +858,11 @@ private:
                 for (auto* c : allClips()) if (dynamic_cast<te::MidiClip*> (c) != nullptr) midi.add (c);
                 if (! midi.isEmpty()) mc.openClip (*midi[rng.nextInt (midi.size())]);
             }
-            if (mc.popRoll != nullptr && rng.nextBool())
+            if (mc.popRoll() != nullptr && rng.nextBool())
             {
                 // the popped-out piano roll, in its own window
-                mc.popRoll->tool = (PianoRoll::Tool) rng.nextInt (3);
-                mouse (*mc.popRoll);
+                mc.popRoll()->tool = (PianoRoll::Tool) rng.nextInt (3);
+                mouse (*mc.popRoll());
                 return "mouse: popped-out piano roll";
             }
             if (! mc.showBottom || mc.bottomTab != 2) { mc.showBottom = true; mc.setBottomTab (2); mc.resized(); }

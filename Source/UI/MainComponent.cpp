@@ -95,7 +95,7 @@ MainComponent::MainComponent (Session& s, juce::PropertiesFile& p) : session (s)
     // updates install by themselves; when one is in place, offer to restart into it
     Updater::events().addChangeListener (this);
     Updater::onRestartRequested = [safe = juce::Component::SafePointer<MainComponent> (this)] { if (safe != nullptr) safe->restartIntoUpdate(); };
-    roll.onPopOut = [this] { if (rollWindow != nullptr) rollWindow->toFront (true); else toggleRollWindow(); };
+    roll.onPopOut = [this] { openRollWindow (roll.getClip()); };
 
     browser.onAdd = [this] (const juce::String& key) { addPluginByKey (key, view.selected()); };
     browser.onScan = [this] { Dialogs::scanPlugins (session.engine, settings); };
@@ -147,8 +147,7 @@ MainComponent::~MainComponent()
     if (session.hits != nullptr) session.hits->onFound = nullptr;
     if (session.peaks != nullptr) session.peaks->onReady = nullptr;
     releaseEdit();
-    rollWindow.reset();
-    popRoll.reset();
+    closeAllRollWindows();
     juce::LookAndFeel::setDefaultLookAndFeel (nullptr);
     setLookAndFeel (nullptr);
 }
@@ -158,6 +157,7 @@ void MainComponent::releaseEdit()
     // Clips, tracks and plugins clean up after themselves through their project, so nothing may
     // still hold one when the project is deleted.
     setRollClip (nullptr);
+    closeAllRollWindows();                          // their parts go with the project
     editor.setClip (nullptr);
     arrange.releaseEdit();
     headers.releaseEdit();
@@ -171,6 +171,14 @@ void MainComponent::checkEditors()
     auto& e = session.edit();
     if (auto* c = roll.getClip(); c != nullptr && c->getTrack() == nullptr)
         setRollClip (dynamic_cast<te::MidiClip*> (te::findClipForID (e, c->itemID)));      // undo brings a clip back as a new object
+    for (size_t i = rollWins.size(); i-- > 0;)
+        if (auto* c = rollWins[i].roll->getClip(); c != nullptr && c->getTrack() == nullptr)
+        {
+            if (auto* back = dynamic_cast<te::MidiClip*> (te::findClipForID (e, c->itemID)))
+                rollWins[i].roll->setClip (back);
+            else
+                closeRollWindow (rollWins[i].roll.get());       // its part is gone
+        }
     if (auto* c = editor.getClip(); c != nullptr && c->getTrack() == nullptr)
         editor.setClip (dynamic_cast<te::WaveAudioClip*> (te::findClipForID (e, c->itemID)));
 }
@@ -189,7 +197,7 @@ void MainComponent::editChanged()
     mixer.editChanged();
     chain.editChanged();
     roll.editChanged();
-    if (popRoll != nullptr) popRoll->editChanged();
+    rollFollows = {};
     editor.editChanged();
     view.selectTrack (session.tracks().getFirst());
     session.edit().setCountInMode ((te::Edit::CountIn) juce::jlimit (0, 2, settings.getIntValue ("countIn", 1)));   // Settings > Recording
@@ -210,6 +218,27 @@ void MainComponent::changeListenerCallback (juce::ChangeBroadcaster* source)
     if (sel.size() == 1)
         if (auto* w = dynamic_cast<te::WaveAudioClip*> (sel[0]))
             editor.setClip (w);
+    // the bottom piano roll follows the selected instrument track: the part a selected clip is, else the one under
+    // the playhead, else its first part (the windows keep theirs)
+    if (view.selectedTrack.isValid() && view.selectedTrack != rollFollows)
+    {
+        rollFollows = view.selectedTrack;
+        if (auto* t = view.selected(); t != nullptr && Session::kindOf (*t) == TrackKind::instrument)
+        {
+            te::MidiClip* pick = nullptr;
+            for (auto* c : sel)
+                if (auto* m = dynamic_cast<te::MidiClip*> (c); m != nullptr && m->getTrack() == t) { pick = m; break; }
+            const auto at = session.transport().getPosition();
+            if (pick == nullptr)
+                for (auto* c : t->getClips())
+                    if (auto* m = dynamic_cast<te::MidiClip*> (c); m != nullptr && m->getEditTimeRange().containsInclusive (at)) { pick = m; break; }
+            if (pick == nullptr)
+                for (auto* c : t->getClips())
+                    if (auto* m = dynamic_cast<te::MidiClip*> (c)) { pick = m; break; }
+            if (pick != nullptr && pick != roll.getClip())
+                setRollClip (pick);
+        }
+    }
     checkEditors();
 }
 
@@ -386,13 +415,13 @@ void MainComponent::timerCallback()
             Updater::start (false);
         }
     }
-    if (rollWindow != nullptr)
+    for (auto& w : rollWins)
     {
-        // the piano roll window's title follows the part it shows
-        auto* c = roll.getClip();
+        // each piano roll window's title: the track (and part) it shows
+        auto* c = w.roll->getClip();
         auto name = c != nullptr && c->getTrack() != nullptr ? c->getTrack()->getName() : juce::String ("no part");
         auto title = juce::String::fromUTF8 ("Piano roll \xc2\xb7 ") + name + "  -  " + APP_NAME;
-        if (rollWindow->getName() != title) rollWindow->setName (title);
+        if (w.window->getName() != title) w.window->setName (title);
     }
 
     if (setTitle)
@@ -680,7 +709,8 @@ void MainComponent::openClip (te::Clip& c)
     if (auto* m = dynamic_cast<te::MidiClip*> (&c))
     {
         setRollClip (m);
-        if (rollWindow != nullptr) { rollWindow->toFront (true); return; }
+        for (auto& w : rollWins)
+            if (w.roll->getClip() == m) { w.window->toFront (true); return; }      // it has a window: that comes forward
         showBottom = true;
         setBottomTab (2);
     }
@@ -742,37 +772,48 @@ namespace
 void MainComponent::setRollClip (te::MidiClip* c)
 {
     roll.setClip (c);
-    if (popRoll != nullptr && popRoll->getClip() != c)
-        popRoll->setClip (c);
 }
 
-void MainComponent::toggleRollWindow()
+void MainComponent::openRollWindow (te::MidiClip* c)
 {
-    if (rollWindow != nullptr)
-    {
-        rollWindow.reset();                             // the window lets go of the roll first
-        popRoll.reset();
-        return;
-    }
-    // a second piano roll, bigger, in its own window; the one in the bottom panel stays where it is
-    popRoll = std::make_unique<PianoRoll> (view);
-    popRoll->setBig (true);
-    popRoll->setClip (roll.getClip());
-    popRoll->onPopOut = [safe = juce::Component::SafePointer<MainComponent> (this)] { if (safe != nullptr) juce::MessageManager::callAsync ([safe] { if (safe != nullptr && safe->rollWindow != nullptr) safe->toggleRollWindow(); }); };
-    popRoll->onOtherKey = [this] (const juce::KeyPress& k) { return keyPressed (k); };
-    auto back = [safe = juce::Component::SafePointer<MainComponent> (this)] { if (safe != nullptr && safe->rollWindow != nullptr) safe->toggleRollWindow(); };
-    auto* w = new RollWindow (*popRoll, back, settings);
-    rollWindow.reset (w);
-    juce::String title;
-    if (auto* c = roll.getClip(); c != nullptr && c->getTrack() != nullptr) title = c->getTrack()->getName();
-    else if (auto* t = view.selected()) title = t->getName();
-    w->setName (juce::String::fromUTF8 ("Piano roll \xc2\xb7 ") + (title.isNotEmpty() ? title : juce::String ("no part")) + "  -  " + APP_NAME);
+    for (auto& w : rollWins)
+        if (c != nullptr && w.roll->getClip() == c) { w.window->toFront (true); return; }   // already open: in front
+    // a bigger piano roll in a window of its own, for this part; it stays on it (and on top of the main window)
+    RollWin rw;
+    rw.roll = std::make_unique<PianoRoll> (view);
+    auto* r = rw.roll.get();
+    r->setBig (true);
+    r->setClip (c);
+    juce::Component::SafePointer<MainComponent> safe (this);
+    r->onPopOut = [safe, r] { juce::MessageManager::callAsync ([safe, r] { if (safe != nullptr) safe->closeRollWindow (r); }); };
+    r->onOtherKey = [this] (const juce::KeyPress& k) { return keyPressed (k); };
+    auto* w = new RollWindow (*r, [safe, r] { if (safe != nullptr) safe->closeRollWindow (r); }, settings);
+    rw.window.reset (w);
+    const int n = (int) rollWins.size();
     auto saved = settings.getValue ("rollWindow");
     if (saved.isEmpty() || ! w->restoreWindowStateFromString (saved))
-        w->centreWithSize (juce::jmin (1280, getWidth() - 40), juce::jmin (760, getHeight() - 40));
+        w->centreWithSize (juce::jmin (1280, juce::jmax (640, getWidth() - 40)), juce::jmin (760, juce::jmax (360, getHeight() - 40)));
+    if (n > 0 && ! w->isFullScreen())
+        w->setTopLeftPosition (w->getPosition() + juce::Point<int> (32 * n, 32 * n));    // the next one a little further down
+    rollWins.push_back (std::move (rw));
+    w->setAlwaysOnTop (true);                       // it stays in sight when you click in the main window
     w->setVisible (true);
     w->toFront (true);
-    popRoll->fitToView();                               // the part fills the window
+    timerCallback();                                // its title
+    r->fitToView();                                 // the part fills the window
+}
+
+void MainComponent::closeRollWindow (PianoRoll* r)
+{
+    for (size_t i = 0; i < rollWins.size(); ++i)
+        if (rollWins[i].roll.get() == r)
+        {
+            auto gone = std::move (rollWins[i]);
+            rollWins.erase (rollWins.begin() + (std::ptrdiff_t) i);
+            gone.window.reset();                    // the window lets go of the roll first
+            gone.roll.reset();
+            return;
+        }
 }
 
 void MainComponent::addPluginByKey (const juce::String& key, te::AudioTrack* target, int index, bool toMaster)
@@ -1078,7 +1119,7 @@ bool MainComponent::keyPressed (const juce::KeyPress& k)
     }
     if (k == juce::KeyPress::deleteKey || k == juce::KeyPress::backspaceKey) { deleteSelectedClips(); return true; }
     if (k == juce::KeyPress::homeKey)   { session.setPlayhead ({}); return true; }
-    if (k == juce::KeyPress::escapeKey) { Pop::close(); view.selectedClips.clear(); view.changed(); return true; }
+    if (k == juce::KeyPress::escapeKey) { Pop::close(); view.selectedClips.clear(); view.selectTrack (nullptr); return true; }
 
     switch (c)
     {

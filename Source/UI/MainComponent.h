@@ -68,10 +68,17 @@ private:
     juce::uint32 lastReturnKey = 0;
     int bottomTab = 0, bottomH = 300, splitStart = 0;
     juce::Rectangle<int> splitter;
-    std::unique_ptr<PianoRoll> popRoll;                   // the piano roll in its own window (the bottom one stays too)
-    std::unique_ptr<juce::DocumentWindow> rollWindow;     // that window
+    // piano rolls in windows of their own, as many as you like, each keeping the part it was opened with
+    // (the one in the bottom panel follows the selected track)
+    struct RollWin { std::unique_ptr<PianoRoll> roll; std::unique_ptr<juce::DocumentWindow> window; };
+    std::vector<RollWin> rollWins;
+    PianoRoll* popRoll() const                      { return rollWins.empty() ? nullptr : rollWins.front().roll.get(); }
+    void openRollWindow (te::MidiClip*);            // a window for this part (the one already showing it comes forward)
+    void closeRollWindow (PianoRoll*);
+    void closeAllRollWindows()                      { while (! rollWins.empty()) closeRollWindow (rollWins.back().roll.get()); }
+    te::EditItemID rollFollows;                     // the track the bottom roll last followed
     std::unique_ptr<StartWindow> startWindow;
-    void setRollClip (te::MidiClip*);                     // both piano rolls show the same part
+    void setRollClip (te::MidiClip*);                     // the bottom panel's piano roll
     std::set<te::EditItemID> clipsBeforeTake;
 
     // the song ends after bar 300: playing and recording stop there, and a take is cut off right at the end
@@ -120,7 +127,7 @@ private:
     void nudge (int direction, bool byBar);        // arrow keys: selected clips by the grid, else the playhead
     void quantizeSelected();
     void openClip (te::Clip&);
-    void toggleRollWindow();
+    void toggleRollWindow()                         { openRollWindow (roll.getClip()); }   // (the bottom roll's pop-out button)
     te::AudioTrack* newTrack (TrackKind);
     void fileMenu();
     void openSettings (int tab = 0);

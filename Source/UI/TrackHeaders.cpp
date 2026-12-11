@@ -563,18 +563,33 @@ void TrackHeader::pickColour()
 void TrackHeader::mouseDrag (const juce::MouseEvent& e)
 {
     if (resizing.isValid())
+    {
         if (auto* t = te::findTrackForID (view.session.edit(), resizing))
             view.setHeight (*t, ViewState::snapHeight (resizeStart + (e.getScreenY() - resizeDownY)));    // screen position: this row itself may move
+        return;
+    }
+    if (maybeMove && (moving || std::abs (e.getDistanceFromDragStartY()) > 6))
+        if (auto* list = dynamic_cast<TrackHeaders*> (getParentComponent()))
+        {
+            moving = true;
+            setMouseCursor (juce::MouseCursor::DraggingHandCursor);
+            list->trackDrag (*this, e.getScreenPosition());
+        }
 }
 
 void TrackHeader::mouseUp (const juce::MouseEvent&)
 {
     resizing = {};
+    if (moving)
+        if (auto* list = dynamic_cast<TrackHeaders*> (getParentComponent()))
+            list->trackDrop (*this);        // (this row may be rebuilt by it: nothing of it is used after)
+    maybeMove = moving = false;
 }
 
 void TrackHeader::mouseDown (const juce::MouseEvent& e)
 {
     resizing = {};
+    maybeMove = moving = false;
     if (! e.mods.isPopupMenu() && foldBox.contains (e.getPosition()) && edgeAt (e.y) == nullptr)
     {
         view.session.setFolded (*track, ! view.session.isFolded (*track));
@@ -608,6 +623,59 @@ void TrackHeader::mouseDown (const juce::MouseEvent& e)
         return;
     }
     view.selectTrack (track.get());
+    maybeMove = true;                       // held and dragged up or down, the track moves
+}
+
+//==============================================================================
+void TrackHeaders::trackDrag (TrackHeader& h, juce::Point<int> screenPos)
+{
+    // the visible rows (folded-away tracks have none); the line goes between two of them
+    const auto local = getLocalPoint (nullptr, screenPos);
+    juce::Array<TrackHeader*> rows;
+    for (auto* x : headers) if (x->isVisible() || view.rowHeight (*x->track) > 0) rows.add (x);
+    juce::Array<te::AudioTrack*> moving { h.track.get() };
+    if (Session::isFolder (*h.track)) moving.addArray (view.session.tracksIn (*h.track));
+
+    int gap = rows.size();                  // the gap before rows[gap] (rows.size(): after the last)
+    for (int i = 0; i < rows.size(); ++i)
+        if (local.y < rows[i]->getBounds().getCentreY()) { gap = i; break; }
+    auto* above = gap > 0 ? rows[gap - 1]->track.get() : nullptr;
+    auto* below = gap < rows.size() ? rows[gap]->track.get() : nullptr;
+    // dropped next to itself: nothing would change
+    if ((above != nullptr && moving.contains (above) && above != h.track.get()) || above == h.track.get() || below == h.track.get())
+    {
+        dropLine = -1;
+        repaint();
+        return;
+    }
+    // into a folder: between its row and its tracks always; just below its last track when the mouse is right of
+    // the folder bar (left of it: below the folder)
+    auto* folderAbove = above == nullptr ? nullptr : Session::isFolder (*above) ? above : view.session.folderOf (*above);
+    const bool openAbove = folderAbove != nullptr && ! view.session.isFolded (*folderAbove);
+    const bool belowInside = below != nullptr && folderAbove != nullptr && view.session.folderOf (*below) == folderAbove;
+    dropInto = openAbove && ! Session::isFolder (*h.track) && (belowInside || local.x >= 28);
+    dropAfter = above != nullptr ? above->itemID : te::EditItemID();
+    dropLine = gap < rows.size() ? rows[gap]->getY() : (rows.isEmpty() ? capH : rows.getLast()->getBottom());
+    dropIndent = dropInto ? 12 : 0;
+    repaint();
+}
+
+void TrackHeaders::trackDrop (TrackHeader& h)
+{
+    const bool go = dropLine >= 0;
+    dropLine = -1;
+    repaint();
+    if (! go) return;
+    auto* t = h.track.get();
+    auto* after = dropAfter.isValid() ? dynamic_cast<te::AudioTrack*> (te::findTrackForID (view.session.edit(), dropAfter)) : nullptr;
+    if (dropAfter.isValid() && after == nullptr) return;
+    te::AudioTrack::Ptr keep (t);           // the row is rebuilt as the track moves
+    juce::MessageManager::callAsync ([&s = view.session, keep, id = dropAfter, into = dropInto]
+    {
+        auto* a = id.isValid() ? dynamic_cast<te::AudioTrack*> (te::findTrackForID (s.edit(), id)) : nullptr;
+        if (keep->state.getParent().isValid() && (! id.isValid() || a != nullptr))
+            s.moveTrack (*keep, a, into);
+    });
 }
 
 //==============================================================================
@@ -724,6 +792,12 @@ void TrackHeaders::paintOverChildren (juce::Graphics& g)
     g.fillRect (0, 0, getWidth(), capH);
     g.setColour (rulerLine);
     g.fillRect (0, capH - 1, getWidth(), 1);
+    // where a dragged track would go: a bright line (indented: into the folder above it)
+    if (dropLine >= 0)
+    {
+        g.setColour (Theme::white);
+        g.fillRect (dropIndent + 4, juce::jmax (capH, dropLine - 1), getWidth() - dropIndent - 8, 3);
+    }
 
 }
 
@@ -752,9 +826,11 @@ void TrackHeaders::Bubble::paint (juce::Graphics& g)
 
 void TrackHeaders::mouseDown (const juce::MouseEvent& e)
 {
-    // right-click below the tracks: Add track (with no tracks yet, any click does it)
+    // right-click below the tracks: Add track (with no tracks yet, any click does it); a click there: nothing selected
     if (onMenu && e.y > capH && (e.mods.isPopupMenu() || headers.isEmpty()))
         onMenu (e, nullptr);
+    else if (! e.mods.isPopupMenu() && view.selectedTrack.isValid())
+        view.selectTrack (nullptr);
 }
 
 void TrackHeaders::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w)

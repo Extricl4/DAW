@@ -1,8 +1,13 @@
 #include "CrashReport.h"
+#include <juce_events/juce_events.h>
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 
 #if JUCE_WINDOWS
+ #ifndef NOMINMAX
+  #define NOMINMAX
+ #endif
  #include <windows.h>
  #include <dbghelp.h>
  #include <psapi.h>
@@ -125,7 +130,8 @@ juce::String describe (void* exceptionPointers)
     if (K32EnumProcessModules (GetCurrentProcess(), mods, sizeof (mods), &needed))
     {
         const auto windowsDir = juce::File::getSpecialLocation (juce::File::windowsSystemDirectory).getParentDirectory();
-        for (DWORD i = 0; i < juce::jmin<DWORD> (needed / sizeof (HMODULE), 512); ++i)
+        const size_t count = std::min<size_t> ((size_t) needed / sizeof (HMODULE), 512);
+        for (size_t i = 0; i < count; ++i)
         {
             wchar_t path[MAX_PATH] = {};
             if (GetModuleFileNameW (mods[i], path, MAX_PATH) == 0) continue;
