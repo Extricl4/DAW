@@ -390,6 +390,31 @@ private:
                         mc.closeAllRollWindows();
                         mc.setRollClip (nullptr);
                     }
+                // the piano roll after a track is deleted and the delete undone: its part comes back, in the bottom roll and
+                // in its window (which opens again)
+                if (auto* inst = session.addTrack (TrackKind::instrument, -1, "Keys"))
+                    if (auto* mclip = session.createMidiClip (*inst, { {}, te::TimePosition::fromSeconds (4.0) }))
+                    {
+                        const auto partId = mclip->itemID;
+                        mc.setRollClip (mclip);
+                        mc.closeAllRollWindows();
+                        mc.toggleRollWindow();
+                        const bool windowOpen = mc.rollWins.size() == 1;
+                        session.mark ("Delete track");
+                        session.deleteTrack (*inst);
+                        mc.checkEditors();
+                        const bool goneNow = mc.roll.getClip() == nullptr && mc.rollWins.empty();
+                        session.edit().getUndoManager().undo();
+                        for (int i = 0; i < 3; ++i) mc.checkEditors();
+                        auto* rollPart = mc.roll.getClip();
+                        const bool back = rollPart != nullptr && rollPart->itemID == partId && rollPart->getTrack() != nullptr;
+                        const bool windowBack = mc.rollWins.size() == 1 && mc.rollWins[0].roll->getClip() != nullptr
+                                                && mc.rollWins[0].roll->getClip()->itemID == partId;
+                        check (windowOpen && goneNow && back && windowBack,
+                               "piano roll: deleting the track empties it; undo brings the part back (bottom roll and its window)");
+                        mc.closeAllRollWindows();
+                        mc.setRollClip (nullptr);
+                    }
                 // folders: two tracks into a new one
                 {
                     auto* a = session.addTrack (TrackKind::audio, -1, "Gtr L");

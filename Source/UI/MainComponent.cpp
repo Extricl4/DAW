@@ -169,16 +169,49 @@ void MainComponent::releaseEdit()
 
 void MainComponent::checkEditors()
 {
+    if (checkingEditors) return;                    // (opening a window looks again: not from inside this)
+    const juce::ScopedValueSetter<bool> busy (checkingEditors, true);
     auto& e = session.edit();
+    // undo brings a part back as a new object: the roll takes the new one
     if (auto* c = roll.getClip(); c != nullptr && c->getTrack() == nullptr)
-        setRollClip (dynamic_cast<te::MidiClip*> (te::findClipForID (e, c->itemID)));      // undo brings a clip back as a new object
+    {
+        auto* back = dynamic_cast<te::MidiClip*> (te::findClipForID (e, c->itemID));
+        if (back == nullptr)
+        {
+            rollLost = c->itemID;                   // deleted: remembered in case it comes back
+            rollFollows = {};                       // and the roll picks a part of the selected track again
+        }
+        setRollClip (back);
+    }
+    else if (roll.getClip() == nullptr && rollLost.isValid())
+    {
+        if (auto* back = dynamic_cast<te::MidiClip*> (te::findClipForID (e, rollLost)))
+            setRollClip (back);                     // it came back (undo)
+        if (roll.getClip() != nullptr) rollLost = {};
+    }
     for (size_t i = rollWins.size(); i-- > 0;)
         if (auto* c = rollWins[i].roll->getClip(); c != nullptr && c->getTrack() == nullptr)
         {
             if (auto* back = dynamic_cast<te::MidiClip*> (te::findClipForID (e, c->itemID)))
                 rollWins[i].roll->setClip (back);
             else
-                closeRollWindow (rollWins[i].roll.get());       // its part is gone
+            {
+                // its part is gone: the window closes, and opens again where it was if undo brings the part back
+                lostWins.push_back ({ c->itemID, rollWins[i].window->getWindowStateAsString() });
+                if (lostWins.size() > 8) lostWins.erase (lostWins.begin());
+                closeRollWindow (rollWins[i].roll.get());
+            }
+        }
+    for (size_t i = lostWins.size(); i-- > 0;)
+        if (auto* back = dynamic_cast<te::MidiClip*> (te::findClipForID (e, lostWins[i].part)))
+        {
+            const auto place = lostWins[i].place;
+            lostWins.erase (lostWins.begin() + (std::ptrdiff_t) i);
+            const auto n = rollWins.size();
+            openRollWindow (back);
+            if (rollWins.size() == n + 1 && place.isNotEmpty())
+                rollWins.back().window->restoreWindowStateFromString (place);
+            return;                                 // (one per look: the next on the next tick)
         }
     if (auto* c = editor.getClip(); c != nullptr && c->getTrack() == nullptr)
         editor.setClip (dynamic_cast<te::WaveAudioClip*> (te::findClipForID (e, c->itemID)));
@@ -199,6 +232,8 @@ void MainComponent::editChanged()
     chain.editChanged();
     roll.editChanged();
     rollFollows = {};
+    rollLost = {};
+    lostWins.clear();
     editor.editChanged();
     view.selectTrack (session.tracks().getFirst());
     CrashReport::reinstall();               // (the project's plugins just loaded: one may have swapped the crash handler)
@@ -222,7 +257,8 @@ void MainComponent::changeListenerCallback (juce::ChangeBroadcaster* source)
             editor.setClip (w);
     // the bottom piano roll follows the selected instrument track: the part a selected clip is, else the one under
     // the playhead, else its first part (the windows keep theirs)
-    if (view.selectedTrack.isValid() && view.selectedTrack != rollFollows)
+    checkEditors();                                 // (first: a part that undo brought back goes back into the roll)
+    if (view.selectedTrack.isValid() && (view.selectedTrack != rollFollows || (roll.getClip() == nullptr && ! rollLost.isValid())))
     {
         rollFollows = view.selectedTrack;
         if (auto* t = view.selected(); t != nullptr && Session::kindOf (*t) == TrackKind::instrument)
@@ -241,7 +277,6 @@ void MainComponent::changeListenerCallback (juce::ChangeBroadcaster* source)
                 setRollClip (pick);
         }
     }
-    checkEditors();
 }
 
 void MainComponent::globalFocusChanged (juce::Component* c)
@@ -840,7 +875,10 @@ void MainComponent::addPluginByKey (const juce::String& key, te::AudioTrack* tar
         instrument = d->isInstrument;
     }
     else
+    {
+        Theme::notify ("Couldn't load it", "It's no longer in the plugin list. Settings > Plugins > Scan now updates the list.", this);
         return;
+    }
 
     // it froze or crashed the app last time it loaded: ask before trying again
     if (! builtIn && PluginGuard::froze (desc))
@@ -909,8 +947,14 @@ void MainComponent::addPluginByKey (const juce::String& key, te::AudioTrack* tar
     view.selectTrack (target);
 
     // a VST3 that won't load (missing, broken, or plugins are off): say so instead of showing nothing
-    if (auto* ext = dynamic_cast<te::ExternalPlugin*> (pl.get()); ext != nullptr && ext->getAudioPluginInstance() == nullptr)
+    auto* ext = dynamic_cast<te::ExternalPlugin*> (pl.get());
+    if (! builtIn && (ext == nullptr || ext->getAudioPluginInstance() == nullptr))
     {
+        if (ext == nullptr)
+        {
+            Theme::notify ("Couldn't load " + desc.name, "The plugin didn't start.", this);
+            return;
+        }
         auto name = desc.name;
         ext->deleteFromParent();
         Theme::notify ("Couldn't load " + name,
@@ -919,9 +963,11 @@ void MainComponent::addPluginByKey (const juce::String& key, te::AudioTrack* tar
                                                "Settings > Plugins > Scan now updates the list."), this);
         return;
     }
-    // the design: it shows up in the chain
+    // the design: it shows up in the chain; a new instrument also opens (to pick its sound: a Kontakt library, a kit)
     showBottom = true;
     setBottomTab (1);
+    if (instrument && ext != nullptr)
+        ext->showWindowExplicitly();
 }
 
 void MainComponent::deleteSelectedClips()

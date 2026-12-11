@@ -444,7 +444,11 @@ void MixerPanel::resized()
     content.setSize (juce::jmax (x + 3, viewport.getWidth()), h);
     content.repaint();
     if (master != nullptr)
-        master->setBounds (getWidth() - 8 - masterStripW, cbarH + top, masterStripW, h - top - 8);
+    {
+        master->setBounds (getWidth() - 8 - masterStripW, cbarH + top, masterStripW, juce::jmax (120, juce::jmin (h, getHeight() - cbarH) - top - 8));
+        master->setVisible (true);
+        master->toFront (false);                    // always above the tracks' strips
+    }
     repaint();
 }
 

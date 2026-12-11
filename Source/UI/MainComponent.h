@@ -77,6 +77,10 @@ private:
     void closeRollWindow (PianoRoll*);
     void closeAllRollWindows()                      { while (! rollWins.empty()) closeRollWindow (rollWins.back().roll.get()); }
     te::EditItemID rollFollows;                     // the track the bottom roll last followed
+    te::EditItemID rollLost;                        // the bottom roll's part, deleted: undo brings it back into the roll
+    struct LostWin { te::EditItemID part; juce::String place; };
+    std::vector<LostWin> lostWins;                  // windows whose part was deleted: undo opens them again
+    bool checkingEditors = false;
     std::unique_ptr<StartWindow> startWindow;
     void setRollClip (te::MidiClip*);                     // the bottom panel's piano roll
     std::set<te::EditItemID> clipsBeforeTake;

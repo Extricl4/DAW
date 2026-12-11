@@ -596,9 +596,7 @@ void PianoRoll::paint (juce::Graphics& g)
             }
         }
 
-    if (clip == nullptr)
-        return;                                  // nothing open: an empty editor, no text
-
+    // nothing open: the same grid and keys, empty (no text)
     auto grid = gridArea();
     const double cs = contentStart();
 
@@ -632,14 +630,18 @@ void PianoRoll::paint (juce::Graphics& g)
     }
 
     // outside the part (.rout)
-    auto cStart = clip->getStartBeat().inBeats() - cs, cEnd = clip->getEndBeat().inBeats() - cs;
-    g.setColour (juce::Colour (0x8008090a));
-    g.fillRect (juce::Rectangle<int>::leftTopRightBottom (grid.getX(), grid.getY(), juce::jlimit (grid.getX(), grid.getRight(), beatToX (cStart)), grid.getBottom()));
-    g.fillRect (juce::Rectangle<int>::leftTopRightBottom (juce::jlimit (grid.getX(), grid.getRight(), beatToX (cEnd)), grid.getY(), grid.getRight(), grid.getBottom()));
+    if (clip != nullptr)
+    {
+        auto cStart = clip->getStartBeat().inBeats() - cs, cEnd = clip->getEndBeat().inBeats() - cs;
+        g.setColour (juce::Colour (0x8008090a));
+        g.fillRect (juce::Rectangle<int>::leftTopRightBottom (grid.getX(), grid.getY(), juce::jlimit (grid.getX(), grid.getRight(), beatToX (cStart)), grid.getBottom()));
+        g.fillRect (juce::Rectangle<int>::leftTopRightBottom (juce::jlimit (grid.getX(), grid.getRight(), beatToX (cEnd)), grid.getY(), grid.getRight(), grid.getBottom()));
+    }
 
     // ---- notes (.note): red, a lighter top, a dark red edge; selected: white edge; softer when quieter
     FastSelection fast (*this);
-    for (auto* n : clip->getSequence().getNotes())
+    static const juce::Array<te::MidiNote*> none;
+    for (auto* n : clip != nullptr ? clip->getSequence().getNotes() : none)
     {
         auto r = noteRect (*n).toFloat();
         if (! r.intersects (grid.toFloat())) continue;
@@ -772,6 +774,7 @@ void PianoRoll::paint (juce::Graphics& g)
     }
     g.saveState();
     g.reduceClipRegion (va.withTop (va.getY() - 3));
+    if (clip != nullptr)
     for (auto* n : clip->getSequence().getNotes())
     {
         auto x = (float) (drumMode ? noteRect (*n).getCentreX() : noteRect (*n).getX());
