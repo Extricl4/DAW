@@ -157,6 +157,8 @@ public:
 
     void release()
     {
+        if (! tracks.empty()) state.heard.clear();          // only the tracks there are now
+        for (auto& t : tracks) keep (*t);
         clashes.clear();
         groups.clear();
         tracks.clear();
@@ -174,24 +176,47 @@ public:
         if (! s.hasEdit()) return;
 
         std::map<te::EditItemID, Group*> folders;
+        int number = 0;
         for (auto* at : s.tracks())
         {
+            ++number;                                    // numbered as the track list numbers them (folders count)
             if (Session::isFolder (*at))
             {
                 auto g = std::make_unique<Group>();
                 g->id = at->itemID;
                 g->folder = true;
+                g->number = number;
                 folders[at->itemID] = g.get();
                 groups.push_back (std::move (g));
+                // a folder the list hasn't met yet starts open or closed as it is in the project
+                if (state.seenFolders.insert (at->itemID).second)
+                {
+                    if (s.isFolded (*at)) state.open.erase (at->itemID);
+                    else                  state.open.insert (at->itemID);
+                }
                 continue;
             }
             std::unique_ptr<Track> tr;
             if (auto it = old.find (at->itemID); it != old.end() && it->second != nullptr)
                 tr = std::move (it->second);
             else
+            {
                 tr = std::make_unique<Track>();
+                if (auto h = state.heard.find (at->itemID); h != state.heard.end() && h->second.name == at->getName())   // heard before the map was closed
+                {
+                    std::copy (std::begin (h->second.fast), std::end (h->second.fast), tr->fast);
+                    std::copy (std::begin (h->second.slow), std::end (h->second.slow), tr->slow);
+                    tr->width = h->second.width;
+                    tr->balance = h->second.balance;
+                    tr->loudPre = h->second.loudPre;
+                    tr->frames = h->second.frames;
+                    tr->analysed = h->second.analysed;
+                    tr->heard = h->second.heard;
+                }
+            }
             tr->track = at;
             tr->id = at->itemID;
+            tr->number = number;
             auto* hp = headroomOf (*at);
             if (tr->headroom.get() != hp)
             {
@@ -220,6 +245,25 @@ public:
         place (0.0f, true);
     }
 
+    // remember what was measured of it (for when the map opens again)
+    void keep (const Track& t)
+    {
+        if (! t.analysed && ! t.heard) return;
+        auto& h = state.heard[t.id];
+        std::copy (std::begin (t.fast), std::end (t.fast), h.fast);
+        std::copy (std::begin (t.slow), std::end (t.slow), h.slow);
+        h.width = t.width;
+        h.balance = t.balance;
+        h.loudPre = t.loudPre;
+        h.frames = t.frames;
+        h.analysed = t.analysed;
+        h.heard = t.heard;
+        h.name = t.name;
+    }
+
+    // muted in the project: by its own M, its folder's, or another track's solo
+    static bool mutedNow (const te::AudioTrack& t)   { return t.isMuted (true) || ! t.shouldBePlayed(); }
+
     // names, colours (the track's own, else its folder's, as the track list shows them), pans, faders, reverb
     void refreshFacts()
     {
@@ -229,6 +273,8 @@ public:
             auto* t = tr->track.get();
             if (t == nullptr) continue;
             tr->name = t->getName();
+            tr->muted = mutedNow (*t);
+            if (tr->heard) tr->loud = juce::jmax (-100.0f, tr->loudPre + s.volumeDb (t));
             auto* f = s.folderOf (*t);
             tr->colour = Theme::hasColour (*t) ? t->getColour() : (f != nullptr && Theme::hasColour (*f) ? f->getColour() : noColour);
             if (auto* vp = t->getVolumePlugin()) tr->pan = vp->getPan();
@@ -260,11 +306,14 @@ public:
         {
             tr->meter.update();
             if (tr->track != nullptr)                    // the fader and pan, every frame: the orb follows a fader as it moves
+            {
                 if (auto* vp = tr->track->getVolumePlugin())
                 {
                     tr->pan = vp->getPan();
                     tr->faderDb = Headroom::shownFromEngine (vp->getVolumeDb());
                 }
+                tr->muted = mutedNow (*tr->track);
+            }
             const float lv = juce::jmax (tr->meter.level[0], tr->meter.level[1]);
             if (lv > tr->levelDb + 4.0f && lv > -40.0f && tr->ring > 0.25f)
                 tr->ring = 0.0f;
@@ -558,7 +607,8 @@ public:
                 g.setColour (juce::Colour (0xff34363a));
                 g.fillRect (r.box.getX() + 12, r.box.getY(), 1, r.box.getHeight());
             }
-            const float alpha = muted ? 0.45f : 1.0f;
+            const bool silent = r.track != nullptr && r.track->muted;      // muted in the project
+            const float alpha = muted || silent ? 0.45f : 1.0f;
             auto a = r.box;
             if (r.kind == Row::Kind::folder)
             {
@@ -575,14 +625,22 @@ public:
                 a.removeFromLeft (6 + 12 + 7);
                 g.setColour (r.track != nullptr ? r.track->colour.withMultipliedAlpha (alpha) : noColour);
                 g.fillEllipse (a.removeFromLeft (16).withSizeKeepingCentre (9, 9).toFloat());
-                a.removeFromLeft (8);
+                a.removeFromLeft (6);
             }
             else
             {
                 a.removeFromLeft (22);
                 g.setColour (r.track->colour.withMultipliedAlpha (alpha));
                 g.fillEllipse (a.removeFromLeft (7).withSizeKeepingCentre (7, 7).toFloat());
-                a.removeFromLeft (9);
+                a.removeFromLeft (7);
+            }
+            if (r.track != nullptr)
+            {
+                // its number, as the track list shows it
+                g.setColour ((r.track->colour == noColour ? Theme::mute : r.track->colour.interpolatedWith (Theme::white, 0.25f)).withMultipliedAlpha (0.8f * alpha));
+                g.setFont (Theme::mono (10.0f));
+                g.drawText (juce::String (r.track->number), a.removeFromLeft (18), juce::Justification::centredLeft, false);
+                a.removeFromLeft (2);
             }
 
             // right side: eye, S (top rows), the meter, the count
@@ -620,6 +678,25 @@ public:
                 g.setColour (c.withMultipliedAlpha (alpha));
                 if (fill > 0.0f) g.fillRoundedRectangle (meter.withWidth (meter.getWidth() * fill), 2.0f);
                 a.removeFromRight (8);
+            }
+            // muted in the project: M, as on its track
+            {
+                bool projectMuted = r.track != nullptr && r.track->muted;
+                if (r.track == nullptr && ! r.group->tracks.empty())
+                {
+                    projectMuted = true;
+                    for (auto* t : r.group->tracks) projectMuted = projectMuted && t->muted;
+                }
+                if (projectMuted)
+                {
+                    auto tag = a.removeFromRight (16).withSizeKeepingCentre (16, 14).toFloat();
+                    g.setColour (Theme::muteOn);
+                    g.fillRoundedRectangle (tag, 3.0f);
+                    g.setColour (Theme::dark);
+                    g.setFont (Theme::font (9.5f, 700));
+                    g.drawText ("M", tag, juce::Justification::centred, false);
+                    a.removeFromRight (6);
+                }
             }
             if (r.kind == Row::Kind::folder)
             {
@@ -1252,13 +1329,32 @@ private:
             it.c = { PX (t->sx), Y2 (t->sfc) };
             it.key = t->sdepth;
             it.size = orbSize (*t, playing);
-            it.haze = 1.0f - 0.42f * t->sdepth;
+            it.haze = (1.0f - 0.42f * t->sdepth) * (t->muted ? 0.3f : 1.0f);
             const float half = t->spreadX * 0.5f;
             it.wa = { PX (juce::jmax (-1.0f, t->sx - half)), it.c.y };
             it.wb = { PX (juce::jmin (1.0f, t->sx + half)), it.c.y };
             items.push_back (it);
         }
+        spreadUnheard (X0 + 12.0f, X1 - 12.0f);
         drawItems (g, playing, true, juce::Rectangle<float> (X0 + 2.0f, YT + 2.0f, PW - 4.0f, PH - 4.0f));
+    }
+
+    // tracks not heard yet sit on the middle line at their pans: side by side, not on top of each other
+    void spreadUnheard (float left, float right)
+    {
+        std::vector<Item*> unheard;
+        for (auto& it : items) if (! it.t->analysed) unheard.push_back (&it);
+        std::sort (unheard.begin(), unheard.end(), [] (const Item* a, const Item* b) { return a->c.x < b->c.x; });
+        const float gap = 22.0f;
+        for (size_t i = 0; i < unheard.size();)
+        {
+            size_t j = i + 1;                               // a run of rings closer than the gap (and on the same line)
+            while (j < unheard.size() && unheard[j]->c.x - unheard[j - 1]->c.x < gap && std::abs (unheard[j]->c.y - unheard[i]->c.y) < gap) ++j;
+            const float mid = (unheard[i]->c.x + unheard[j - 1]->c.x) * 0.5f, n = (float) (j - i);
+            for (size_t k = i; k < j; ++k)
+                unheard[k]->c.x = juce::jlimit (left, right, mid + ((float) (k - i) - (n - 1.0f) * 0.5f) * gap);
+            i = j;
+        }
     }
 
     static void dashedH (juce::Graphics& g, float x0, float x1, float y)
@@ -1341,7 +1437,7 @@ private:
             it.c = c.p;
             it.key = c.z;
             it.size = orbSize (t, playing) * juce::jlimit (0.7f, 1.35f, c.s / 210.0f);
-            it.haze = 1.0f;
+            it.haze = t.muted ? 0.3f : 1.0f;
             const float half = t.spreadX * 0.5f * 0.85f * XW;
             it.wa = P (juce::jmax (-0.85f * XW, x - half), y, z).p;
             it.wb = P (juce::jmin (0.85f * XW, x + half), y, z).p;
@@ -1359,6 +1455,7 @@ private:
                 g.drawLine (f.p.x - 6.0f, f.p.y, f.p.x + 6.0f, f.p.y, 1.0f);
             }
         }
+        spreadUnheard (16.0f, (float) getWidth() - 16.0f);
         drawItems (g, playing, false, getLocalBounds().toFloat().reduced (4.0f).withTrimmedTop (44.0f));
     }
 
@@ -1386,7 +1483,8 @@ private:
             auto& t = *it.t;
             const bool hover = t.id == m.hover || t.group == m.hover;
             const bool sel = m.isSelected (t);
-            const bool live = ! playing || t.levelDb > -60.0f;
+            // a solid orb once it has been heard; before that (or silent while playing) just a ring where it is
+            const bool live = t.analysed && (! playing || t.levelDb > -60.0f);
             float size = it.size;
             if (twoD && it.wb.x - it.wa.x > 6.0f)
             {
@@ -1422,6 +1520,17 @@ private:
                 const float scale = size / (float) d;
                 const float side = (float) (d + 12) * scale;
                 drawImageCentred (g, img, it.c, side, it.haze);
+            }
+            else if (! t.analysed)
+            {
+                // not heard yet (it hasn't played since the project opened): a dashed ring, its height unknown
+                size = 15.0f;
+                juce::Path ring, dashed;
+                ring.addEllipse (juce::Rectangle<float> (size, size).withCentre (it.c));
+                const float dash[] = { 2.5f, 2.5f };
+                juce::PathStrokeType (1.6f).createDashedStroke (dashed, ring, dash, 2);
+                g.setColour (t.colour.withAlpha (0.75f * it.haze));
+                g.fillPath (dashed);
             }
             else
             {
@@ -1485,7 +1594,8 @@ private:
             if (crowded)
                 spot = tries[0].getX() + w < labelArea.getRight() ? tries[0] : tries[1];       // no free spot: still named, over the others
             placed.push_back (spot);
-            const auto colour = strong ? Theme::white : (fights.count (&t) ? orangeText : juce::Colour (0xffb4b7bc));
+            auto colour = strong ? Theme::white : (fights.count (&t) ? orangeText : juce::Colour (0xffb4b7bc));
+            if (t.muted && ! strong) colour = colour.withMultipliedAlpha (0.45f);
             labels.push_back ({ spot, t.name, crowded ? colour.withMultipliedAlpha (0.7f) : colour, strong });
         }
         for (auto& l : labels)
@@ -1529,7 +1639,7 @@ public:
             name = t->name;
             colour = t->colour;
             if (auto* f = m.groupOf (t->group); f != nullptr && f->folder) path = f->name;
-            stats.push_back ({ "Level", m.playing() ? dbText (t->levelDb) : juce::String (juce::CharPointer_UTF8 ("\xe2\x80\x94")) });
+            stats.push_back ({ "Level", t->muted ? juce::String ("Muted") : m.playing() ? dbText (t->levelDb) : juce::String (juce::CharPointer_UTF8 ("\xe2\x80\x94")) });
             stats.push_back ({ "Pan", Fmt::pan (t->pan) });
             stats.push_back ({ "Vol", dbText (t->faderDb) });
             stats.push_back ({ "Reverb", juce::String (juce::roundToInt (t->wet * 100.0f)) + "%" });
@@ -1695,7 +1805,18 @@ void Content::editChanged()
 void Content::valueTreePropertyChanged (juce::ValueTree& t, const juce::Identifier& id)
 {
     // a track renamed, coloured, put in or out of a folder: the list follows (the meters and pans are read anyway)
-    if (t.hasType (te::IDs::TRACK) && (id == te::IDs::name || id == te::IDs::colour || id.toString().startsWith ("obs") || id.toString().startsWith ("mydaw")))
+    if (! t.hasType (te::IDs::TRACK)) return;
+    // a folder folded or unfolded in the project: the same here
+    if (id.toString() == "obsFolded")
+    {
+        const auto fid = te::EditItemID::fromID (t);
+        if ((bool) t.getProperty (id, false)) state.open.erase (fid);
+        else                                  state.open.insert (fid);
+        layoutTree();
+        return;
+    }
+    if (id == te::IDs::name || id == te::IDs::colour || id == te::IDs::mute || id == te::IDs::solo
+        || id.toString().startsWith ("obs") || id.toString().startsWith ("mydaw"))
         triggerAsyncUpdate();
 }
 
@@ -2138,6 +2259,239 @@ int runTest (te::Engine& engine, juce::PropertiesFile& props)
         check (map.items.size() == 2, "S on Drums draws only the Kick and the Hi-Hat (" + juce::String ((int) map.items.size()) + ")");
         state.solo.clear();
         content.releaseEdit();
+    }
+    // ---- a song like a real one (drums, bass, guitars, an instrument, an FX track): the map lists exactly what the
+    //      track list has, in the same order, colours, folders and numbers, through every kind of edit
+    {
+        Session s (engine, props);
+        s.newProject();
+        juce::Random noise (11);
+        auto add = [&] (TrackKind kind, const juce::String& name, float hz, float level, float pan, bool stereo) -> te::AudioTrack*
+        {
+            auto* t = s.addTrack (kind, -1, name);
+            if (t == nullptr || hz <= 0.0f) return t;
+            if (stereo) s.setStereo (*t, true, false);
+            auto file = writeWav (tmp.getChildFile (name + ".wav"), 3.0, [&noise, hz, level, stereo] (int i)
+            {
+                const float v = level * (0.7f * sine (hz, i) + 0.2f * sine (hz * 2.0f, i) + 0.1f * sine (hz * 3.0f, i));
+                if (! stereo) return std::make_pair (v, v);
+                return std::make_pair (v + level * 0.6f * (noise.nextFloat() - 0.5f), v + level * 0.6f * (noise.nextFloat() - 0.5f));
+            });
+            s.importFile (file, *t, {});
+            if (auto* vp = t->getVolumePlugin()) vp->setPan (pan);
+            return t;
+        };
+        auto* kick  = add (TrackKind::audio, "Kick", 55.0f, 0.6f, 0.0f, false);
+        auto* snare = add (TrackKind::audio, "Snare", 190.0f, 0.4f, 0.05f, false);
+        auto* toms  = add (TrackKind::audio, "Toms", 110.0f, 0.3f, 0.3f, false);
+        auto* ohs   = add (TrackKind::audio, "Overheads", 5000.0f, 0.1f, 0.0f, true);
+        auto* bass  = add (TrackKind::audio, "Bass DI", 82.0f, 0.5f, 0.0f, false);
+        auto* rl    = add (TrackKind::audio, "Rhythm L", 700.0f, 0.3f, -1.0f, false);
+        auto* rr    = add (TrackKind::audio, "Rhythm R", 700.0f, 0.3f, 1.0f, false);
+        auto* lead  = add (TrackKind::audio, "Lead", 1800.0f, 0.3f, 0.0f, false);
+        auto* hl    = add (TrackKind::audio, "Harmony L", 2400.0f, 0.2f, -0.45f, false);
+        auto* hr    = add (TrackKind::audio, "Harmony R", 2400.0f, 0.2f, 0.45f, false);
+        auto* str   = add (TrackKind::instrument, "strings 1", 0.0f, 0.0f, 0.0f, false);
+        auto* rev   = add (TrackKind::fx, "Reverb", 0.0f, 0.0f, 0.0f, false);
+        const bool made = kick && snare && toms && ohs && bass && rl && rr && lead && hl && hr && str && rev;
+        check (made, "a song: 10 audio tracks, an instrument track and an FX track");
+        if (! made) return fails;
+        auto* drums = s.newFolderWith ({ kick, snare, toms, ohs });
+        auto* gtrs  = s.newFolderWith ({ rl, rr, lead, hl, hr });
+        check (drums != nullptr && gtrs != nullptr, "in folders Drums and Guitars (each with the colour the DAW gave it)");
+        if (drums == nullptr || gtrs == nullptr) return fails;
+        s.renameTrack (*drums, "Drums");
+        s.renameTrack (*gtrs, "Guitars");
+        bass->setColour (Theme::trackColours[6]);
+        lead->setColour (Theme::trackColours[1]);
+        hr->setColour (Theme::trackColours[4]);
+
+        ViewState view (s);
+        State state;
+        MixProbe::Listen listen;
+        auto content = std::make_unique<Content> (view, state);
+        content->setSize (1280, 760);
+
+        auto settle = [] { for (int i = 0; i < 5; ++i) juce::MessageManager::getInstance()->runDispatchLoopUntil (20); };
+        auto silenced = [] (te::AudioTrack& t) { return t.isMuted (true) || ! t.shouldBePlayed(); };
+        struct Row { bool folder = false; juce::String name; juce::uint32 colour = 0; te::EditItemID in; int number = 0; bool muted = false; };
+        auto describe = [] (const Row& r)
+        {
+            return juce::String (r.number) + " " + (r.folder ? "[" + r.name + "]" : r.name) + " #" + juce::String::toHexString ((int) r.colour) + (r.muted ? " (muted)" : "");
+        };
+        // the track list, as it shows them: each row, its number, its colour (its own, else its folder's, else grey)
+        auto fromDaw = [&]
+        {
+            std::vector<Row> out;
+            int n = 0;
+            for (auto* t : s.tracks())
+            {
+                ++n;
+                Row r;
+                r.name = t->getName();
+                r.number = n;
+                if (Session::isFolder (*t))
+                {
+                    r.folder = true;
+                    r.colour = (Theme::hasColour (*t) ? t->getColour() : juce::Colour (0xff8a8e94)).getARGB();
+                }
+                else
+                {
+                    auto* f = s.folderOf (*t);
+                    r.colour = (Theme::hasColour (*t) ? t->getColour() : f != nullptr && Theme::hasColour (*f) ? f->getColour() : juce::Colour (0xff8a8e94)).getARGB();
+                    r.in = f != nullptr ? f->itemID : te::EditItemID();
+                    r.muted = silenced (*t);
+                }
+                out.push_back (r);
+            }
+            return out;
+        };
+        // the map's list, row by row
+        auto fromMap = [&]
+        {
+            std::vector<Row> out;
+            for (auto& g : content->getModel().groups)
+            {
+                if (g->folder)
+                {
+                    Row r;
+                    r.folder = true; r.name = g->name; r.colour = g->colour.getARGB(); r.number = g->number;
+                    out.push_back (r);
+                }
+                for (auto* t : g->tracks)
+                {
+                    Row r;
+                    r.name = t->name; r.colour = t->colour.getARGB(); r.number = t->number; r.muted = t->muted;
+                    r.in = g->folder ? g->id : te::EditItemID();
+                    out.push_back (r);
+                }
+            }
+            return out;
+        };
+        auto same = [&] (const juce::String& what)
+        {
+            settle();
+            const auto a = fromDaw(), b = fromMap();
+            juce::String diff;
+            for (size_t i = 0; i < std::max (a.size(), b.size()) && diff.isEmpty(); ++i)
+            {
+                if (i >= a.size())      diff = "extra on the map: " + describe (b[i]);
+                else if (i >= b.size()) diff = "missing from the map: " + describe (a[i]);
+                else if (a[i].folder != b[i].folder || a[i].name != b[i].name || a[i].colour != b[i].colour
+                         || a[i].in != b[i].in || a[i].number != b[i].number || a[i].muted != b[i].muted)
+                    diff = "track list has " + describe (a[i]) + ", map has " + describe (b[i]);
+            }
+            check (diff.isEmpty(), what + (diff.isEmpty() ? juce::String() : " -- " + diff));
+        };
+        auto& m = content->getModel();
+        auto colourOn = [&] (te::AudioTrack* t) { auto* x = m.trackOf (t->itemID); return x != nullptr ? x->colour : juce::Colour(); };
+
+        same ("the map lists the song exactly as the track list does (14 rows: 2 folders, 12 tracks)");
+        check (m.tracks.size() == 12, "an orb for each of the 12 tracks, the instrument and FX tracks too (" + juce::String ((int) m.tracks.size()) + ")");
+        for (auto& r : fromMap()) say ("    " + describe (r));
+        check (colourOn (kick) == drums->getColour() && drums->getColour().getAlpha() == 255, "Kick (no colour of its own) is in the Drums folder's colour");
+        check (colourOn (lead) == Theme::trackColours[1], "Lead keeps its own colour inside Guitars");
+
+        s.renameTrack (*lead, "Lead (Synyster)");
+        same ("a track renamed");
+        snare->setColour (Theme::trackColours[3]);
+        same ("a track given a colour");
+        hr->setColour (juce::Colour());
+        same ("a track's colour taken off");
+        check (colourOn (hr) == gtrs->getColour(), "  and it takes its folder's colour");
+        gtrs->setColour (Theme::trackColours[8]);
+        same ("a folder recoloured");
+        check (colourOn (rl) == Theme::trackColours[8] && colourOn (lead) == Theme::trackColours[1], "  its tracks without a colour follow it, Lead keeps its own");
+        s.putInFolder (*bass, *drums);
+        same ("Bass DI put in the Drums folder");
+        check (m.trackOf (bass->itemID) != nullptr && m.trackOf (bass->itemID)->group == drums->itemID, "  and on the map it's in Drums");
+        s.takeOutOfFolder (*bass);
+        same ("and taken out again");
+        auto* vox = s.addTrack (TrackKind::audio, -1, "Vocal");
+        same ("a new track added");
+        auto* voxFolder = vox != nullptr ? s.newFolderWith ({ vox }) : nullptr;
+        if (voxFolder != nullptr) s.renameTrack (*voxFolder, "Vocals");
+        same ("a new folder made");
+        if (voxFolder != nullptr) s.moveTrack (*voxFolder, nullptr, false);
+        same ("a folder moved to the top, its track with it");
+        s.moveTrack (*str, nullptr, false);
+        same ("a track moved to the top");
+        s.deleteTrack (*toms);
+        same ("a track deleted");
+        s.setFolded (*drums, true);
+        settle();
+        check (state.open.count (drums->itemID) == 0, "folding Drums in the project closes it in the map's list");
+        s.setFolded (*drums, false);
+        settle();
+        check (state.open.count (drums->itemID) > 0, "unfolding it opens it again");
+        kick->setMute (true);
+        same ("Kick muted");
+        check (m.trackOf (kick->itemID) != nullptr && m.trackOf (kick->itemID)->muted, "  and the map shows it muted");
+        kick->setMute (false);
+        gtrs->setMute (true);
+        same ("the Guitars folder muted");
+        check (m.trackOf (rl->itemID) != nullptr && m.trackOf (rl->itemID)->muted, "  its tracks show muted");
+        gtrs->setMute (false);
+        bass->setSolo (true);
+        same ("Bass DI soloed");
+        bass->setSolo (false);
+        same ("and unsoloed");
+        s.renameTrack (*rr, "Rhythm R (double)");
+        same ("another rename");
+        s.undo();
+        same ("undone");
+        check (rr->getName() == "Rhythm R", "  (the undo put the old name back)");
+
+        // played: every track with sound is measured; the ones without (strings, the FX track) are rings, not orbs
+        Session::ExportOptions eo;
+        eo.file = tmp.getChildFile ("song.wav");
+        eo.tailSeconds = 0.0;
+        check (! s.exportAudio (eo).isEmpty(), "the song renders");
+        m.live (0.033f);
+        m.analyse (100);
+        m.refreshFacts();
+        for (auto& t : m.tracks)
+            if (t->probeDb > -99.0f)
+            {
+                t->levelDb = juce::jmin (0.0f, t->probeDb + 3.0f + t->faderDb);
+                t->heard = true;
+                t->loudPre = t->levelDb - t->faderDb;
+                t->loud = t->levelDb;
+            }
+        m.place (0.0f, true);
+        int measured = 0;
+        for (auto& t : m.tracks) measured += t->analysed ? 1 : 0;
+        check (measured == 9, "the 9 tracks with sound (Toms was deleted) are measured (" + juce::String (measured) + "), strings 1 and Reverb aren't yet");
+        auto* rlT = m.trackOf (rl->itemID);
+        auto* rrT = m.trackOf (rr->itemID);
+        check (rlT != nullptr && rrT != nullptr && rlT->x < -0.9f && rrT->x > 0.9f, "the rhythm guitars hard left and right");
+
+        m.findClashes();
+        bool kickBass = false;
+        for (auto& c : m.clashes)
+            if ((c.a->id == kick->itemID && c.b->id == bass->itemID) || (c.a->id == bass->itemID && c.b->id == kick->itemID)) kickBass = true;
+        check (kickBass, "Kick and Bass DI fight (both low, in the middle)");
+
+        content->frozen = true;
+        m.forcePlaying = true;
+        for (auto& g : m.groups) if (g->folder) state.open.insert (g->id);
+        content->layoutTree();
+        view.selectTrack (lead);
+        savePicture (*content, "song");
+        m.forcePlaying = false;
+        view.selectTrack (nullptr);
+        savePicture (*content, "song-stopped");
+
+        // closing the map and opening it again: it still knows where everything sits
+        content.reset();
+        content = std::make_unique<Content> (view, state);
+        content->setSize (1280, 760);
+        auto& m2 = content->getModel();
+        auto* kick2 = m2.trackOf (kick->itemID);
+        check (kick2 != nullptr && kick2->analysed && std::pow (2.0f, kick2->fc) < 150.0f,
+               "a map opened again remembers what it heard (the Kick still sits low)");
+        same ("and still lists the song exactly as the track list does");
+        content->releaseEdit();
     }
     props.setValue ("lastProject", keepLast);
     tmp.deleteRecursively();

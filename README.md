@@ -41,7 +41,8 @@ Download **ObsidianDAW-windows.zip** from the newest release on this repository'
 
 A map of where every track sits in the mix. Open it with the **Mix Map** button on the Stereo Out strip in the mixer, or **Ctrl+Shift+M** (again to close it). It opens in its own window (resize it, move it to another screen; the pin keeps it on top).
 
-- **Every track is its own orb**, named, in its own colour (a track without one takes its folder's colour). The list on the left is your track list, in the same order and with the same folders.
+- **Every track is its own orb**, named, in its own colour (a track without one takes its folder's colour). The list on the left is your track list: the same order, numbers, folders and colours, and it follows every change (renaming, colouring, moving a track into or out of a folder, adding, deleting, undo). Folding a folder in the track list folds it here too. Muted tracks are faded with an **M**.
+- A track that hasn't played yet is a dashed ring on the middle line (where it sits up / down is only known once it plays). Closing the map keeps what it heard.
 - **2D** (the main view): left / right is where it sounds (its pan, moved by its sound if that is lopsided), up / down is its frequency (where most of its sound is, from sub to air). Across the top, how the whole mix fills left to right; on the right, how full each octave is (an orange dot where too many tracks pile up).
 - **3D:** the same, plus front / back: more reverb or delay (on the track or through its sends) and quieter tracks sit further back. **Angled** or **Top**; drag to turn it, mouse wheel to zoom, double-click to straighten it.
 - **Size:** the louder a track, the bigger its orb. Moving a fader resizes it straight away, and while playing it pumps with the sound, rings on each hit and turns hollow when the track goes quiet.

@@ -54,7 +54,9 @@ namespace MixMap
         juce::uint64 seen = 0;
         te::EditItemID id, group;                 // group: its folder, or itself when it's in none
         juce::String name;
-        juce::Colour colour;
+        juce::Colour colour;                      // its own, else its folder's, else grey (as the track list shows it)
+        int number = 0;                           // its number in the track list (folders count, as there)
+        bool muted = false;                       // muted in the project (itself, its folder, or another track's solo)
         float pan = 0.0f, faderDb = 0.0f, wet = 0.0f;   // from the project
 
         // live
@@ -84,6 +86,7 @@ namespace MixMap
         te::EditItemID id;
         juce::String name;
         juce::Colour colour;
+        int number = 0;                           // a folder's number in the track list
         bool folder = false;
         std::vector<Track*> tracks;
     };
@@ -94,6 +97,16 @@ namespace MixMap
     struct State
     {
         std::set<te::EditItemID> open, hidden, solo;          // open: folders opened in the list
+        std::set<te::EditItemID> seenFolders;                 // folders the list has met (a new one opens as the project has it)
+        struct Heard                                          // what the map measured of a track: kept while the project is open,
+        {                                                     // so closing and reopening the map doesn't forget it
+            float fast[numBands] {}, slow[numBands] {};
+            float width = 0.0f, balance = 0.0f, loudPre = -100.0f;
+            int frames = 0;
+            bool analysed = false, heard = false;
+            juce::String name;                                // (a new track that happens to get a gone one's id isn't it)
+        };
+        std::map<te::EditItemID, Heard> heard;
         bool threeD = false, top = false;
     };
 
@@ -139,9 +152,14 @@ namespace MixMap
         double lastFrame = 0.0, lastFacts = 0.0;
         bool idle = false;
         void valueTreePropertyChanged (juce::ValueTree&, const juce::Identifier&) override;
-        void valueTreeChildAdded (juce::ValueTree&, juce::ValueTree&) override        { triggerAsyncUpdate(); }
-        void valueTreeChildRemoved (juce::ValueTree&, juce::ValueTree&, int) override  { triggerAsyncUpdate(); }
-        void valueTreeChildOrderChanged (juce::ValueTree&, int, int) override          { triggerAsyncUpdate(); }
+        // a track (or a plugin) added, removed or moved: the list follows; notes, clips and automation don't matter here
+        static bool matters (const juce::ValueTree& parent, const juce::ValueTree& child)
+        {
+            return parent.hasType (te::IDs::EDIT) || child.hasType (te::IDs::TRACK) || child.hasType (te::IDs::PLUGIN);
+        }
+        void valueTreeChildAdded (juce::ValueTree& p, juce::ValueTree& c) override         { if (matters (p, c)) triggerAsyncUpdate(); }
+        void valueTreeChildRemoved (juce::ValueTree& p, juce::ValueTree& c, int) override  { if (matters (p, c)) triggerAsyncUpdate(); }
+        void valueTreeChildOrderChanged (juce::ValueTree& p, int, int) override            { if (p.hasType (te::IDs::EDIT)) triggerAsyncUpdate(); }
         void handleAsyncUpdate() override;
         void changeListenerCallback (juce::ChangeBroadcaster*) override;              // the selection changed
         void redraw();                                // the list, the map and the line under it
