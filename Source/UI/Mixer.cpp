@@ -362,6 +362,11 @@ void MixerPanel::paint (juce::Graphics& g)
 {
     g.fillAll (Theme::panel);
     paintCbar (g, getWidth());
+    if (master != nullptr)
+    {
+        g.setColour (Theme::edge);             // the line between the tracks and the master
+        g.fillRect (getWidth() - 104 - 16 - 1, cbarH, 1, getHeight() - cbarH);
+    }
     g.setColour (Theme::text);
     g.setFont (Theme::font (12.0f, 600));
     g.drawText ("Mixer", juce::Rectangle<int> (8, 0, 200, cbarH - 1), juce::Justification::centredLeft, false);
@@ -411,7 +416,7 @@ void MixerPanel::rebuild()
     if (master == nullptr)
     {
         master = std::make_unique<MixerStrip> (view, nullptr);
-        content.addAndMakeVisible (*master);
+        addAndMakeVisible (*master);            // not in the scrolling part: always at the right edge
     }
     for (auto* s : strips) s->refresh();
     master->refresh();
@@ -420,8 +425,10 @@ void MixerPanel::rebuild()
 
 void MixerPanel::resized()
 {
-    // .mix: strips 104 px wide, 5 px apart, 8 px in from the edges; the master last
-    viewport.setBounds (getLocalBounds().withTrimmedTop (cbarH));
+    // .mix: strips 104 px wide, 5 px apart, 8 px in from the edges; the master locked to the right edge,
+    // the tracks scrolling to the left of it
+    const int masterW = master != nullptr ? 104 + 8 + 8 + 1 : 0;
+    viewport.setBounds (getLocalBounds().withTrimmedTop (cbarH).withTrimmedRight (masterW));
     const int h = juce::jmax (240, viewport.getHeight() - (viewport.isHorizontalScrollBarShown() ? 8 : 0));
     // tracks in folders: a row on top for the folders' names
     bool folders = false;
@@ -429,9 +436,11 @@ void MixerPanel::resized()
     const int top = folders ? 28 : 8;
     int x = 8;
     for (auto* s : strips) { s->setBounds (x, top, 104, h - top - 8); x += 104 + 5; }
-    if (master != nullptr) { master->setBounds (x, top, 104, h - top - 8); x += 104; }
-    content.setSize (juce::jmax (x + 8, viewport.getWidth()), h);
+    content.setSize (juce::jmax (x + 3, viewport.getWidth()), h);
     content.repaint();
+    if (master != nullptr)
+        master->setBounds (getWidth() - 8 - 104, cbarH + top, 104, h - top - 8);
+    repaint();
 }
 
 void MixerPanel::paintFolders (juce::Graphics& g)
