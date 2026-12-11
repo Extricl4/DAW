@@ -41,11 +41,11 @@ Download **ObsidianDAW-windows.zip** from the newest release on this repository'
 
 Obsidian's own effects, in the browser with the other plugins (their square is the gem's colour) and in their usual groups. They load instantly, never need scanning, and their settings, automation and windows work like any plugin's.
 
-- **EQ:** 9 bands you drag on the curve (low / high cut at 12, 24 or 48 dB, shelves, bells, notch), with a 3D analyzer behind it.
+- **EQ:** 9 bands you drag on the curve (mouse wheel: Q), shaped like analog filters right up to the top of the range (low / high cut at 12, 24 or 48 dB, shelves, bells, notch), with a spectrum behind it.
 - **Compressor:** threshold, ratio, attack, release, makeup or auto gain; knee, mix and a side-chain low cut under More.
 - **Limiter:** look-ahead (1.5 ms), true peak, so nothing passes the ceiling.
 - **Gate:** threshold, range, attack, hold, release; it closes 4 dB below where it opens, so it doesn't chatter.
-- **Reverb:** Room, Hall and Plate; size, decay, pre-delay, damping, mix; depth, rate, diffusion, early reflections, width, low and high cut and Freeze under More.
+- **Reverb:** Room, Hall and Plate (shown as a room from above that fills with sound as you play); size, decay, pre-delay, damping, mix; depth, rate, diffusion, early reflections, width, low and high cut and Freeze under More.
 - **Delay:** time or note length (Sync), feedback, tone, ping-pong; low cut, width, wobble and duck under More.
 - **Chorus, Flanger, Phaser, Tremolo**, **Saturation** (Tape, Tube, Clip; 4x oversampled), **Filter** (LP, HP, BP, Notch with an LFO), **Utility** (gain, pan, width, mono, swap, phase) and a **Tuner** (chromatic, guitar, bass, with a strobe).
 
