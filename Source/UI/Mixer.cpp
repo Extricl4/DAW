@@ -118,7 +118,12 @@ void MixerStrip::refresh()
     pan.setTag (Fmt::pan (pan.slider.getValue()));
     pan.slider.setTooltip ("Pan " + Fmt::pan (pan.slider.getValue()));
     twoMeters = true;
-    shownName = track != nullptr ? track->getName() : juce::String ("Master");
+    shownName = track != nullptr ? track->getName() : juce::String ("Stereo Out");
+    if (track == nullptr)
+    {
+        pan.setVisible (false);               // the master: a small strip with just its fader and its two meters
+        twoMeters = true;
+    }
     if (track != nullptr)
     {
         const auto kind = Session::kindOf (*track);
@@ -365,7 +370,7 @@ void MixerPanel::paint (juce::Graphics& g)
     if (master != nullptr)
     {
         g.setColour (Theme::edge);             // the line between the tracks and the master
-        g.fillRect (104 + 16, cbarH, 1, getHeight() - cbarH);
+        g.fillRect (getWidth() - masterStripW - 16 - 1, cbarH, 1, getHeight() - cbarH);
     }
     g.setColour (Theme::text);
     g.setFont (Theme::font (12.0f, 600));
@@ -416,7 +421,7 @@ void MixerPanel::rebuild()
     if (master == nullptr)
     {
         master = std::make_unique<MixerStrip> (view, nullptr);
-        addAndMakeVisible (*master);            // not in the scrolling part: always at the left edge
+        addAndMakeVisible (*master);            // not in the scrolling part: always at the right edge
     }
     for (auto* s : strips) s->refresh();
     master->refresh();
@@ -425,10 +430,10 @@ void MixerPanel::rebuild()
 
 void MixerPanel::resized()
 {
-    // .mix: strips 104 px wide, 5 px apart, 8 px in from the edges; the master locked to the left edge,
-    // the tracks scrolling to the right of it
-    const int masterW = master != nullptr ? 104 + 8 + 8 + 1 : 0;
-    viewport.setBounds (getLocalBounds().withTrimmedTop (cbarH).withTrimmedLeft (masterW));
+    // .mix: strips 104 px wide, 5 px apart, 8 px in from the edges; the master (Stereo Out, a narrow strip)
+    // locked to the right edge, the tracks scrolling to the left of it
+    const int masterW = master != nullptr ? masterStripW + 8 + 8 + 1 : 0;
+    viewport.setBounds (getLocalBounds().withTrimmedTop (cbarH).withTrimmedRight (masterW));
     const int h = juce::jmax (240, viewport.getHeight() - (viewport.isHorizontalScrollBarShown() ? 8 : 0));
     // tracks in folders: a row on top for the folders' names
     bool folders = false;
@@ -439,7 +444,7 @@ void MixerPanel::resized()
     content.setSize (juce::jmax (x + 3, viewport.getWidth()), h);
     content.repaint();
     if (master != nullptr)
-        master->setBounds (8, cbarH + top, 104, h - top - 8);
+        master->setBounds (getWidth() - 8 - masterStripW, cbarH + top, masterStripW, h - top - 8);
     repaint();
 }
 

@@ -631,6 +631,16 @@ void TrackHeaders::trackDrag (TrackHeader& h, juce::Point<int> screenPos)
 {
     // the visible rows (folded-away tracks have none); the line goes between two of them
     const auto local = getLocalPoint (nullptr, screenPos);
+    // a picture of the row, held under the mouse while it's dragged
+    if (dragging != h.track->itemID || ! dragImage.isValid())
+    {
+        dragging = h.track->itemID;
+        const int rowH = juce::jmin (h.getHeight(), view.heightOf (*h.track));
+        dragImage = h.createComponentSnapshot (h.getLocalBounds().withHeight (juce::jmax (1, rowH)), false);
+        dragFrom = h.getBounds().withHeight (rowH);
+        grabOffset = local.y - h.getY();
+    }
+    dragY = juce::jlimit (capH - dragFrom.getHeight() / 2, getHeight() - dragFrom.getHeight() / 2, local.y - grabOffset);
     juce::Array<TrackHeader*> rows;
     for (auto* x : headers) if (x->isVisible() || view.rowHeight (*x->track) > 0) rows.add (x);
     juce::Array<te::AudioTrack*> moving { h.track.get() };
@@ -664,6 +674,8 @@ void TrackHeaders::trackDrop (TrackHeader& h)
 {
     const bool go = dropLine >= 0;
     dropLine = -1;
+    dragImage = {};
+    dragging = {};
     repaint();
     if (! go) return;
     auto* t = h.track.get();
@@ -792,7 +804,21 @@ void TrackHeaders::paintOverChildren (juce::Graphics& g)
     g.fillRect (0, 0, getWidth(), capH);
     g.setColour (rulerLine);
     g.fillRect (0, capH - 1, getWidth(), 1);
-    // where a dragged track would go: a bright line (indented: into the folder above it)
+    // a track being dragged: its row dimmed where it was, its picture under the mouse, and a bright line where
+    // it would go (indented: into the folder above it)
+    if (dragImage.isValid())
+    {
+        g.setColour (juce::Colours::black.withAlpha (0.45f));
+        g.fillRect (dragFrom);
+        auto r = juce::Rectangle<int> (0, dragY, dragFrom.getWidth(), dragFrom.getHeight());
+        g.setColour (juce::Colours::black.withAlpha (0.35f));
+        g.fillRect (r.translated (0, 4));                                   // a shadow under it
+        g.setOpacity (0.92f);
+        g.drawImageAt (dragImage, r.getX(), r.getY());
+        g.setOpacity (1.0f);
+        g.setColour (Theme::white.withAlpha (0.8f));
+        g.drawRect (r, 1);
+    }
     if (dropLine >= 0)
     {
         g.setColour (Theme::white);

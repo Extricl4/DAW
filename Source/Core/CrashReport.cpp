@@ -217,7 +217,9 @@ namespace
         {
             do
             {
-                if (te.th32OwnerProcessID != pid || te.th32ThreadID == me || seen.size() >= 96) continue;
+                // only the main thread is paused and looked at: pausing every thread (a plugin's copy protection's
+                // included) is more than a report is worth
+                if (te.th32OwnerProcessID != pid || te.th32ThreadID == me || te.th32ThreadID != mainThreadId) continue;
                 HANDLE h = OpenThread (THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID);
                 if (h == nullptr) continue;
                 Seen s;
@@ -393,7 +395,7 @@ namespace
                     text << "The app stopped responding: its main thread has been stuck for " << (int) (stuck / 1000) << " seconds.\n"
                          << doingLine();
                    #if JUCE_WINDOWS
-                    text << "\nWhere each thread is (newest first):\n" << allThreads() << loadedModules();
+                    text << "\nWhere it is (newest first):\n" << allThreads() << loadedModules();
                    #endif
                     report = write ("Freeze", text);
                 }
@@ -404,12 +406,7 @@ namespace
                     if (report.existsAsFile()) report.appendText (line);
                     if (newest.existsAsFile()) newest.appendText (line);
                 }
-                // a plugin can put its own crash handler in place of the app's: put the app's back now and then
-                if (now - lastReinstall > 5000)
-                {
-                    lastReinstall = now;
-                    reinstall();
-                }
+                juce::ignoreUnused (lastReinstall);   // (the app's crash handler is put back after each plugin loads instead)
             }
         }
         const juce::uint32 limitMs;

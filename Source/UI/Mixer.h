@@ -69,6 +69,7 @@ private:
     void paintFolders (juce::Graphics&);           // over the strips of a folder's tracks: the folder's name in its colour
     juce::OwnedArray<MixerStrip> strips;
     std::unique_ptr<MixerStrip> master;
+    static constexpr int masterStripW = 80;        // the master (Stereo Out): narrower than a track's strip
     juce::ValueTree watched;
     te::TransportControl* transport = nullptr;
     void rebuild();

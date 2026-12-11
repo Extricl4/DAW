@@ -92,11 +92,15 @@ public:
     // moving a track: hold it in the middle and drag it up or down (a line shows where it goes)
     void trackDrag (TrackHeader&, juce::Point<int> screenPos);
     void trackDrop (TrackHeader&);
-    void trackDragCancel()                      { dropLine = -1; repaint(); }
+    void trackDragCancel()                      { dropLine = -1; dragImage = {}; dragging = {}; repaint(); }
 
 private:
     friend class UITest;
     int dropLine = -1, dropIndent = 0;          // where the dragged track would go (-1: nowhere)
+    juce::Image dragImage;                      // the track being dragged, following the mouse
+    juce::Rectangle<int> dragFrom;              // where its row is
+    te::EditItemID dragging;
+    int dragY = 0, grabOffset = 0;
     te::EditItemID dropAfter;                   // the row it would go under (none: the top)
     bool dropInto = false;
     ViewState& view;
