@@ -365,7 +365,7 @@ void MixerPanel::paint (juce::Graphics& g)
     if (master != nullptr)
     {
         g.setColour (Theme::edge);             // the line between the tracks and the master
-        g.fillRect (getWidth() - 104 - 16 - 1, cbarH, 1, getHeight() - cbarH);
+        g.fillRect (104 + 16, cbarH, 1, getHeight() - cbarH);
     }
     g.setColour (Theme::text);
     g.setFont (Theme::font (12.0f, 600));
@@ -416,7 +416,7 @@ void MixerPanel::rebuild()
     if (master == nullptr)
     {
         master = std::make_unique<MixerStrip> (view, nullptr);
-        addAndMakeVisible (*master);            // not in the scrolling part: always at the right edge
+        addAndMakeVisible (*master);            // not in the scrolling part: always at the left edge
     }
     for (auto* s : strips) s->refresh();
     master->refresh();
@@ -425,10 +425,10 @@ void MixerPanel::rebuild()
 
 void MixerPanel::resized()
 {
-    // .mix: strips 104 px wide, 5 px apart, 8 px in from the edges; the master locked to the right edge,
-    // the tracks scrolling to the left of it
+    // .mix: strips 104 px wide, 5 px apart, 8 px in from the edges; the master locked to the left edge,
+    // the tracks scrolling to the right of it
     const int masterW = master != nullptr ? 104 + 8 + 8 + 1 : 0;
-    viewport.setBounds (getLocalBounds().withTrimmedTop (cbarH).withTrimmedRight (masterW));
+    viewport.setBounds (getLocalBounds().withTrimmedTop (cbarH).withTrimmedLeft (masterW));
     const int h = juce::jmax (240, viewport.getHeight() - (viewport.isHorizontalScrollBarShown() ? 8 : 0));
     // tracks in folders: a row on top for the folders' names
     bool folders = false;
@@ -439,7 +439,7 @@ void MixerPanel::resized()
     content.setSize (juce::jmax (x + 3, viewport.getWidth()), h);
     content.repaint();
     if (master != nullptr)
-        master->setBounds (getWidth() - 8 - 104, cbarH + top, 104, h - top - 8);
+        master->setBounds (8, cbarH + top, 104, h - top - 8);
     repaint();
 }
 
