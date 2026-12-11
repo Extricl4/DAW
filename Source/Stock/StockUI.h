@@ -132,7 +132,8 @@ public:
 class Editor : public juce::AudioProcessorEditor, private juce::Timer
 {
 public:
-    Editor (Processor&, std::unique_ptr<Stage>, int width, int height, int stageHeight);
+    Editor (Processor&, std::unique_ptr<Stage>, int width, int height, int stageHeight);   // no stage: just the controls
+    static constexpr int compactHeight = 158;
     ~Editor() override;
 
     Processor& proc;

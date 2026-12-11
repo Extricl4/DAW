@@ -25,7 +25,6 @@ struct Onsets
     }
 };
 
-juce::Path circle (juce::Point<float> c, float r) { juce::Path p; p.addEllipse (c.x - r, c.y - r, 2 * r, 2 * r); return p; }
 
 //==============================================================================
 class Reverb final : public Processor
@@ -66,8 +65,9 @@ public:
     juce::AudioProcessorEditor* makeEditor() override;
 };
 
-// a 3D room: it grows with Size and changes shape with the space; ripples spread from the
-// sound each time you play, bounce off the walls and fade with the decay
+// The space from above: its walls grow with Size and change shape with Room / Hall / Plate. Each time you play,
+// the sound spreads from the source as a wave, bounces off the walls (the early reflections, also drawn as faint
+// paths to the listener) and the room fills with a glow that fades with the decay; less Damping keeps it brighter.
 class RoomStage : public Stage
 {
 public:
@@ -75,69 +75,112 @@ public:
     Reverb& rv;
     Onsets on;
     void tick (double dt) override { on.feed (rv.inPeak.take(), dt); }
+
     void paintStage (juce::Graphics& g) override
     {
-        Persp P;      // the default camera
-        P.floor (g);
+        auto bounds = getLocalBounds().toFloat();
         const int mode = rv.getChoice ("mode");
-        const float s = rv.get ("size"), decay = rv.get ("decay"), pre = rv.get ("pre") / 1000.0f, mix = rv.get ("mix"), diff = rv.get ("diff");
-        const bool freeze = rv.getBool ("freeze"), plate = mode == 2;
-        const float hiRatio = juce::jlimit (0.12f, 1.0f, std::pow (rv.get ("damp") / 20000.0f, 0.55f));
-        float w, h, d, z0 = 0.06f, y0 = 0;
-        if (mode == 0) { w = 0.38f + 0.3f * s; h = 0.42f + 0.22f * s; d = 0.4f + 0.3f * s; }
-        else if (mode == 1) { w = 0.55f + 0.4f * s; h = 0.62f + 0.3f * s; d = 0.6f + 0.34f * s; }
-        else { w = 0.5f + 0.35f * s; h = 0.6f + 0.2f * s; d = 0.035f; z0 = 0.42f; y0 = 0.12f; }
-        const float z1 = z0 + d;
-        juce::Point<float> fr[4] = { P (-w, y0, z0), P (w, y0, z0), P (w, y0 + h, z0), P (-w, y0 + h, z0) };
-        juce::Point<float> bk[4] = { P (-w, y0, z1), P (w, y0, z1), P (w, y0 + h, z1), P (-w, y0 + h, z1) };
-        auto quad = [] (juce::Point<float>* q) { juce::Path p; p.startNewSubPath (q[0]); for (int i = 1; i < 4; ++i) p.lineTo (q[i]); p.closeSubPath(); return p; };
-        juce::Path faces = quad (bk);
-        faces.startNewSubPath (fr[0]); faces.lineTo (fr[1]); faces.lineTo (bk[1]); faces.lineTo (bk[0]); faces.closeSubPath();
-        g.setColour (juce::Colours::white.withAlpha (0.025f)); g.fillPath (faces);
-        juce::Path back = quad (bk);
-        for (int i = 0; i < 4; ++i) { back.startNewSubPath (fr[i]); back.lineTo (bk[i]); }
-        g.setColour (C::line2); g.strokePath (back, juce::PathStrokeType (1.2f));
-        // ripples
-        const float sp[3] = { plate ? 0.0f : -w * 0.45f, plate ? y0 + h * 0.5f : 0.0f, plate ? z0 : z0 + d * 0.35f };
-        auto ring = [&] (float r)
+        const bool plate = mode == 2, freeze = rv.getBool ("freeze");
+        const float size = rv.get ("size"), decay = rv.get ("decay"), pre = rv.get ("pre") * 0.001f;
+        const float damp = rv.get ("damp"), early = rv.get ("early");
+        const float bright = (float) obs::dsp::Reverb::hfRatioFor (damp, mode);
+        // the walls
+        const float cx = bounds.getCentreX(), cy = bounds.getCentreY() + 14.0f;
+        float W = mode == 0 ? 190 + 190 * size : mode == 1 ? 300 + 240 * size : 250 + 220 * size;
+        float H = W / (mode == 0 ? 1.45f : mode == 1 ? 2.7f : 3.4f);
+        H = juce::jmin (H, bounds.getHeight() - 60.0f);
+        const juce::Rectangle<float> room (cx - W * 0.5f, cy - H * 0.5f, W, H);
+        const juce::Point<float> src (room.getX() + W * 0.27f, cy - H * 0.08f), ear (room.getRight() - W * 0.25f, cy + H * 0.14f);
+
+        // faint floor grid around the room
+        g.setColour (C::grid);
+        for (float x = std::fmod (cx, 32.0f); x < bounds.getWidth(); x += 32.0f) g.drawVerticalLine ((int) x, 0, bounds.getHeight());
+        for (float y = std::fmod (cy, 32.0f); y < bounds.getHeight(); y += 32.0f) g.drawHorizontalLine ((int) y, 0, bounds.getWidth());
+
+        g.setColour (C::stage); g.fillRoundedRectangle (room.expanded (8.0f), 6.0f);
+        g.setColour (plate ? juce::Colour (0xff23262a) : C::field); g.fillRoundedRectangle (room, plate ? 4.0f : 3.0f);
+
+        // the room filling with sound after each note, fading with the decay
+        float level = 0;
+        if (! on.hits.empty())
         {
-            juce::Path p;
-            for (int i = 0; i <= 44; ++i)
+            const float t = (float) (on.now - on.hits.back()) - pre;
+            if (t > 0) level = freeze ? 1.0f : std::exp (-6.9f * t / juce::jmax (0.2f, decay));
+        }
+        if (level > 0.002f)
+        {
+            juce::Graphics::ScopedSaveState ss (g);
+            g.reduceClipRegion (room.toNearestInt());
+            g.setGradientFill (juce::ColourGradient (C::blue.withAlpha (0.20f * level * (0.4f + 0.6f * bright)), src.x, src.y,
+                                                     C::blue.withAlpha (0.05f * level), room.getRight(), room.getBottom(), true));
+            g.fillRect (room);
+        }
+
+        // early reflections: source -> wall -> listener
+        const juce::Point<float> images[4] = { { 2 * room.getX() - src.x, src.y }, { 2 * room.getRight() - src.x, src.y },
+                                               { src.x, 2 * room.getY() - src.y }, { src.x, 2 * room.getBottom() - src.y } };
+        if (! plate && early > 0.001f)
+        {
+            juce::Path rays;
+            for (auto& im : images)
             {
-                const float th = (float) i / 44.0f * juce::MathConstants<float>::twoPi;
-                juce::Point<float> q = plate
-                    ? P (juce::jlimit (-w, w, sp[0] + r * std::cos (th)), juce::jlimit (y0, y0 + h, sp[1] + r * 0.9f * std::sin (th)), z0)
-                    : P (juce::jlimit (-w, w, sp[0] + r * std::cos (th)), 0, juce::jlimit (z0, z1, sp[2] + r * 0.75f * std::sin (th)));
-                if (i == 0) p.startNewSubPath (q); else p.lineTo (q);
+                const juce::Line<float> l (im, ear);
+                juce::Point<float> hit;
+                for (auto wall : { juce::Line<float> (room.getTopLeft(), room.getTopRight()), juce::Line<float> (room.getBottomLeft(), room.getBottomRight()),
+                                   juce::Line<float> (room.getTopLeft(), room.getBottomLeft()), juce::Line<float> (room.getTopRight(), room.getBottomRight()) })
+                    if (l.intersects (wall, hit)) { rays.startNewSubPath (src); rays.lineTo (hit); rays.lineTo (ear); break; }
             }
-            return p;
-        };
-        const float gap = 0.045f + 0.09f * s + (1 - diff) * 0.05f, speed = 0.6f + w * 1.4f, wet = std::sin (mix * juce::MathConstants<float>::halfPi);
-        juce::Path hi, mid, dim;
-        for (auto t0 : on.hits)
-            for (int k = 0; k < 14; ++k)
+            const float dash[] = { 2.0f, 4.0f };
+            juce::Path d;
+            juce::PathStrokeType (1.0f).createDashedStroke (d, rays, dash, 2);
+            g.setColour (C::mute.withAlpha (0.25f + 0.5f * early)); g.fillPath (d);
+        }
+
+        // the waves: from the source, and from its mirror images (what the walls send back)
+        {
+            juce::Graphics::ScopedSaveState ss (g);
+            g.reduceClipRegion (room.toNearestInt());
+            const float speed = std::hypot (W, H) / 0.55f;        // px per second (slowed down to be seen)
+            for (size_t h = 0; h < on.hits.size(); ++h)
             {
-                const float age = (float) (on.now - t0), a = age - k * gap - pre;
-                if (a < 0) continue;
-                const float r = 0.03f + a * speed;
-                if (r > w * 2.6f) continue;
-                const float op = freeze ? wet : wet * std::exp (-6.9f * (a + pre) / decay);
-                if (op < 0.04f) continue;
-                const float hop = freeze ? 1.0f : std::exp (-6.9f * (a + pre) / (decay * hiRatio));
-                (hop > 0.35f && op > 0.12f ? hi : op > 0.18f ? mid : dim).addPath (ring (r));
+                const float t = (float) (on.now - on.hits[h]);
+                const float fade = std::exp (-6.9f * t / juce::jmax (0.25f, freeze ? 8.0f : decay));
+                if (fade < 0.02f) continue;
+                const float rad = speed * t, stroke = 1.2f + 2.5f * (1.0f - bright);
+                g.setColour (C::white.withAlpha (0.65f * fade));
+                g.drawEllipse (src.x - rad, src.y - rad, rad * 2, rad * 2, 1.6f);
+                if (! plate)
+                    for (auto& im : images)
+                    {
+                        g.setColour (C::blue.withAlpha (0.55f * fade * (0.4f + 0.6f * bright) * (0.3f + 0.7f * early)));
+                        g.drawEllipse (im.x - rad, im.y - rad, rad * 2, rad * 2, stroke);
+                    }
+                else
+                    for (int k = 1; k <= 3; ++k)       // a plate rings in tight, dense waves
+                    {
+                        const float rk = rad - k * 9.0f;
+                        if (rk <= 0) continue;
+                        g.setColour (C::blue.withAlpha (0.45f * fade / k * (0.4f + 0.6f * bright)));
+                        g.drawEllipse (src.x - rk, src.y - rk, rk * 2, rk * 2, stroke);
+                    }
             }
-        g.setColour (C::faint.withAlpha (0.55f)); g.strokePath (dim, juce::PathStrokeType (1.2f));
-        g.setColour (C::soft.withAlpha (0.6f)); g.strokePath (mid, juce::PathStrokeType (1.3f));
-        g.setColour (C::blue.withAlpha (0.9f)); g.strokePath (hi, juce::PathStrokeType (1.5f));
-        g.setColour (C::faint); g.strokePath (quad (fr), juce::PathStrokeType (1.4f));
-        const auto sc = P (sp[0], plate ? sp[1] : 0.16f, sp[2]);
-        const float pulse = on.hits.empty() ? 0.0f : 1.0f - juce::jmin (1.0f, (float) (on.now - on.hits.back()) / 0.25f);
-        g.setColour (C::blue.withAlpha (0.18f)); g.fillPath (circle (sc, 10 + pulse * 8));
-        g.setColour (C::blue); g.fillPath (circle (sc, 5));
-        auto r = getLocalBounds().toFloat();
-        readout (g, r, freeze ? juce::String::fromUTF8 ("\xe2\x88\x9e") : formatValue (Fmt::sec, decay), "DECAY", false);
-        const float meters = mode == 0 ? 6 + 10 * s : mode == 1 ? 18 + 30 * s : 1 + 1.5f * s;
-        readout (g, r, plate ? juce::String (meters, 1) + " m" : juce::String (juce::roundToInt (meters)) + " m", plate ? "PLATE" : (mode == 0 ? "ROOM SIZE" : "HALL SIZE"), true);
+        }
+        g.setColour (plate ? C::soft.withAlpha (0.7f) : C::grey5);
+        g.drawRoundedRectangle (room, plate ? 4.0f : 3.0f, plate ? 1.2f : 2.0f);
+        if (plate)
+        {
+            g.setColour (C::grey5);
+            for (auto c : { room.getTopLeft(), room.getTopRight(), room.getBottomLeft(), room.getBottomRight() })
+                g.fillEllipse (c.x - 3, c.y - 3, 6, 6);
+        }
+        // the source and the listener
+        g.setColour (C::white); g.fillEllipse (src.x - 5, src.y - 5, 10, 10);
+        g.setColour (C::soft);
+        g.drawEllipse (ear.x - 7, ear.y - 7, 14, 14, 1.6f);
+
+        readout (g, bounds, freeze ? juce::String::fromUTF8 ("\xe2\x88\x9e") : formatValue (Fmt::sec, decay), "DECAY", false);
+        const float meters = mode == 0 ? 6 + 10 * size : mode == 1 ? 18 + 30 * size : 1 + 1.5f * size;
+        readout (g, bounds, plate ? juce::String (meters, 1) + " m" : juce::String (juce::roundToInt (meters)) + " m", plate ? "PLATE" : (mode == 0 ? "ROOM SIZE" : "HALL SIZE"), true);
     }
 };
 
@@ -203,7 +246,8 @@ public:
     juce::AudioProcessorEditor* makeEditor() override;
 };
 
-// echoes as rings going back into the distance (left / right in ping-pong); they light up as they play
+// The echoes on a timeline: the sound at 0, then each repeat (left channel up, right down, so ping-pong
+// zig-zags), quieter with each pass and darker with the Tone; a repeat lights up as it plays.
 class EchoStage : public Stage
 {
 public:
@@ -211,57 +255,113 @@ public:
     Delay& dl;
     Onsets on;
     void tick (double dt) override { on.feed (dl.inPeak.take(), dt); }
+    int echoes = 0;
+
     void paintStage (juce::Graphics& g) override
     {
-        Persp P; P.fy = 200; P.h = 160; P.vy = 14; P.d = 0.62f;
-        P.floor (g, C::grid, -1.2f, 1.2f, 8, 6);
-        const float time = dl.timeMs() / 1000.0f, fb = dl.get ("fb"), mix = dl.get ("mix"), wd = dl.get ("width");
+        auto bounds = getLocalBounds().toFloat();
+        const float T = juce::jmax (0.001f, dl.timeMs() * 0.001f), fb = dl.get ("fb"), tone = dl.get ("tone"), lowCut = dl.get ("lowcut");
+        const float wobble = dl.get ("wobble"), width = dl.get ("width");
         const bool pp = dl.getBool ("pingpong");
-        const float loss = -6.0f * (1.0f - std::pow (juce::jmin (1.0f, dl.get ("tone") / 20000.0f), 0.4f)) - 2.0f * (dl.get ("lowcut") / 1000.0f);
-        struct E { int k; float t, lv; };
-        std::vector<E> ech;
-        float lv = obs::dsp::gainToDb (std::sin (mix * juce::MathConstants<float>::halfPi));
-        for (int k = 1; k <= 16; ++k)
+        // repeats until they are 48 dB down
+        int n = 1;
+        while (n < 24 && std::pow (juce::jmax (fb, 1.0e-3f), (float) n) > 0.004f) ++n;
+        echoes = fb < 0.01f ? 1 : n;
+        const float view = T * ((float) echoes + 0.6f);
+
+        auto r = bounds.reduced (16.0f, 14.0f);
+        r.removeFromTop (38.0f);
+        r.removeFromRight (18.0f);
+        const auto axis = r.removeFromBottom (14.0f);
+        const float cy = r.getCentreY(), half = r.getHeight() * 0.5f - 2.0f;
+        auto X = [&] (float t) { return r.getX() + 4.0f + t / view * (r.getWidth() - 4.0f); };
+        auto H = [&] (float a) { return juce::jlimit (0.0f, 1.0f, (20.0f * std::log10 (juce::jmax (a, 1.0e-5f)) + 48.0f) / 48.0f) * half; };
+
+        g.setColour (C::line);
+        g.drawHorizontalLine ((int) cy, r.getX(), r.getRight());
+        g.setFont (mono (9.5f));
+        for (int k = 0; k <= echoes; ++k)
         {
-            const float t = k * time;
-            if (t > 8 || lv < -48) break;
-            ech.push_back ({ k, t, lv });
-            if (fb <= 0.001f) break;
-            lv += obs::dsp::gainToDb (fb) + loss;
+            const float x = X (k * T);
+            if (echoes <= 12 || k % 2 == 0)
+            {
+                g.setColour (C::grey5);
+                const float ms = k * T * 1000.0f;
+                g.drawText (k == 0 ? juce::String ("0") : ms < 1000 ? juce::String (juce::roundToInt (ms)) : juce::String (ms / 1000.0f, 2) + " s",
+                            juce::Rectangle<float> (x - 30, axis.getY() + 1, 60, 12), k == 0 ? juce::Justification::centredLeft : juce::Justification::centred, false);
+            }
         }
-        const float lastT = ech.empty() ? time : ech.back().t;
-        const float T = juce::jmin (8.5f, juce::jmax (time * 1.4f, lastT + time * 0.5f, 0.05f));
-        const double since = on.hits.empty() ? 1.0e9 : on.now - on.hits.back();
-        juce::Path shadows, stems, hi, mid, lo, lit;
-        for (auto it = ech.rbegin(); it != ech.rend(); ++it)
+        // the sound itself
+        g.setColour (C::white);
+        g.fillRect (X (0) - 0.5f, cy - half, 2.0f, half * 2.0f);
+
+        // how recently each repeat played (for lighting it up)
+        auto glow = [&] (float t)
         {
-            const auto& e = *it;
-            const float z = 0.08f + 0.88f * (e.t / T), x = pp ? (e.k % 2 ? -0.5f : 0.5f) * wd : 0.0f;
-            const float nl = (juce::jmax (-48.0f, e.lv) + 48.0f) / 48.0f;
-            const float R = (0.05f + 0.17f * nl) * 250.0f * (1.0f - 0.62f * z);
-            const auto c = P (x, 0.42f, z), gnd = P (x, 0, z);
-            shadows.addEllipse (gnd.x - R * 0.9f, gnd.y - R * 0.2f, R * 1.8f, R * 0.4f);
-            stems.startNewSubPath (gnd); stems.lineTo (c.x, c.y + R);
-            const bool on = since >= e.t && since - e.t < 0.15;
-            (on ? lit : e.lv > -14 ? hi : e.lv > -30 ? mid : lo).addEllipse (c.x - R, c.y - R, 2 * R, 2 * R);
-        }
-        g.setColour (juce::Colours::black.withAlpha (0.35f)); g.fillPath (shadows);
-        g.setColour (C::grey3); g.strokePath (stems, juce::PathStrokeType (1.5f));
-        auto ringSet = [&] (juce::Path& p, juce::Colour c, float wdt) { g.setColour (c.withAlpha (0.08f)); g.fillPath (p); g.setColour (c); g.strokePath (p, juce::PathStrokeType (wdt)); };
-        ringSet (lo, C::grey5, 2.0f); ringSet (mid, C::dim, 2.2f); ringSet (hi, C::text, 2.5f); ringSet (lit, C::blue, 3.0f);
-        g.setColour (C::mute);
-        g.fillPath (circle (P (0, 0.42f, 0.02f), since < 0.12 ? 8.0f : 6.0f));
-        auto r = getLocalBounds().toFloat();
-        const bool sync = dl.getBool ("sync");
-        readout (g, r, sync ? juce::String (noteNames[juce::jlimit (0, 12, dl.getChoice ("note"))]) : formatValue (Fmt::ms, dl.timeMs()),
-                 sync ? juce::String (juce::roundToInt (dl.timeMs())) + " MS AT " + juce::String (juce::roundToInt (dl.bpm.load())) + " BPM" : juce::String ("TIME"), false);
-        readout (g, r, juce::String ((int) ech.size()), "ECHOES", true);
-        if (pp)
+            float best = 0;
+            for (auto h : on.hits)
+            {
+                const float since = (float) (on.now - h) - t;
+                if (since >= 0 && since < 0.35f) best = juce::jmax (best, 1.0f - since / 0.35f);
+            }
+            return best;
+        };
+        const float toneDark = std::pow (juce::jlimit (0.05f, 1.0f, tone / 20000.0f), 0.45f);
+        const float lowThin = 1.0f - 0.35f * juce::jlimit (0.0f, 1.0f, std::log (juce::jmax (20.0f, lowCut) / 20.0f) / std::log (50.0f));
+        const float barW = 4.0f + 7.0f * wobble;
+        // how the repeats fade: a faint line over their tops
         {
-            g.setColour (C::faint); g.setFont (mono (10.0f, 600));
-            g.drawText ("L", juce::Rectangle<float> (14, r.getBottom() - 24, 20, 14), juce::Justification::left);
-            g.drawText ("R", juce::Rectangle<float> (r.getRight() - 34, r.getBottom() - 24, 20, 14), juce::Justification::right);
+            juce::Path up, down;
+            for (int k = 1; k <= echoes; ++k)
+            {
+                const float h = H (std::pow (fb, (float) (k - 1)) * lowThin) * (pp ? 1.0f : 0.55f + 0.45f * width);
+                const juce::Point<float> a (X (k * T), cy - h), b (X (k * T), cy + h);
+                if (k == 1) { up.startNewSubPath (a); down.startNewSubPath (b); } else { up.lineTo (a); down.lineTo (b); }
+            }
+            const float dash[] = { 2.0f, 4.0f };
+            juce::Path du, dd;
+            juce::PathStrokeType st (1.0f);
+            st.createDashedStroke (du, up, dash, 2);
+            st.createDashedStroke (dd, down, dash, 2);
+            g.setColour (C::grey4);
+            g.fillPath (du); g.fillPath (dd);
         }
+        for (int k = 1; k <= echoes; ++k)
+        {
+            const float t = k * T, a = std::pow (fb, (float) (k - 1)) * lowThin;
+            const float bright = std::pow (toneDark, (float) k);
+            const auto base = C::grey4.interpolatedWith (C::soft, bright);
+            const float lit = glow (t);
+            const auto col = base.interpolatedWith (C::blue, lit);
+            const float x = X (t);
+            // left / right share: ping-pong alternates, otherwise both (narrower with less Width)
+            const bool left = ! pp || (k % 2 == 1), right = ! pp || (k % 2 == 0);
+            const float hL = H (a) * (left ? 1.0f : 0.0f), hR = H (a) * (right ? 1.0f : 0.0f) * (pp ? 1.0f : 1.0f);
+            const float spread = pp ? 1.0f : 0.55f + 0.45f * width;
+            for (int s = 0; s < (wobble > 0.02f ? 3 : 1); ++s)
+            {
+                const float off = (s - 1) * barW * 0.35f * (wobble > 0.02f ? 1.0f : 0.0f);
+                g.setColour (col.withAlpha (s == 1 || wobble <= 0.02f ? 1.0f : 0.35f));
+                if (hL > 0) g.fillRoundedRectangle (x - barW * 0.5f + off, cy - hL * spread, barW, hL * spread, barW * 0.5f);
+                if (hR > 0) g.fillRoundedRectangle (x - barW * 0.5f + off, cy, barW, hR * spread, barW * 0.5f);
+            }
+        }
+        // the light running along
+        if (! on.hits.empty())
+        {
+            const float t = (float) (on.now - on.hits.back());
+            if (t <= view)
+            {
+                g.setColour (C::white.withAlpha (0.45f * (1.0f - t / view)));
+                g.drawVerticalLine ((int) X (t), r.getY(), r.getBottom());
+            }
+        }
+        g.setColour (C::faint); g.setFont (mono (10.0f, 600));
+        g.drawText ("L", juce::Rectangle<float> (r.getRight() + 4, cy - half * 0.5f - 7, 14, 14), juce::Justification::centredRight);
+        g.drawText ("R", juce::Rectangle<float> (r.getRight() + 4, cy + half * 0.5f - 7, 14, 14), juce::Justification::centredRight);
+
+        readout (g, bounds, dl.getBool ("sync") ? juce::String (noteNames[juce::jlimit (0, 12, dl.getChoice ("note"))]) : formatValue (Fmt::ms, dl.timeMs()), "TIME", false);
+        readout (g, bounds, juce::String (fb < 0.01f ? 1 : echoes), "ECHOES", true);
     }
 };
 

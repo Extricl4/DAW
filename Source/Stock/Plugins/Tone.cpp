@@ -64,7 +64,7 @@ public:
     juce::AudioProcessorEditor* makeEditor() override;
 };
 
-// the curve, its draggable bands and (behind them) the spectrum flowing back in 3D
+// the curve, its draggable bands (mouse wheel over a band: its Q) and, behind them, the spectrum
 class EqStage : public Stage
 {
 public:
@@ -78,8 +78,7 @@ public:
     Eq& eq;
     int sel = 5;
     std::function<void()> onSelect;
-    std::vector<float> freqs, wf, smooth, fftIn;
-    std::deque<std::vector<float>> frames;
+    std::vector<float> freqs, wf, smooth, fftIn, spec, peak;
     juce::dsp::FFT fft { 12 };
     std::vector<float> l = std::vector<float> (4096), r = std::vector<float> (4096), hist = std::vector<float> (4096, 0.0f);
     const float x0 = 24, x1 = 800, yTop = 46, yBot = 318, yMid = 182, range = 18;
@@ -87,7 +86,6 @@ public:
 
     float X (float f) const { return x0 + std::log (f / 20.0f) / std::log (1000.0f) * (x1 - x0); }
     float Y (float g) const { return yMid - juce::jlimit (-range * 1.5f, range * 1.5f, g) / range * (yMid - yTop); }
-    juce::Point<float> D (float x, float y, float t) const { return { x + (640 - x) * t, y + (-160 - y) * t }; }
 
     obs::dsp::Eq display()
     {
@@ -100,7 +98,7 @@ public:
 
     void tick (double) override
     {
-        if (! eq.analyzer.load()) { frames.clear(); return; }
+        if (! eq.analyzer.load()) { spec.clear(); peak.clear(); return; }
         const int got = eq.fifo.pull (l.data(), r.data(), 4096);
         if (got <= 0) return;
         // keep the newest 4096 samples
@@ -121,46 +119,33 @@ public:
             const float m = (float) std::sqrt (e / (hi - lo)) / 1024.0f;
             const float db = obs::dsp::gainToDb (m) + 3.0f * std::log2 (wf[k] / 1000.0f);     // tilted like pink noise sounds even
             smooth[k] = db > smooth[k] ? db : smooth[k] * 0.8f + db * 0.2f;
-            ys.push_back (yBot - (juce::jlimit (-100.0f, -12.0f, smooth[k]) + 100.0f) / 88.0f * (yBot - yTop) * 0.85f);
+            ys.push_back (yBot - (juce::jlimit (-96.0f, -12.0f, smooth[k]) + 96.0f) / 84.0f * (yBot - yTop) * 0.9f);
         }
-        frames.push_front (ys);
-        while (frames.size() > 12) frames.pop_back();
+        spec = std::move (ys);
+        // a slow-falling outline of the loudest recent levels
+        if (peak.size() != spec.size()) peak = spec;
+        for (size_t k = 0; k < spec.size(); ++k) peak[k] = juce::jmin (spec[k], peak[k] + 0.9f);
     }
 
     void paintStage (juce::Graphics& g) override
     {
         auto d = display();
-        // the 3D box and the spectrum flowing back
-        const float tb = 0.31f;
-        juce::Path box;
-        box.startNewSubPath (x0, yBot); box.lineTo (D (x0, yBot, tb)); box.lineTo (D (x1, yBot, tb)); box.lineTo (x1, yBot);
-        box.startNewSubPath (D (x0, yBot, tb)); box.lineTo (D (x0, yTop, tb)); box.startNewSubPath (x0, yTop); box.lineTo (D (x0, yTop, tb));
-        g.setColour (juce::Colour (0xff26282b)); g.strokePath (box, juce::PathStrokeType (1.0f));
-        juce::Path far, mid, near;
-        for (size_t j = 1; j < frames.size(); ++j)
+        // the spectrum: filled, with the recent peaks as a faint line over it
+        if (! spec.empty())
         {
-            juce::Path p;
+            juce::Path area, top, pk;
+            area.startNewSubPath (x0, yBot);
             for (size_t i = 0; i < wf.size(); ++i)
             {
-                const auto q = D (X (wf[i]), frames[j][i], (float) j * 0.022f);
-                if (i == 0) p.startNewSubPath (q); else p.lineTo (q);
+                area.lineTo (X (wf[i]), spec[i]);
+                if (i == 0) { top.startNewSubPath (X (wf[i]), spec[i]); pk.startNewSubPath (X (wf[i]), peak[i]); }
+                else { top.lineTo (X (wf[i]), spec[i]); pk.lineTo (X (wf[i]), peak[i]); }
             }
-            (j <= 4 ? near : j <= 9 ? mid : far).addPath (p);
-        }
-        {
-            juce::Graphics::ScopedSaveState clip (g);
-            g.reduceClipRegion (juce::Rectangle<int> (0, 8, (int) x1 + 40, (int) yBot - 8));
-            g.setColour (juce::Colour (0xff222427)); g.strokePath (far, juce::PathStrokeType (1.0f));
-            g.setColour (juce::Colour (0xff292b2f)); g.strokePath (mid, juce::PathStrokeType (1.1f));
-            g.setColour (juce::Colour (0xff31343a)); g.strokePath (near, juce::PathStrokeType (1.2f));
-        }
-        if (! frames.empty())
-        {
-            juce::Path spec;
-            spec.startNewSubPath (x0, yBot);
-            for (size_t i = 0; i < wf.size(); ++i) spec.lineTo (X (wf[i]), frames[0][i]);
-            spec.lineTo (x1, yBot); spec.closeSubPath();
-            g.setColour (juce::Colour (0xd92a2c30)); g.fillPath (spec);
+            area.lineTo (x1, yBot); area.closeSubPath();
+            g.setGradientFill (juce::ColourGradient (juce::Colour (0xff33363b), 0, yTop, juce::Colour (0xff1d1e21), 0, yBot, false));
+            g.fillPath (area);
+            g.setColour (juce::Colour (0xff43464c)); g.strokePath (top, juce::PathStrokeType (1.0f));
+            g.setColour (juce::Colour (0xff2c2f33)); g.strokePath (pk, juce::PathStrokeType (1.0f));
         }
         // grid
         juce::Path minor, major;
@@ -270,6 +255,14 @@ public:
         if (b >= 0) setParam (bandId (b, "on"), eq.band (b).on ? 0.0f : 1.0f, true, true);
     }
     void mouseMove (const juce::MouseEvent& e) override { setMouseCursor (hit (e.position) >= 0 ? juce::MouseCursor::DraggingHandCursor : juce::MouseCursor::NormalCursor); }
+    void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override
+    {
+        const int b = hit (e.position);
+        if (b < 0 || w.deltaY == 0) return;
+        if (sel != b) { sel = b; if (onSelect) onSelect(); }
+        const float q = eq.band (b).q * std::pow (2.0f, (w.deltaY > 0 ? 1.0f : -1.0f) * 0.15f);
+        setParam (bandId (b, "q"), juce::jlimit (0.1f, 18.0f, q), true, true);
+    }
 };
 
 // the nine band buttons and the six shapes for the selected band
@@ -413,72 +406,78 @@ public:
     juce::AudioProcessorEditor* makeEditor() override;
 };
 
+// the filter's curve (white), the range the LFO sweeps it through (shaded), and a dot to drag: across for the
+// cutoff, up and down for the resonance
 class FilterStage : public Stage
 {
 public:
-    explicit FilterStage (Filter& f) : fl (f) { for (int i = 0; i < 200; ++i) freqs.push_back (20.0f * std::pow (1000.0f, (float) i / 199.0f)); }
+    explicit FilterStage (Filter& f) : fl (f) { for (int i = 0; i < 220; ++i) freqs.push_back (20.0f * std::pow (1000.0f, (float) i / 219.0f)); }
     Filter& fl;
     std::vector<float> freqs;
-    std::deque<std::vector<float>> frames;
-    const float x0 = 30, x1 = 560, yTop = 50, yBot = 196;
     bool drag = false;
-    float X (float f) const { return x0 + std::log (f / 20.0f) / std::log (1000.0f) * (x1 - x0); }
-    float Y (float d) const { return yTop + (24.0f - juce::jlimit (-36.0f, 24.0f, d)) / 60.0f * (yBot - yTop); }
-    juce::Point<float> D (float x, float y, float t) const { return { x + (470 - x) * t, y + (-110 - y) * t }; }
-    std::vector<float> curve (float cutoff)
+    juce::Rectangle<float> plot() const { return getLocalBounds().toFloat().reduced (16.0f, 12.0f).withTrimmedBottom (14.0f).withTrimmedRight (26.0f); }
+    float X (float f) const { auto r = plot(); return r.getX() + std::log (f / 20.0f) / std::log (1000.0f) * r.getWidth(); }
+    float Y (float d) const { auto r = plot(); return r.getY() + (24.0f - juce::jlimit (-36.0f, 24.0f, d)) / 60.0f * r.getHeight(); }
+    float dbAt (float f, float cutoff) const
     {
         const int type = fl.getChoice ("type"), stages = fl.getChoice ("slope") == 1 ? 2 : 1;
         const float mix = fl.get ("mix");
         obs::dsp::Svf s;
         s.set (type == 0 ? obs::dsp::Svf::lowPass : type == 1 ? obs::dsp::Svf::highPass : type == 2 ? obs::dsp::Svf::bandPass : obs::dsp::Svf::notch,
                fl.sampleRateNow(), cutoff, obs::dsp::MultiFilter::qFor (fl.get ("reso"), stages == 2 ? 24 : 12));
-        std::vector<float> ys;
-        for (auto f : freqs)
-        {
-            const double m = std::pow (std::abs (s.response (f, fl.sampleRateNow())), (double) stages) * mix + (1 - mix);
-            ys.push_back (Y ((float) (20 * std::log10 (std::max (m, 1e-6)))));
-        }
-        return ys;
+        const double m = std::pow (std::abs (s.response (f, fl.sampleRateNow())), (double) stages) * mix + (1 - mix);
+        return (float) (20 * std::log10 (std::max (m, 1e-6)));
     }
-    void tick (double) override { frames.push_front (curve (fl.cutNow.load())); while (frames.size() > 17) frames.pop_back(); }
     void paintStage (juce::Graphics& g) override
     {
-        auto Xi = [this] (size_t i) { return x0 + (float) i / 199.0f * (x1 - x0); };
-        juce::Path box;
-        box.startNewSubPath (x0, yBot); box.lineTo (D (x0, yBot, 0.4f)); box.lineTo (D (x1, yBot, 0.4f)); box.lineTo (x1, yBot); box.closeSubPath();
-        g.setColour (juce::Colour (0xff26282b)); g.strokePath (box, juce::PathStrokeType (1.0f));
-        juce::Path far, mid, near;
-        for (size_t j = 1; j < frames.size(); ++j)
-        {
-            juce::Path p;
-            for (size_t i = 0; i < frames[j].size(); ++i) { const auto q = D (Xi (i), frames[j][i], (float) j * 0.024f); if (i == 0) p.startNewSubPath (q); else p.lineTo (q); }
-            (j <= 4 ? near : j <= 9 ? mid : far).addPath (p);
-        }
-        g.setColour (juce::Colour (0xff2a2c30)); g.strokePath (far, juce::PathStrokeType (1.2f));
-        g.setColour (juce::Colour (0xff3a3d42)); g.strokePath (mid, juce::PathStrokeType (1.2f));
-        g.setColour (C::grey5); g.strokePath (near, juce::PathStrokeType (1.3f));
+        const auto r = plot();
         g.setColour (C::grid);
-        g.drawHorizontalLine ((int) Y (0), x0, x1);
-        for (float f : { 100.0f, 1000.0f, 10000.0f }) g.drawVerticalLine ((int) X (f), yTop, yBot);
-        if (! frames.empty())
-        {
-            juce::Path line, area;
-            area.startNewSubPath (x0, yBot);
-            for (size_t i = 0; i < frames[0].size(); ++i) { if (i == 0) line.startNewSubPath (Xi (0), frames[0][0]); else line.lineTo (Xi (i), frames[0][i]); area.lineTo (Xi (i), frames[0][i]); }
-            area.lineTo (x1, yBot); area.closeSubPath();
-            g.setColour (C::blue.withAlpha (0.12f)); g.fillPath (area);
-            g.setColour (C::white); g.strokePath (line, juce::PathStrokeType (2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-        }
-        g.setColour (C::faint); g.setFont (mono (10.0f));
+        for (float d : { 12.0f, -12.0f, -24.0f }) g.drawHorizontalLine ((int) Y (d), r.getX(), r.getRight());
+        g.setFont (mono (9.5f));
         for (auto [f, t] : { std::pair<float, const char*> { 100.0f, "100" }, { 1000.0f, "1k" }, { 10000.0f, "10k" } })
-            g.drawText (t, juce::Rectangle<float> (X (f) - 8, 202, 40, 12), juce::Justification::left);
+        {
+            g.setColour (C::grid); g.drawVerticalLine ((int) X (f), r.getY(), r.getBottom());
+            g.setColour (C::grey5); g.drawText (t, juce::Rectangle<float> (X (f) - 20, r.getBottom() + 2, 40, 12), juce::Justification::centred, false);
+        }
+        for (int d : { 12, 0, -12, -24 })
+            g.drawText ((d > 0 ? "+" : "") + juce::String (d), juce::Rectangle<float> (r.getRight() + 4, Y ((float) d) - 6, 26, 12), juce::Justification::centredLeft, false);
+        g.setColour (C::line);
+        g.drawHorizontalLine ((int) Y (0), r.getX(), r.getRight());
+        // the range the LFO sweeps through
+        const float base = fl.get ("cutoff"), depth = fl.get ("lfoDepth");
+        if (depth > 0.001f)
+        {
+            const float a = juce::jlimit (20.0f, 20000.0f, base * std::exp2 (-3.0f * depth)), b = juce::jlimit (20.0f, 20000.0f, base * std::exp2 (3.0f * depth));
+            juce::Path band;
+            for (size_t i = 0; i < freqs.size(); ++i)
+            {
+                const float y = Y (juce::jmax (dbAt (freqs[i], a), dbAt (freqs[i], b)));
+                if (i == 0) band.startNewSubPath (X (freqs[i]), y); else band.lineTo (X (freqs[i]), y);
+            }
+            for (size_t i = freqs.size(); i-- > 0;) band.lineTo (X (freqs[i]), Y (juce::jmin (dbAt (freqs[i], a), dbAt (freqs[i], b))));
+            band.closeSubPath();
+            g.setColour (juce::Colour (0xff25272b)); g.fillPath (band);
+        }
+        const float cut = fl.cutNow.load();
+        juce::Path line, area;
+        for (size_t i = 0; i < freqs.size(); ++i)
+        {
+            const float x = X (freqs[i]), y = Y (dbAt (freqs[i], cut));
+            if (i == 0) { line.startNewSubPath (x, y); area.startNewSubPath (x, r.getBottom()); }
+            else line.lineTo (x, y);
+            area.lineTo (x, y);
+        }
+        area.lineTo (r.getRight(), r.getBottom()); area.closeSubPath();
+        g.setColour (C::blue.withAlpha (0.10f)); g.fillPath (area);
+        g.setColour (C::white); g.strokePath (line, juce::PathStrokeType (2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
         const auto n = node();
-        g.setColour (juce::Colours::black.withAlpha (0.5f)); g.fillEllipse (n.x - 11, n.y - 7, 22, 22);
-        g.setColour (C::blue); g.fillEllipse (n.x - 11, n.y - 11, 22, 22);
-        g.setColour (C::stage); g.drawEllipse (n.x - 9, n.y - 9, 18, 18, 2.0f);
-        readout (g, getLocalBounds().toFloat(), formatValue (Fmt::hz, fl.cutNow.load()), "CUTOFF", true, C::blue);
+        g.setColour (juce::Colours::black.withAlpha (0.5f)); g.fillEllipse (n.x - 10, n.y - 7, 20, 20);
+        g.setColour (C::blue); g.fillEllipse (n.x - 10, n.y - 10, 20, 20);
+        g.setColour (C::stage); g.drawEllipse (n.x - 8, n.y - 8, 16, 16, 2.0f);
+        g.setColour (C::blue); g.setFont (mono (12.0f, 500));
+        g.drawText (formatValue (Fmt::hz, cut), r.reduced (4, 2), juce::Justification::topRight, false);
     }
-    juce::Point<float> node() { return { X (fl.cutNow.load()), Y (-3.0f + 27.0f * fl.get ("reso")) }; }
+    juce::Point<float> node() const { return { X (fl.cutNow.load()), Y (-3.0f + 27.0f * fl.get ("reso")) }; }
     void mouseDown (const juce::MouseEvent& e) override
     {
         drag = node().getDistanceFrom (e.position) < 16;
@@ -487,10 +486,10 @@ public:
     void mouseDrag (const juce::MouseEvent& e) override
     {
         if (! drag) return;
-        auto* c = fl.param ("cutoff"); auto* r = fl.param ("reso");
-        c->setValueNotifyingHost (juce::jlimit (0.0f, 1.0f, (e.position.x - x0) / (x1 - x0)));
-        const float d = 24.0f - (e.position.y - yTop) / (yBot - yTop) * 60.0f;
-        r->setValueNotifyingHost (juce::jlimit (0.0f, 1.0f, (d + 3.0f) / 27.0f));
+        const auto r = plot();
+        fl.param ("cutoff")->setValueNotifyingHost (juce::jlimit (0.0f, 1.0f, (e.position.x - r.getX()) / r.getWidth()));
+        const float d = 24.0f - (e.position.y - r.getY()) / r.getHeight() * 60.0f;
+        fl.param ("reso")->setValueNotifyingHost (juce::jlimit (0.0f, 1.0f, (d + 3.0f) / 27.0f));
     }
     void mouseUp (const juce::MouseEvent&) override
     {
@@ -502,7 +501,7 @@ public:
 
 juce::AudioProcessorEditor* Filter::makeEditor()
 {
-    auto* ed = new Editor (*this, std::make_unique<FilterStage> (*this), 662, 394, 224);
+    auto* ed = new Editor (*this, std::make_unique<FilterStage> (*this), 662, 316, 150);
     ed->seg ("type");
     ed->seg ("slope", { "12", "24" }, true);
     ed->dial ("cutoff", "Cutoff", false, 0, true);
@@ -565,68 +564,9 @@ public:
     juce::AudioProcessorEditor* makeEditor() override;
 };
 
-// waves going from clean (back) to driven (front), and the harmonics as 3D bars
-class SatStage : public Stage
-{
-public:
-    explicit SatStage (Saturation& s) : sat (s) {}
-    Saturation& sat;
-    void paintStage (juce::Graphics& g) override
-    {
-        Persp P; P.hw = 260; P.h = 140;
-        P.floor (g);
-        const int mode = sat.getChoice ("mode");
-        const float drive = sat.get ("drive"), mix = sat.get ("mix"), og = obs::dsp::dbToGain (sat.get ("out"));
-        const juce::Colour cols[4] = { C::grey3, C::grey4, C::faint, C::white };
-        for (int j = 0; j <= 7; ++j)
-        {
-            const float z = 0.86f - j * 0.11f, k = obs::dsp::dbToGain (drive * j / 7.0f), mk = obs::dsp::Saturation::makeup (mode, k);
-            juce::Path p;
-            for (int i = 0; i <= 80; ++i)
-            {
-                const float x = 0.9f * std::sin (i / 80.0f * 4 * juce::MathConstants<float>::pi);
-                float y = obs::dsp::Saturation::shape (mode, x, k) * mk;
-                if (j == 7) y = (mix * y + (1 - mix) * x) * og;
-                const auto q = P (-0.98f + i * (1.2f / 80), 0.42f + 0.3f * juce::jlimit (-1.3f, 1.3f, y), z);
-                if (i == 0) p.startNewSubPath (q); else p.lineTo (q);
-            }
-            const int b = j <= 2 ? 0 : j <= 4 ? 1 : j <= 6 ? 2 : 3;
-            g.setColour (cols[b]);
-            g.strokePath (p, juce::PathStrokeType (j == 7 ? 2.2f : 1.4f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-        }
-        // harmonics 2-9
-        const int N = 128;
-        std::vector<float> sig (N);
-        const float k = obs::dsp::dbToGain (drive), mk = obs::dsp::Saturation::makeup (mode, k);
-        for (int i = 0; i < N; ++i) sig[(size_t) i] = obs::dsp::Saturation::shape (mode, 0.9f * std::sin (juce::MathConstants<float>::twoPi * i / N), k) * mk;
-        float fund = 0, thd = 0;
-        for (int h = 1; h <= 9; ++h)
-        {
-            double re = 0, im = 0;
-            for (int i = 0; i < N; ++i) { re += sig[(size_t) i] * std::cos (juce::MathConstants<double>::twoPi * h * i / N); im += sig[(size_t) i] * std::sin (juce::MathConstants<double>::twoPi * h * i / N); }
-            const float a = (float) (2 * std::sqrt (re * re + im * im) / N);
-            if (h == 1) { fund = a; continue; }
-            thd += a * a;
-            const float hgt = juce::jmax (0.01f, (juce::jmax (-72.0f, obs::dsp::gainToDb (a)) + 72.0f) / 72.0f * 0.75f);
-            const float x = 0.4f + (h - 2) * 0.075f, w = 0.045f, z = 0.18f, dz = 0.07f;
-            juce::Path side, top, front;
-            side.startNewSubPath (P (x, 0, z)); side.lineTo (P (x, 0, z + dz)); side.lineTo (P (x, hgt, z + dz)); side.lineTo (P (x, hgt, z)); side.closeSubPath();
-            top.startNewSubPath (P (x, hgt, z)); top.lineTo (P (x + w, hgt, z)); top.lineTo (P (x + w, hgt, z + dz)); top.lineTo (P (x, hgt, z + dz)); top.closeSubPath();
-            front.startNewSubPath (P (x, 0, z)); front.lineTo (P (x + w, 0, z)); front.lineTo (P (x + w, hgt, z)); front.lineTo (P (x, hgt, z)); front.closeSubPath();
-            g.setColour (C::grey4); g.fillPath (side);
-            g.setColour (C::white.withAlpha (0.9f)); g.fillPath (top);
-            g.setColour (h % 2 ? C::dim : C::blue); g.fillPath (front);
-        }
-        g.setColour (C::faint); g.setFont (mono (10.0f).withExtraKerningFactor (0.1f));
-        g.drawText (juce::String::fromUTF8 ("HARMONICS 2\xe2\x80\x93" "9"), juce::Rectangle<float> (392, 200, 200, 14), juce::Justification::left);
-        const float pct = fund > 0 ? std::sqrt (thd) / fund * 100.0f : 0.0f;
-        readout (g, getLocalBounds().toFloat(), (pct < 10 ? juce::String (pct, 1) : juce::String (juce::roundToInt (pct))) + "%", "DISTORTION", true, C::blue);
-    }
-};
-
 juce::AudioProcessorEditor* Saturation::makeEditor()
 {
-    auto* ed = new Editor (*this, std::make_unique<SatStage> (*this), 662, 394, 224);
+    auto* ed = new Editor (*this, nullptr, 520, Editor::compactHeight, 0);
     ed->seg ("mode");
     ed->dial ("drive", "Drive", false, 0, true);
     ed->dial ("tone", "Tone", false, 0, false, true);

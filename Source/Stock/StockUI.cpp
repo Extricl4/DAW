@@ -381,7 +381,8 @@ Editor::Editor (Processor& p, std::unique_ptr<Stage> st, int w, int h, int sh)
     : juce::AudioProcessorEditor (p), proc (p), stage (std::move (st)), stageHeight (sh)
 {
     setOpaque (true);
-    addAndMakeVisible (*stage);
+    if (stage != nullptr) addAndMakeVisible (*stage);
+    else stageHeight = 0;
     setSize (w, h);
 }
 
@@ -456,8 +457,11 @@ void Editor::timerCallback()
     const double dt = lastTick == 0 ? 1.0 / 30.0 : juce::jlimit (0.0, 0.2, (now - lastTick) / 1000.0);
     lastTick = now;
     for (auto& f : ticks) f();
-    stage->tick (dt);
-    stage->repaint();
+    if (stage != nullptr)
+    {
+        stage->tick (dt);
+        stage->repaint();
+    }
 }
 
 void Editor::paint (juce::Graphics& g)
@@ -506,8 +510,11 @@ void Editor::resized()
         x -= 8;
     }
     r.removeFromTop (10);
-    stage->setBounds (r.removeFromTop (stageHeight));
-    r.removeFromTop (10);
+    if (stage != nullptr)
+    {
+        stage->setBounds (r.removeFromTop (stageHeight));
+        r.removeFromTop (10);
+    }
     layoutRow (mainRow, r, true);
     layoutRow (moreRow, r.reduced (2, 0).withTrimmedTop (4), moreRow.size() > 5 ? false : true);
 }

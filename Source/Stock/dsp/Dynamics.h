@@ -5,6 +5,8 @@ namespace obs::dsp
 {
 // Feed-forward compressor: stereo-linked peak detector (with an optional side-chain low cut),
 // soft-knee gain computer and smooth attack / release in the log domain (Giannoulis et al. 2012).
+// The gain reduction holds its peak for a moment before releasing, so it doesn't ripple inside each
+// cycle of a bass note (that ripple is distortion); threshold, ratio and knee glide when moved.
 class Compressor
 {
 public:
@@ -13,33 +15,39 @@ public:
     void prepare (double sampleRate)
     {
         sr = sampleRate;
-        makeupS.prepare (sr, 30); mixS.prepare (sr, 20);
-        makeupS.reset (makeupDb()); mixS.reset (p.mix);
+        makeupS.prepare (sr, 30); mixS.prepare (sr, 20); thrS.prepare (sr, 20); slopeS.prepare (sr, 20); kneeS.prepare (sr, 20);
+        hold.assign ((size_t) (0.016 * sr) + 4, { 0, 0.0f });
+        hHead = hTail = 0; idx = 0;
         for (auto& f : sc) f.reset();
         gr = held = 0;
         set (p);
+        makeupS.reset (makeupDb()); mixS.reset (p.mix); thrS.reset (p.thr); slopeS.reset (1.0f / p.ratio); kneeS.reset (p.knee);
     }
     void set (const Params& np)
     {
         p = np;
         att = onePoleCoef (sr, std::max (0.05f, p.attMs));
         rel = onePoleCoef (sr, std::max (1.0f, p.relMs));
+        holdN = std::max (1, (int) (clampv (p.relMs * 0.4f, 2.0f, 15.0f) * 0.001f * (float) sr));
         for (auto& f : sc) f.set (Svf::highPass, sr, std::max (10.0f, p.scHz), 0.7071);
         makeupS.set (makeupDb());
         mixS.set (p.mix);
+        thrS.set (p.thr); slopeS.set (1.0f / std::max (1.0f, p.ratio)); kneeS.set (p.knee);
     }
     float makeupDb() const { return p.autoGain ? clampv (-p.thr * (1.0f - 1.0f / p.ratio) * 0.5f, 0.0f, 24.0f) : p.makeup; }
 
     // the static curve: output level (dB) for an input level (dB)
-    float curve (float x) const
+    float curve (float x) const { return curve (x, p.thr, 1.0f / std::max (1.0f, p.ratio), p.knee); }
+    static float curve (float x, float T, float slope, float K)
     {
-        const float T = p.thr, R = p.ratio, K = p.knee, d = x - T;
+        const float d = x - T;
         if (2.0f * d < -K) return x;
-        if (K > 0.0f && 2.0f * std::abs (d) <= K) return x + (1.0f / R - 1.0f) * (d + K * 0.5f) * (d + K * 0.5f) / (2.0f * K);
-        return T + d / R;
+        if (K > 0.0f && 2.0f * std::abs (d) <= K) return x + (slope - 1.0f) * (d + K * 0.5f) * (d + K * 0.5f) / (2.0f * K);
+        return T + d * slope;
     }
 
-    void process (float* const* ch, int numCh, int n)
+    // grOut (optional): the gain reduction of every sample, in dB
+    void process (float* const* ch, int numCh, int n, float* grOut = nullptr)
     {
         numCh = std::min (numCh, 2);
         const bool useSc = p.scHz > 20.5f;
@@ -54,11 +62,21 @@ public:
                 det = std::max (det, std::abs (useSc ? sc[(size_t) c].process (x) : x));
             }
             const float xDb = gainToDb (det);
-            const float want = std::max (0.0f, xDb - curve (xDb));
+            const float T = thrS.next(), sl = slopeS.next(), K = kneeS.next();
+            const float want = std::max (0.0f, xDb - curve (xDb, T, sl, K));
+            // the most reduction wanted over the last few ms (a sliding maximum)
+            const int cap = (int) hold.size();
+            while (hTail != hHead && hold[(size_t) ((hTail - 1 + cap) % cap)].second <= want) hTail = (hTail - 1 + cap) % cap;
+            hold[(size_t) hTail] = { idx, want };
+            hTail = (hTail + 1) % cap;
+            while (hold[(size_t) hHead].first <= idx - holdN) hHead = (hHead + 1) % cap;
+            const float w = hold[(size_t) hHead].second;
+            ++idx;
             // smooth decoupled peak detector: holds peaks (release), then glides there (attack)
-            held = std::max (want, rel * held + (1.0f - rel) * want);
+            held = std::max (w, rel * held + (1.0f - rel) * w);
             gr = held + att * (gr - held);
             maxGr = std::max (maxGr, gr);
+            if (grOut != nullptr) grOut[i] = gr;
             const float g = dbToGain (makeupS.next() - gr), m = mixS.next();
             const float k = m * g + (1.0f - m);
             for (int c = 0; c < numCh; ++c)
@@ -77,13 +95,17 @@ private:
     double sr = 48000;
     Params p;
     float att = 0, rel = 0, gr = 0, held = 0;
-    Smoothed makeupS, mixS;
+    Smoothed makeupS, mixS, thrS, slopeS, kneeS;
     std::array<Svf, 2> sc;
+    std::vector<std::pair<long long, float>> hold;
+    int hHead = 0, hTail = 0, holdN = 1;
+    long long idx = 0;
 };
 
 //==============================================================================
 // Look-ahead brickwall limiter: the gain is already down when a peak arrives, so nothing passes
-// the ceiling. With true peak on, peaks between samples are found with a 4x interpolator.
+// the ceiling. With true peak on, peaks between samples are found with a 4x interpolator. After a peak
+// the gain holds a few ms before releasing, so bass notes aren't distorted by the gain riding each cycle.
 class Limiter
 {
 public:
@@ -91,11 +113,13 @@ public:
     {
         sr = sampleRate;
         D = std::max (1, (int) std::lround (0.0015 * sr));
-        W = D + 2;      // one more than the average, so the far end of each inter-sample gap is covered too
         latency = D + tpDelay;   // (the audio waits D samples for the gain, plus the true-peak window)
         for (auto& l : audio) l.prepare (latency + 4);
         for (auto& l : hist) l.prepare (taps + 4);
-        mins.assign ((size_t) W + 2, { 0, 1.0f });
+        ceilS.prepare (sr, 20); ceilS.reset (ceilS.target > 0.0f ? ceilS.target : ceiling); ceiling = ceilS.cur;
+        ceilHist.prepare (latency + 4);
+        for (int i = 0; i < latency + 4; ++i) ceilHist.push (ceiling);
+        mins.assign ((size_t) (D + 2 + (int) (0.013 * sr)) + 4, { 0, 1.0f });
         head = tail = 0; idx = 0;
         avg.assign ((size_t) D + 1, 1.0f); avgPos = 0; avgSum = (double) (D + 1);
         env = 1.0f;
@@ -117,12 +141,20 @@ public:
         setRelease (relMs);
     }
     int latencySamples() const { return latency; }
+    float gainNowDb() const        { return gainToDb (gainS.cur); }
     void setGainDb (float db)      { gainDb = db; gainS.set (dbToGain (db)); }
-    void setCeilingDb (float db)   { ceiling = dbToGain (db); }
-    void setRelease (float ms)     { relMs = ms; relCoef = onePoleCoef (sr, std::max (1.0f, ms)); }
+    void setCeilingDb (float db)   { ceilS.set (dbToGain (db)); }
+    void setRelease (float ms)
+    {
+        relMs = ms;
+        relCoef = onePoleCoef (sr, std::max (1.0f, ms));
+        // the window covers the look-ahead, one more sample for the far end of each inter-sample gap, and the hold
+        W = D + 2 + (int) (clampv (ms * 0.2f, 0.0f, 12.0f) * 0.001f * (float) sr);
+    }
     void setTruePeak (bool on)     { truePeak = on; }
 
-    void process (float* const* ch, int numCh, int n)
+    // grOut (optional): the gain reduction of every sample, in dB
+    void process (float* const* ch, int numCh, int n, float* grOut = nullptr)
     {
         numCh = std::min (numCh, 2);
         float minG = 1.0f, peakOut = 0;
@@ -145,6 +177,8 @@ public:
                     }
                 peak = std::max (peak, pk);
             }
+            ceiling = ceilS.next();
+            ceilHist.push (ceiling);
             const float need = peak > ceiling ? ceiling / peak : 1.0f;
             // the smallest gain needed anywhere in the next W samples (monotonic queue)
             while (tail != head && mins[(size_t) ((tail - 1 + (int) mins.size()) % (int) mins.size())].second >= need)
@@ -161,10 +195,13 @@ public:
             avgPos = (avgPos + 1) % (D + 1);
             const float g = (float) (avgSum / (D + 1));
             minG = std::min (minG, g);
+            if (grOut != nullptr) grOut[i] = -gainToDb (g);
             for (int c = 0; c < numCh; ++c)
             {
+                // safety net for rounding, at the ceiling this sample was planned for
+                const float cl = ceilHist.tap (latency);
                 float y = audio[(size_t) c].tap (latency) * g;
-                y = clampv (y, -ceiling, ceiling);              // safety net for rounding
+                y = clampv (y, -cl, cl);
                 ch[c][i] = y;
                 peakOut = std::max (peakOut, std::abs (y));
             }
@@ -181,6 +218,7 @@ private:
     double sr = 48000;
     int D = 72, W = 73, latency = 80;
     std::array<DelayLine, 2> audio, hist;
+    DelayLine ceilHist;
     std::vector<std::pair<long long, float>> mins;
     int head = 0, tail = 0;
     long long idx = 0;
@@ -190,7 +228,7 @@ private:
     float env = 1, ceiling = 0.966f, relCoef = 0, relMs = 60, gainDb = 0;
     bool truePeak = true;
     float kern[3][16] {};
-    Smoothed gainS;
+    Smoothed gainS, ceilS;
 };
 
 //==============================================================================
@@ -200,14 +238,15 @@ class Gate
 {
 public:
     struct Params { float thr = -45, range = -60, attMs = 0.5f, holdMs = 30, relMs = 150; };
-    void prepare (double sampleRate) { sr = sampleRate; det.prepare (sr, 0.05, 25); gDb = p.range; holdLeft = 0; open = false; set (p); }
+    void prepare (double sampleRate) { sr = sampleRate; det.prepare (sr, 0.05, 25); gDb = p.range; holdLeft = 0; open = false; set (p); soft = onePoleCoef (sr, 0.4); gLin = 0; }
     void set (const Params& np)
     {
         p = np;
         att = onePoleCoef (sr, std::max (0.01f, p.attMs));
         rel = onePoleCoef (sr, std::max (1.0f, p.relMs));
     }
-    void process (float* const* ch, int numCh, int n)
+    // gainOut (optional): how far every sample was turned down, in dB (>= 0)
+    void process (float* const* ch, int numCh, int n, float* gainOut = nullptr)
     {
         numCh = std::min (numCh, 2);
         const float floorDb = p.range <= -79.5f ? -120.0f : p.range;
@@ -226,7 +265,10 @@ public:
             }
             const float target = open ? 0.0f : floorDb;
             gDb = target > gDb ? target + att * (gDb - target) : target + rel * (gDb - target);
-            const float g = gDb <= -119.0f ? 0.0f : dbToGain (gDb);
+            // (a last gentle smoothing, so even the start of a fade has no corner)
+            gLin = (gDb <= -119.0f ? 0.0f : dbToGain (gDb)) + soft * (gLin - (gDb <= -119.0f ? 0.0f : dbToGain (gDb)));
+            const float g = gLin;
+            if (gainOut != nullptr) gainOut[i] = -gDb;
             for (int c = 0; c < numCh; ++c) ch[c][i] *= g;
         }
         meterIn = gainToDb (peakIn);
@@ -240,7 +282,7 @@ private:
     double sr = 48000;
     Params p;
     Follower det;
-    float att = 0, rel = 0, gDb = -60;
+    float att = 0, rel = 0, gDb = -60, soft = 0, gLin = 0;
     int holdLeft = 0;
     bool open = false;
 };

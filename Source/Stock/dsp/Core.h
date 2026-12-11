@@ -24,15 +24,20 @@ inline float onePoleCoef (double sr, double ms)
 }
 
 //==============================================================================
-// A parameter that glides to new values instead of jumping (no zipper noise or clicks).
+// A parameter that glides to new values instead of jumping (no zipper noise or clicks). Two smoothing
+// stages in a row, so even the start of a glide is gentle (one stage alone starts with a kink).
 struct Smoothed
 {
-    float cur = 0.0f, target = 0.0f, coef = 0.0f;
-    void prepare (double sr, double ms)   { coef = onePoleCoef (sr, ms); }
-    void reset (float v)                  { cur = target = v; }
+    float cur = 0.0f, mid = 0.0f, target = 0.0f, coef = 0.0f;
+    void prepare (double sr, double ms)   { coef = onePoleCoef (sr, ms * 0.5); }
+    void reset (float v)                  { cur = mid = target = v; }
     void set (float v)                    { target = v; }
-    float next()                          { cur = target + coef * (cur - target); return cur; }
-    bool moving() const                   { return std::abs (cur - target) > 1.0e-6f * (1.0f + std::abs (target)); }
+    float next()                          { mid = target + coef * (mid - target); cur = mid + coef * (cur - mid); return cur; }
+    bool moving() const
+    {
+        const float tol = 1.0e-6f * (1.0f + std::abs (target));
+        return std::abs (cur - target) > tol || std::abs (mid - target) > tol;
+    }
 };
 
 //==============================================================================
@@ -44,7 +49,9 @@ struct Svf
 
     float a1 = 1, a2 = 0, a3 = 0, m0 = 1, m1 = 0, m2 = 0;
     float ic1 = 0, ic2 = 0;
-    double g = 0.1, k = 1.4;          // kept for drawing the response
+    double g = 0.1, k = 1.4;                                  // the digital filter as built (for drawing)
+    double pk = 1.4, pm0 = 1, pm1 = 0, pm2 = 0, pf = 1000;   // the analog filter it stands for: H(s) = pm0 + (pm1 s + pm2) / (s^2 + pk s + 1), s = j f / pf
+    Type type = bell;
 
     void reset() { ic1 = ic2 = 0; }
 
@@ -53,7 +60,7 @@ struct Svf
         freq = clampv (freq, 5.0, sr * 0.49);
         q = std::max (q, 0.025);
         const double A = std::pow (10.0, gainDb / 40.0);
-        g = std::tan (pi * freq / sr);
+        double gs = 1.0;
         k = 1.0 / q;
         double M0 = 0, M1 = 0, M2 = 0;
         switch (t)
@@ -64,9 +71,178 @@ struct Svf
             case notch:     M0 = 1; M1 = -k; break;
             case allPass:   M0 = 1; M1 = -2 * k; break;
             case bell:      k = 1.0 / (q * A); M0 = 1; M1 = k * (A * A - 1); break;
-            case lowShelf:  g /= std::sqrt (A); M0 = 1; M1 = k * (A - 1); M2 = A * A - 1; break;
-            case highShelf: g *= std::sqrt (A); M0 = A * A; M1 = k * (1 - A) * A; M2 = 1 - A * A; break;
+            case lowShelf:  gs = 1.0 / std::sqrt (A); M0 = 1; M1 = k * (A - 1); M2 = A * A - 1; break;
+            case highShelf: gs = std::sqrt (A); M0 = A * A; M1 = k * (1 - A) * A; M2 = 1 - A * A; break;
         }
+        pk = k; pm0 = M0; pm1 = M1; pm2 = M2; pf = freq * gs; type = t;
+        g = std::tan (pi * freq / sr) * gs;
+        build (M0, M1, M2);
+    }
+
+    // the analog response this filter is designed after
+    std::complex<double> analog (double freq) const
+    {
+        const std::complex<double> s (0.0, freq / pf);
+        return pm0 + (pm1 * s + pm2) / (s * s + pk * s + 1.0);
+    }
+    double analogMag2 (double freq) const { return std::norm (analog (freq)); }
+
+    static bool solve3 (double (&a)[3][3], double (&b)[3], double (&x)[3])
+    {
+        const double det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+                         + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+        if (! (std::abs (det) > 1.0e-300)) return false;
+        for (int c = 0; c < 3; ++c)
+        {
+            double m[3][3];
+            for (int r = 0; r < 3; ++r) for (int k2 = 0; k2 < 3; ++k2) m[r][k2] = k2 == c ? b[r] : a[r][k2];
+            x[c] = (m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+                    + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])) / det;
+        }
+        return std::isfinite (x[0] + x[1] + x[2]);
+    }
+
+    // The same filter, but shaped like the analog one all the way up to the top of the range. The bilinear design
+    // above squeezes everything near the top together ("cramping": a 10 kHz bell turns narrow and lopsided at
+    // 44.1 kHz). The matched design puts the poles where the analog poles land (impulse invariance) and solves the
+    // zeros so the level follows the analog filter's (after
+    // M. Vicanek, "Matched Second Order Digital Filters", 2016), here with the zeros fitted over the whole range
+    // instead of at three points, which also suits shelves and bands near the top. Both designs are compared with the analog curve across the
+    // range and blended towards whichever is closer, so a setting the matched design can't reach (a band hanging
+    // over the top of the range) still lands as close as a second-order filter can, and moving a band never jumps.
+    void setMatched (Type t, double sr, double freq, double q, double gainDb = 0.0)
+    {
+        set (t, sr, freq, q, gainDb);
+        Biquad bl = bilinearBiquad(), mt;
+        if (! matchedBiquad (sr, mt)) return;
+        double eM = 0.0, eB = 0.0;
+        auto dB = [] (double m2) { return std::max (-30.0, 10.0 * std::log10 (m2 + 1.0e-30)); };
+        for (int i = 0; i <= 18; ++i)
+        {
+            const double f = i == 18 ? std::min (freq, sr * 0.475) : 20.0 * std::pow (sr * 0.475 / 20.0, i / 17.0);
+            const double w = 2.0 * pi * f / sr, a = dB (analogMag2 (f));
+            eM = std::max (eM, std::abs (a - dB (mt.mag2 (w))));
+            eB = std::max (eB, std::abs (a - dB (bl.mag2 (w))));
+        }
+        const double wm = eB * eB / (eM * eM + eB * eB + 1.0e-18);
+        const Biquad r = Biquad::blend (bl, mt, wm);
+        fromBiquad (r.b0, r.b1, r.b2, r.a1, r.a2);
+    }
+
+    struct Biquad
+    {
+        double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0;
+        double mag2 (double w) const
+        {
+            const std::complex<double> z1 = std::polar (1.0, -w), z2 = z1 * z1;
+            return std::norm ((b0 + b1 * z1 + b2 * z2) / (1.0 + a1 * z1 + a2 * z2));
+        }
+        // (the stable region of a1, a2 is a triangle, so any mix of two stable filters is stable too)
+        static Biquad blend (const Biquad& x, const Biquad& y, double wy)
+        {
+            const double wx = 1.0 - wy;
+            return { wx * x.b0 + wy * y.b0, wx * x.b1 + wy * y.b1, wx * x.b2 + wy * y.b2, wx * x.a1 + wy * y.a1, wx * x.a2 + wy * y.a2 };
+        }
+    };
+
+    Biquad bilinearBiquad() const
+    {
+        const double n2 = pm0, n1 = pm0 * k + pm1, n0 = pm0 + pm2, D0 = 1.0 + k * g + g * g;
+        return { (n2 + n1 * g + n0 * g * g) / D0, (2.0 * n0 * g * g - 2.0 * n2) / D0, (n2 - n1 * g + n0 * g * g) / D0,
+                 (2.0 * g * g - 2.0) / D0, (1.0 - k * g + g * g) / D0 };
+    }
+
+    bool matchedBiquad (double sr, Biquad& out) const
+    {
+        const double wc = 2.0 * pi * pf / sr, zeta = 0.5 * pk;
+        double a1d, a2d;
+        if (zeta < 1.0)
+        {
+            const double th = wc * std::sqrt (1.0 - zeta * zeta);
+            if (th > 0.96 * pi) return false;
+            const double r = std::exp (-zeta * wc);
+            a1d = -2.0 * r * std::cos (th);
+            a2d = r * r;
+        }
+        else
+        {
+            const double sq = std::sqrt (zeta * zeta - 1.0);
+            a1d = -(std::exp (wc * (-zeta + sq)) + std::exp (wc * (-zeta - sq)));
+            a2d = std::exp (-2.0 * zeta * wc);
+        }
+        out.a1 = a1d; out.a2 = a2d;
+        if (type == notch)
+        {
+            // zeros exactly on the notch frequency (a notch must go all the way down), level right at 0 Hz
+            const double w0 = 2.0 * pi * pf / sr, c = (1.0 + a1d + a2d) / (2.0 - 2.0 * std::cos (w0));
+            out.b0 = c; out.b1 = -2.0 * c * std::cos (w0); out.b2 = c;
+            return std::isfinite (c);
+        }
+        // zeros: least-squares fit of the squared magnitude (in Vicanek's phi form, where it is linear) to the
+        // analog curve at 25 frequencies, 0 Hz and the top held tightly
+        const double A0 = (1 + a1d + a2d) * (1 + a1d + a2d), A1 = (1 - a1d + a2d) * (1 - a1d + a2d), A2 = -4.0 * a2d;
+        constexpr int np = 25;
+        double ph[np][3], T[np], Tmax = 0.0;
+        for (int i = 0; i < np; ++i)
+        {
+            const double f = i == 0 ? 0.0 : 20.0 * std::pow (sr * 0.5 / 20.0, (i - 1) / (double) (np - 2));
+            const double w = 2.0 * pi * std::min (f, sr * 0.5) / sr, s2 = std::sin (w * 0.5);
+            ph[i][1] = s2 * s2; ph[i][0] = 1.0 - ph[i][1]; ph[i][2] = 4.0 * ph[i][0] * ph[i][1];
+            T[i] = analogMag2 (f) * (A0 * ph[i][0] + A1 * ph[i][1] + A2 * ph[i][2]);
+            Tmax = std::max (Tmax, T[i]);
+        }
+        double N[3][3] = {}, rhs[3] = {};
+        for (int i = 0; i < np; ++i)
+        {
+            // relative error (so every level counts the same), ignoring what is 30 dB below the loudest part
+            double wt = 1.0 / std::max (T[i], 1.0e-3 * Tmax);
+            if (i == 0 || i == np - 1) wt *= 30.0;
+            wt *= wt;
+            for (int r = 0; r < 3; ++r)
+            {
+                rhs[r] += wt * ph[i][r] * T[i];
+                for (int c = 0; c < 3; ++c) N[r][c] += wt * ph[i][r] * ph[i][c];
+            }
+        }
+        double B[3];
+        if (type == highPass)
+        {
+            // nothing at all passes at 0 Hz: solve for the other two only
+            const double det = N[1][1] * N[2][2] - N[1][2] * N[2][1];
+            if (! (std::abs (det) > 1.0e-300)) return false;
+            B[0] = 0.0;
+            B[1] = (rhs[1] * N[2][2] - N[1][2] * rhs[2]) / det;
+            B[2] = (N[1][1] * rhs[2] - rhs[1] * N[2][1]) / det;
+        }
+        else if (! solve3 (N, rhs, B)) return false;
+        const double B0 = B[0], B1 = B[1], B2 = B[2];
+        // the numerator from its squared-magnitude form (a hair below zero = zeros on the unit circle, as in a notch)
+        const double r0 = std::sqrt (std::max (B0, 0.0)), r1 = std::sqrt (std::max (B1, 0.0));
+        const double W = 0.5 * (r0 + r1);
+        double disc = W * W + B2;
+        if (disc < 0.0 && disc > -1.0e-7 * W * W) disc = 0.0;
+        if (! (disc >= 0.0) || ! (W > 0.0)) return false;
+        out.b0 = 0.5 * (W + std::sqrt (disc));
+        out.b1 = 0.5 * (r0 - r1);
+        out.b2 = -B2 / (4.0 * out.b0);
+        return std::isfinite (out.b0 + out.b1 + out.b2);
+    }
+
+    // takes any stable digital biquad (b0 + b1 z^-1 + b2 z^-2) / (1 + a1 z^-1 + a2 z^-2) into this structure
+    bool fromBiquad (double b0, double b1, double b2, double a1d, double a2d)
+    {
+        const double P = 1.0 + a1d + a2d, M = 1.0 - a1d + a2d;
+        if (! (P > 0.0) || ! (M > 0.0) || ! (a2d < 1.0)) return false;
+        const double gg = std::sqrt (P / M), kk = 2.0 * (1.0 - a2d) / (M * gg), D0 = 1.0 + kk * gg + gg * gg;
+        const double n0 = (b0 + b1 + b2) * D0 / (4.0 * gg * gg), n2 = (b0 - b1 + b2) * D0 * 0.25, n1 = (b0 - b2) * D0 / (2.0 * gg);
+        if (! std::isfinite (n0 + n1 + n2 + gg + kk)) return false;
+        g = gg; k = kk;
+        build (n2, n1 - n2 * kk, n0 - n2);
+        return true;
+    }
+
+    void build (double M0, double M1, double M2)
+    {
         const double A1 = 1.0 / (1.0 + g * (g + k));
         a1 = (float) A1; a2 = (float) (g * A1); a3 = (float) (g * g * A1);
         m0 = (float) M0; m1 = (float) M1; m2 = (float) M2;
