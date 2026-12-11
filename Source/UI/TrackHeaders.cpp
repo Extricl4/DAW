@@ -631,6 +631,12 @@ void TrackHeaders::trackDrag (TrackHeader& h, juce::Point<int> screenPos)
 {
     // the visible rows (folded-away tracks have none); the line goes between two of them
     const auto local = getLocalPoint (nullptr, screenPos);
+    dragScreen = screenPos;
+    // near the top or bottom edge: the list scrolls (so a track can go somewhere out of sight)
+    constexpr int edge = 28;
+    dragEdge = local.y < capH + edge ? -1 : local.y > getHeight() - edge ? 1 : 0;
+    if (dragEdge != 0 && getTimerInterval() != 1000 / 30)
+        startTimerHz (30);
     // a picture of the row, held under the mouse while it's dragged
     if (dragging != h.track->itemID || ! dragImage.isValid())
     {
@@ -640,6 +646,7 @@ void TrackHeaders::trackDrag (TrackHeader& h, juce::Point<int> screenPos)
         dragFrom = h.getBounds().withHeight (rowH);
         grabOffset = local.y - h.getY();
     }
+    dragFrom.setY (h.getY());                   // (the list may have scrolled since)
     dragY = juce::jlimit (capH - dragFrom.getHeight() / 2, getHeight() - dragFrom.getHeight() / 2, local.y - grabOffset);
     juce::Array<TrackHeader*> rows;
     for (auto* x : headers) if (x->isVisible() || view.rowHeight (*x->track) > 0) rows.add (x);
@@ -676,6 +683,7 @@ void TrackHeaders::trackDrop (TrackHeader& h)
     dropLine = -1;
     dragImage = {};
     dragging = {};
+    dragEdge = 0;
     repaint();
     if (! go) return;
     auto* t = h.track.get();
@@ -872,15 +880,32 @@ void TrackHeaders::itemDropped (const SourceDetails& d)
                          view.session.tracks()[view.trackIndexAt (d.localPosition.y - capH)]);
 }
 
+void TrackHeaders::autoScrollDrag()
+{
+    if (dragEdge == 0 || ! dragging.isValid()) return;
+    if (! juce::ModifierKeys::getCurrentModifiersRealtime().isLeftButtonDown()) { dragEdge = 0; return; }   // (let go: no more scrolling)
+    TrackHeader* h = nullptr;
+    for (auto* x : headers) if (x->track != nullptr && x->track->itemID == dragging) h = x;
+    if (h == nullptr) { dragEdge = 0; return; }
+    const int maxY = juce::jmax (0, view.totalHeight() + 120 - (getHeight() - capH));
+    const int next = juce::jlimit (0, maxY, view.scrollY + dragEdge * 14);
+    if (next == view.scrollY) return;
+    view.scrollY = next;
+    view.changed();
+    layout();                                   // the rows move now, so the line lands between the right two
+    trackDrag (*h, dragScreen);
+}
+
 void TrackHeaders::timerCallback()
 {
+    autoScrollDrag();
     if (! isShowing()) return;
     for (auto* h : headers)
         if (h->isVisible())
             h->tick();
     // the faders follow automation while it plays; stopped, they only move when you edit (a few looks a second)
     auto& tc = view.session.transport();
-    const int want = tc.isPlaying() || tc.isRecording() ? 30 : 5;
+    const int want = tc.isPlaying() || tc.isRecording() || dragEdge != 0 ? 30 : 5;
     if (getTimerInterval() != 1000 / want)
         startTimerHz (want);
 }

@@ -778,6 +778,13 @@ void MainComponent::setRollClip (te::MidiClip* c)
 
 void MainComponent::openRollWindow (te::MidiClip* c)
 {
+    // a part that was just deleted (or undone away): its new copy if there is one, else no window
+    if (c != nullptr && c->getTrack() == nullptr)
+    {
+        c = dynamic_cast<te::MidiClip*> (te::findClipForID (session.edit(), c->itemID));
+        if (c == nullptr)
+            return;
+    }
     for (auto& w : rollWins)
         if (c != nullptr && w.roll->getClip() == c) { w.window->toFront (true); return; }   // already open: in front
     // a bigger piano roll in a window of its own, for this part; it stays on it (and on top of the main window)
@@ -801,8 +808,8 @@ void MainComponent::openRollWindow (te::MidiClip* c)
     w->setAlwaysOnTop (true);                       // it stays in sight when you click in the main window
     w->setVisible (true);
     w->toFront (true);
-    timerCallback();                                // its title
     r->fitToView();                                 // the part fills the window
+    timerCallback();                                // its title (this may close a window: nothing of it is used after)
 }
 
 void MainComponent::closeRollWindow (PianoRoll* r)

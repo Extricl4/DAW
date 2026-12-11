@@ -378,6 +378,16 @@ private:
                                + juce::String (afterAdd) + ", roll " + r.getBounds().toString() + ", grid " + r.gridArea().toString() + ")");
                         check (mclip->getTrack()->state.getProperty ("obsDrumMode", false), "drum mode is remembered for the track");
                         r.setToolIndex (0);
+
+                        // popping out a part that was just deleted (before the roll noticed): no window, no crash
+                        const auto before = mc.rollWins.size();
+                        mc.toggleRollWindow();
+                        const bool opened = mc.rollWins.size() == before + 1;
+                        mc.closeAllRollWindows();
+                        mclip->removeFromParent();
+                        mc.toggleRollWindow();
+                        check (opened && mc.rollWins.empty(), "a part pops out into a window; a part that was just deleted doesn't (and nothing breaks)");
+                        mc.closeAllRollWindows();
                         mc.setRollClip (nullptr);
                     }
                 // folders: two tracks into a new one

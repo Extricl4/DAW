@@ -92,7 +92,7 @@ public:
     // moving a track: hold it in the middle and drag it up or down (a line shows where it goes)
     void trackDrag (TrackHeader&, juce::Point<int> screenPos);
     void trackDrop (TrackHeader&);
-    void trackDragCancel()                      { dropLine = -1; dragImage = {}; dragging = {}; repaint(); }
+    void trackDragCancel()                      { dropLine = -1; dragImage = {}; dragging = {}; dragEdge = 0; repaint(); }
 
 private:
     friend class UITest;
@@ -101,6 +101,9 @@ private:
     juce::Rectangle<int> dragFrom;              // where its row is
     te::EditItemID dragging;
     int dragY = 0, grabOffset = 0;
+    int dragEdge = 0;                           // held near the top (-1) or bottom (1) edge: the list scrolls by itself
+    juce::Point<int> dragScreen;                // where the mouse is while a track is dragged
+    void autoScrollDrag();
     te::EditItemID dropAfter;                   // the row it would go under (none: the top)
     bool dropInto = false;
     ViewState& view;
