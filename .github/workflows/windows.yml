@@ -72,6 +72,24 @@ jobs:
           Get-Content "$env:TEMP\ObsidianDAW-stocktest.txt" -ErrorAction SilentlyContinue
           if ($p.ExitCode -ne 0) { throw "stock plugin test failed (exit code $($p.ExitCode))" }
 
+      - name: Mix Map test (each track is measured, placed and drawn as its own orb)
+        shell: pwsh
+        run: |
+          $exe = "build\ObsidianDAW_artefacts\Release\Obsidian DAW.exe"
+          $p = Start-Process -FilePath $exe -ArgumentList "--mixmaptest" -PassThru
+          if (-not $p.WaitForExit(300000)) { Stop-Process -Id $p.Id -Force; throw "Mix Map test timed out" }
+          Get-Content "$env:TEMP\ObsidianDAW-mixmaptest.txt" -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force mixmap-pictures | Out-Null
+          Copy-Item "$env:TEMP\ObsidianDAW-mixmap*" mixmap-pictures\ -ErrorAction SilentlyContinue
+          if ($p.ExitCode -ne 0) { throw "Mix Map test failed (exit code $($p.ExitCode))" }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mixmap-pictures
+          path: mixmap-pictures/
+          if-no-files-found: ignore
+
       - name: Plugin scan test (finds a test VST3 with the same scanner as Settings > Plugins)
         shell: pwsh
         run: |

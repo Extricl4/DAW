@@ -37,6 +37,18 @@ Download **ObsidianDAW-windows.zip** from the newest release on this repository'
 - **Bottom bar:** play, record, metronome (a click, with a higher, louder note on beat 1), tempo and time signature, and how busy the CPU is. If no sound is flowing (no interface open, or it is held by another program), a red **No audio** sign shows there instead: click it to try again or to open Settings › Audio. Pressing Play without sound tells you why instead of doing nothing.
 - **Plugin windows:** the plugin's name, its CPU and latency, on / off, keep on top and close. Space, Ctrl+Z / Ctrl+Y and Ctrl+S still work while one is in front (unless the plugin's own screen uses the key). A window last seen on a screen that's no longer connected opens on your main screen.
 
+## Mix Map
+
+A map of where every track sits in the mix. Open it with the **Mix Map** button on the Stereo Out strip in the mixer, or **Ctrl+Shift+M** (again to close it). It opens in its own window (resize it, move it to another screen; the pin keeps it on top).
+
+- **Every track is its own orb**, named, in its own colour (a track without one takes its folder's colour). The list on the left is your track list, in the same order and with the same folders.
+- **2D** (the main view): left / right is where it sounds (its pan, moved by its sound if that is lopsided), up / down is its frequency (where most of its sound is, from sub to air). Across the top, how the whole mix fills left to right; on the right, how full each octave is (an orange dot where too many tracks pile up).
+- **3D:** the same, plus front / back: more reverb or delay (on the track or through its sends) and quieter tracks sit further back. **Angled** or **Top**; drag to turn it, mouse wheel to zoom, double-click to straighten it.
+- **Size:** the louder a track, the bigger its orb. Moving a fader resizes it straight away, and while playing it pumps with the sound, rings on each hit and turns hollow when the track goes quiet.
+- **Clashes:** two tracks in the same place, filling the same octaves, get an orange outline and a dashed line between them; the bar at the bottom says which.
+- **S** shows only that folder or track (several at once: drums and guitars), the **eye** hides it. Click an orb or a track to select it (in the DAW too): its sound's shape is drawn around it, and the bar at the bottom shows its level, pan, volume, reverb, depth and frequency.
+- Play / stop and the position are in the map's top bar; Space works too.
+
 ## Stock plugins
 
 Obsidian's own effects, in the browser with the other plugins (their square is the gem's colour) and in their usual groups. They load instantly, never need scanning, and their settings, automation and windows work like any plugin's.

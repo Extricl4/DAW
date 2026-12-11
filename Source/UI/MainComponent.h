@@ -7,6 +7,7 @@
 #include "Browser.h"
 #include "Bars.h"
 #include "StartWindow.h"
+#include "MixMap.h"
 
 class StressTest;
 class Bench;
@@ -82,6 +83,11 @@ private:
     std::vector<LostWin> lostWins;                  // windows whose part was deleted: undo opens them again
     bool checkingEditors = false;
     std::unique_ptr<StartWindow> startWindow;
+    // the Mix Map (from the Stereo Out strip, or Ctrl+Shift+M): a window of its own; what you chose in it is kept
+    // while the app runs, so it opens again the way you left it
+    MixMap::State mixMapState;
+    std::unique_ptr<MixMap::Window> mixMap;
+    void toggleMixMap();
     void setRollClip (te::MidiClip*);                     // the bottom panel's piano roll
     std::set<te::EditItemID> clipsBeforeTake;
     juce::uint32 nameTakesUntil = 0;           // just after a take: its recordings get their take numbers

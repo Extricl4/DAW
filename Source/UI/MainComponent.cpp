@@ -69,6 +69,8 @@ MainComponent::MainComponent (Session& s, juce::PropertiesFile& p) : session (s)
     headers.onPluginDropped = [this] (const juce::String& key, te::AudioTrack* t) { addPluginByKey (key, t); };
 
     mixer.onMenu = [this] (te::AudioTrack& t) { trackMenu (&t); };
+    mixer.onMixMap = [this] { toggleMixMap(); };
+    mixer.isMixMapOpen = [this] { return mixMap != nullptr; };
     chain.onPluginDropped = [this] (const juce::String& key, te::AudioTrack* t, int index)
     {
         if (t == nullptr && chain.showsMaster()) addPluginByKey (key, nullptr, index, true);
@@ -147,6 +149,7 @@ MainComponent::~MainComponent()
     session.onEditAboutToChange = nullptr;
     if (session.hits != nullptr) session.hits->onFound = nullptr;
     if (session.peaks != nullptr) session.peaks->onReady = nullptr;
+    mixMap.reset();
     releaseEdit();
     closeAllRollWindows();
     juce::LookAndFeel::setDefaultLookAndFeel (nullptr);
@@ -159,6 +162,7 @@ void MainComponent::releaseEdit()
     // still hold one when the project is deleted.
     setRollClip (nullptr);
     closeAllRollWindows();                          // their parts go with the project
+    if (mixMap != nullptr) mixMap->content().releaseEdit();
     editor.setClip (nullptr);
     arrange.releaseEdit();
     headers.releaseEdit();
@@ -235,6 +239,8 @@ void MainComponent::editChanged()
     rollLost = {};
     lostWins.clear();
     editor.editChanged();
+    mixMapState = {};                               // (another project: its own folders and tracks)
+    if (mixMap != nullptr) mixMap->content().editChanged();
     view.selectTrack (session.tracks().getFirst());
     CrashReport::reinstall();               // (the project's plugins just loaded: one may have swapped the crash handler)
     session.edit().setCountInMode ((te::Edit::CountIn) juce::jlimit (0, 2, settings.getIntValue ("countIn", 1)));   // Settings > Recording
@@ -868,6 +874,24 @@ void MainComponent::closeRollWindow (PianoRoll* r)
         }
 }
 
+void MainComponent::toggleMixMap()
+{
+    if (mixMap != nullptr)
+    {
+        mixMap.reset();
+        mixer.repaint();
+        return;
+    }
+    mixMap = std::make_unique<MixMap::Window> (view, mixMapState, settings);
+    juce::Component::SafePointer<MainComponent> safe (this);
+    mixMap->content().onPlay = [safe] { if (safe != nullptr) safe->togglePlay(); };
+    mixMap->onClose = [safe] { if (safe != nullptr && safe->mixMap != nullptr) safe->toggleMixMap(); };
+    mixMap->onKey = [this] (const juce::KeyPress& k) { return keyPressed (k); };
+    mixMap->setVisible (true);
+    mixMap->toFront (true);
+    mixer.repaint();
+}
+
 void MainComponent::addPluginByKey (const juce::String& key, te::AudioTrack* target, int index, bool toMaster)
 {
     const bool builtIn = Browser::isBuiltIn (key);           // only the tests add these
@@ -1105,6 +1129,13 @@ bool MainComponent::keyPressed (const juce::KeyPress& k)
     const auto code = (int) juce::CharacterFunctions::toUpperCase ((juce::juce_wchar) k.getKeyCode());   // letter keys arrive in either case depending on the system
     if (Dialogs::isDialogOpen())
         return false;                 // the settings or export dialog is open: it gets the keys, not the song
+
+    // Ctrl+Shift+M: the Mix Map (afterwards: the key may have come from the map's own window)
+    if (cmd && mods.isShiftDown() && code == 'M')
+    {
+        juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<MainComponent> (this)] { if (safe != nullptr) safe->toggleMixMap(); });
+        return true;
+    }
 
     // markers: numpad 1-9 jumps to marker 1-9, Ctrl + left / right to the one before / after the playhead
     {

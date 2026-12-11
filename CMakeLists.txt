@@ -118,6 +118,7 @@ target_sources(${APP_TARGET} PRIVATE
     Source/UI/MainComponent.cpp
     Source/UI/StressTest.cpp
     Source/UI/Bench.cpp
+    Source/UI/MixMap.cpp
     # Obsidian's own stock plugins (their sound in Source/Stock/dsp, plain C++)
     Source/Stock/StockBase.cpp
     Source/Stock/StockUI.cpp

@@ -1,5 +1,6 @@
 #pragma once
 #include <JuceHeader.h>
+#include "MixProbe.h"
 
 namespace te = tracktion;
 
@@ -38,6 +39,7 @@ namespace Headroom
 }
 
 // The hidden +6 dB stage (see above). It never shows in the chain.
+// It also holds the track's Mix Map probe: the sound arriving here (after the effects, before the fader).
 class HeadroomPlugin : public te::Plugin
 {
 public:
@@ -54,12 +56,16 @@ public:
     bool canBeAddedToRack() override                        { return false; }
     bool canBeDisabled() override                           { return false; }
     bool needsConstantBufferSize() override                 { return false; }
-    void initialise (const te::PluginInitialisationInfo&) override {}
+    void initialise (const te::PluginInitialisationInfo& info) override  { probe.sampleRate = info.sampleRate; }
     void deinitialise() override                            {}
 
     void applyToBuffer (const te::PluginRenderContext& fc) override
     {
-        if (fc.destBuffer != nullptr)
-            fc.destBuffer->applyGain (fc.bufferStartSample, fc.bufferNumSamples, juce::Decibels::decibelsToGain (Headroom::boostDb));
+        if (fc.destBuffer == nullptr)
+            return;
+        probe.write (*fc.destBuffer, fc.bufferStartSample, fc.bufferNumSamples);
+        fc.destBuffer->applyGain (fc.bufferStartSample, fc.bufferNumSamples, juce::Decibels::decibelsToGain (Headroom::boostDb));
     }
+
+    MixProbe probe;
 };

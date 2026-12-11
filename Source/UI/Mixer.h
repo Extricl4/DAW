@@ -20,8 +20,11 @@ public:
 
     te::AudioTrack::Ptr track;
     std::function<void (te::AudioTrack&)> onMenu;
+    std::function<void()> onMixMap;                // the master's Mix Map button
+    std::function<bool()> isMixMapOpen;
 private:
     ViewState& view;
+    DButton mapBtn { DButton::Kind::btn, "Mix Map" };
     DButton mute { DButton::Kind::sq, "M", nullptr, DButton::Tone::m }, solo { DButton::Kind::sq, "S", nullptr, DButton::Tone::s },
             send { DButton::Kind::sq, {}, Theme::Icons::send, DButton::Tone::snd },
             arm { DButton::Kind::sq, {}, nullptr, DButton::Tone::arm }, mon { DButton::Kind::sq, {}, Theme::Icons::monitor, DButton::Tone::mon },
@@ -55,6 +58,8 @@ public:
     void visibilityChanged() override              { if (isVisible()) startTimerHz (30); else stopTimer(); }
     int quietTicks = 0;                            // how long nothing has moved: then the meters are looked at less often
     std::function<void (te::AudioTrack&)> onMenu;
+    std::function<void()> onMixMap;                // the Stereo Out strip's Mix Map button
+    std::function<bool()> isMixMapOpen;
 private:
     friend class UITest;
     ViewState& view;

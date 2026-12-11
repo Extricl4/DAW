@@ -50,6 +50,13 @@ MixerStrip::MixerStrip (ViewState& v, te::AudioTrack* t) : track (t), view (v)
     rename.onEscapeKey = [this] { rename.setVisible (false); };
     addChildComponent (rename);
 
+    if (track == nullptr)
+    {
+        // the master: the Mix Map (where every track sits in the mix) opens from here
+        addAndMakeVisible (mapBtn);
+        mapBtn.setTooltip ("Mix Map (Ctrl+Shift+M)");
+        mapBtn.onClick = [this] { if (onMixMap) onMixMap(); };
+    }
     if (track != nullptr)
     {
         const auto kind = Session::kindOf (*track);
@@ -176,6 +183,8 @@ bool MixerStrip::tick()
         if (! pan.slider.isMouseButtonDown() && std::abs (pan.slider.getValue() - vp->getPan()) > 0.005)
             pan.slider.setValue (vp->getPan(), juce::sendNotificationSync);
     }
+    if (track == nullptr)
+        mapBtn.setPressed (isMixMapOpen && isMixMapOpen());
     const bool inMoved = track != nullptr && input.update (view.session.armedInput (*track));
     const bool outMoved = meter.update();
     if (inMoved || (outMoved && ! input.active()))
@@ -209,7 +218,10 @@ void MixerStrip::resized()
         r.removeFromTop (5);
     }
     else
-        r.removeFromTop (45 + 5);
+    {
+        auto area = r.removeFromTop (45 + 5);
+        mapBtn.setBounds (area.withTrimmedBottom (5).withSizeKeepingCentre (area.getWidth(), 24));
+    }
 
     readout = r.removeFromBottom (20);
     r.removeFromBottom (5);
@@ -421,6 +433,8 @@ void MixerPanel::rebuild()
     if (master == nullptr)
     {
         master = std::make_unique<MixerStrip> (view, nullptr);
+        master->onMixMap = [this] { if (onMixMap) onMixMap(); };
+        master->isMixMapOpen = [this] { return isMixMapOpen && isMixMapOpen(); };
         addAndMakeVisible (*master);            // not in the scrolling part: always at the right edge
     }
     for (auto* s : strips) s->refresh();

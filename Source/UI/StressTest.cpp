@@ -593,8 +593,29 @@ private:
         else if (pick < 80)
         {
             what = "view";
-            switch (rng.nextInt (6))
+            switch (rng.nextInt (8))
             {
+                case 6: mc.toggleMixMap(); counts["mix map"]++; break;
+                case 7:
+                    if (mc.mixMap != nullptr)
+                    {
+                        // the map's own choices: 2D / 3D, hide, solo, open a folder; and a frame of it
+                        auto& st = mc.mixMapState;
+                        auto flip = [] (std::set<te::EditItemID>& set, te::EditItemID id) { if (set.count (id) > 0) set.erase (id); else set.insert (id); };
+                        auto* t = anyTrack();
+                        switch (rng.nextInt (5))
+                        {
+                            case 0: mc.mixMap->content().setView (rng.nextBool(), rng.nextBool()); break;
+                            case 1: if (t != nullptr) flip (st.hidden, t->itemID); break;
+                            case 2: if (t != nullptr) flip (st.solo, t->itemID); break;
+                            case 3: if (t != nullptr) flip (st.open, t->itemID); mc.mixMap->content().layoutTree(); break;
+                            default: break;
+                        }
+                        mc.mixMap->content().tick();
+                        mc.mixMap->content().repaint();
+                        counts["mix map choice"]++;
+                    }
+                    break;
                 case 0: v.zoomAround (std::exp ((rng.nextDouble() - 0.5) * 3.0), rng.nextInt (1000)); break;
                 case 1: v.scaleHeights (std::exp ((rng.nextDouble() - 0.5) * 2.0)); v.changed(); break;
                 case 2: v.scrollBeats = rng.nextDouble() * 64.0; v.scrollY = rng.nextInt (400); v.changed(); break;
