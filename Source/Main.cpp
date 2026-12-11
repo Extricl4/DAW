@@ -17,7 +17,8 @@ void makeDemoProject (Session&);
 namespace
 {
     juce::File crashLogFile, runningFlag;
-    struct AliveTimer : juce::Timer { void timerCallback() override { CrashReport::alive(); } } aliveTimer;   // (the freeze watch)
+    struct AliveTimer : juce::Timer { void timerCallback() override { CrashReport::alive(); } };   // (the freeze watch)
+    std::unique_ptr<AliveTimer> aliveTimer;       // (made once the app runs: a timer can't exist before that)
 
     // If the app crashes: a short report of where, then the project as it is in memory goes to its backup
     // file, which is offered the next time it starts.
@@ -212,7 +213,8 @@ public:
         if (! quietRun || commandLine.contains ("--freezewatch"))
         {
             CrashReport::watchForFreezes (10);
-            aliveTimer.startTimer (250);
+            aliveTimer = std::make_unique<AliveTimer>();
+            aliveTimer->startTimer (250);
         }
         juce::LookAndFeel::setDefaultLookAndFeel (&startupLook);
 
@@ -425,7 +427,7 @@ public:
 
     void shutdown() override
     {
-        aliveTimer.stopTimer();
+        aliveTimer.reset();
         CrashReport::stopWatching();
         runningFlag.deleteFile();
         if (session != nullptr) session->autosaveFile().deleteFile();   // closed properly: the backup isn't needed
