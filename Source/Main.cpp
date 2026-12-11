@@ -6,6 +6,7 @@
 #include "Core/Updater.h"
 #include "Core/MonoPlugin.h"
 #include "Core/Headroom.h"
+#include "Core/CrashReport.h"
 
 int runSelfTest (te::Engine&, juce::PropertiesFile&);
 void startStressTest (MainComponent&, Session&, const juce::String& commandLine);
@@ -19,14 +20,16 @@ namespace
 
     // If the app crashes: a short report of where, then the project as it is in memory goes to its backup
     // file, which is offered the next time it starts.
-    void onCrash (void*)
+    void onCrash (void* exceptionPointers)
     {
         static std::atomic<bool> once { false };
         if (once.exchange (true))
             return;
+        CrashReport::endAfter (8000);          // whatever happens below (a crash can leave things locked), it never hangs
         juce::String report;
-        report << APP_NAME << " crashed " << juce::Time::getCurrentTime().toString (true, true, true, true) << "\n\n"
-               << juce::SystemStats::getStackBacktrace();
+        report << APP_NAME << " " << (Updater::thisBuild() > 0 ? "build " + juce::String (Updater::thisBuild()) : juce::String ("development build"))
+               << " crashed " << juce::Time::getCurrentTime().toString (true, true, true, true) << "\n\n"
+               << CrashReport::describe (exceptionPointers);
         crashLogFile.replaceWithText (report);
         Session::emergencySave();
     }

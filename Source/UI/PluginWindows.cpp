@@ -1,5 +1,6 @@
 #include "PluginWindows.h"
 #include "Browser.h"
+#include "../Core/CrashReport.h"
 
 GenericPluginEditor::GenericPluginEditor (te::Plugin& p) : plugin (&p)
 {
@@ -219,6 +220,7 @@ std::unique_ptr<juce::Component> AppUIBehaviour::createPluginWindow (te::PluginW
         if (auto* ext = dynamic_cast<te::ExternalPlugin*> (&ws->plugin))
             if (ext->getAudioPluginInstance() == nullptr)
                 return {};          // the plugin failed to load: nothing to show
+        CrashReport::Doing doing ("Opening the window of " + ws->plugin.getName());
         auto w = std::make_unique<PluginWindow> (ws->plugin);
         if (w->hasEditor())
             return w;

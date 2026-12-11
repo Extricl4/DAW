@@ -1,4 +1,5 @@
 #include "MainComponent.h"
+#include "../Core/CrashReport.h"
 #include "Dialogs.h"
 #include "Waveform.h"
 #include "Core/AudioSetup.h"
@@ -795,7 +796,11 @@ void MainComponent::addPluginByKey (const juce::String& key, te::AudioTrack* tar
     if (toMaster && ! instrument && ! builtIn)
     {
         // the master's chain
-        auto pl = session.addMasterPlugin (desc, index);
+        te::Plugin::Ptr pl;
+        {
+            CrashReport::Doing doing ("Loading " + desc.name + " (" + desc.manufacturerName + ") on the master");
+            pl = session.addMasterPlugin (desc, index);
+        }
         if (auto* ext = dynamic_cast<te::ExternalPlugin*> (pl.get()); ext != nullptr && ext->getAudioPluginInstance() == nullptr)
         {
             ext->deleteFromParent();
@@ -832,7 +837,11 @@ void MainComponent::addPluginByKey (const juce::String& key, te::AudioTrack* tar
     // the chain counts only effects; the track's list starts with its instrument
     if (index >= 0 && ! instrument && session.instrumentOf (*target) != nullptr)
         ++index;
-    auto pl = builtIn ? session.addBuiltIn (*target, id, instrument ? -1 : index) : session.addPlugin (*target, desc, instrument ? -1 : index);
+    te::Plugin::Ptr pl;
+    {
+        CrashReport::Doing doing ("Loading " + (builtIn ? id : desc.name + " (" + desc.manufacturerName + ", " + desc.pluginFormatName + ")"));
+        pl = builtIn ? session.addBuiltIn (*target, id, instrument ? -1 : index) : session.addPlugin (*target, desc, instrument ? -1 : index);
+    }
     view.selectTrack (target);
 
     // a VST3 that won't load (missing, broken, or plugins are off): say so instead of showing nothing

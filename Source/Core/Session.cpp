@@ -297,17 +297,6 @@ te::AudioTrack* Session::addTrack (TrackKind kind, int insertIndex, juce::String
 
     ensureHeadroom (t.get(), false);                      // the fader reaches +12 dB; a new track starts at 0 dB
 
-    if (kind != TrackKind::folder)
-    {
-        // a colour of its own from the start, the next in the palette (never the same as the track above it)
-        static const int order[] = { 5, 0, 3, 2, 8, 1, 4, 7, 6, 9 };
-        int made = 0;
-        for (auto* x : all) if (! isFolder (*x)) ++made;
-        auto pick = TrackColours::list[order[made % 10]];
-        if (preceding != nullptr && preceding->getColour() == pick)
-            pick = TrackColours::list[order[(made + 1) % 10]];
-        t->setColour (pick);
-    }
 
     if (kind == TrackKind::fx)
     {

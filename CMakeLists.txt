@@ -98,6 +98,7 @@ target_sources(${APP_TARGET} PRIVATE
     Source/Core/Updater.cpp
     Source/Core/HitFinder.cpp
     Source/Core/WavePeaks.cpp
+    Source/Core/CrashReport.cpp
     Source/UI/Waveform.cpp
     Source/UI/UITest.cpp
     Source/Core/SelfTest.cpp

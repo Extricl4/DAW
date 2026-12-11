@@ -1,4 +1,5 @@
 #include "AudioSetup.h"
+#include "CrashReport.h"
 
 namespace
 {
@@ -87,10 +88,16 @@ juce::String AudioSetup::open (const juce::String& type, const juce::String& out
     auto oldType = adm.getCurrentAudioDeviceType();
     auto oldSetup = adm.getAudioDeviceSetup();
 
+    CrashReport::Doing doing ("Opening " + type + (out.isNotEmpty() ? " (" + out + ")" : juce::String()));
     if (oldType != type && adm.getCurrentAudioDevice() != nullptr)
     {
+        // stop it first, then close it, then give the driver time to really let go of the hardware: some ASIO
+        // drivers (Focusrite's among them) keep a thread of their own running for a moment after they're told to stop
+        if (auto* dev = adm.getCurrentAudioDevice())
+            dev->stop();
+        juce::Thread::sleep (oldType == "ASIO" ? 200 : 50);
         adm.closeAudioDevice();
-        juce::Thread::sleep (250);         // give the old driver a moment to let go of the hardware
+        juce::Thread::sleep (oldType == "ASIO" ? 600 : 250);
     }
 
     adm.setCurrentAudioDeviceType (type, true);
@@ -108,7 +115,10 @@ juce::String AudioSetup::open (const juce::String& type, const juce::String& out
 
     if (err.isNotEmpty())
     {
-        // go back to what worked before
+        // go back to what worked before (after the same pause: straight back into a driver that was just let go
+        // of is what makes some of them stumble)
+        adm.closeAudioDevice();
+        juce::Thread::sleep (type == "ASIO" || oldType == "ASIO" ? 600 : 250);
         if (adm.getCurrentAudioDeviceType() != oldType)
             adm.setCurrentAudioDeviceType (oldType, true);
         adm.setAudioDeviceSetup (oldSetup, true);
