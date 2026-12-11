@@ -14,6 +14,7 @@ namespace
                        minus = juce::String::fromUTF8 ("\xe2\x88\x92");
 
     float log2Hz (float hz)                         { return std::log2 (juce::jmax (1.0f, hz)); }
+    constexpr int brandH = 52;                      // the "Mix Map" row with the gem, above the track list
     juce::String hzText (float hz)
     {
         if (hz >= 10000.0f) return juce::String (juce::roundToInt (hz / 1000.0f)) + "k";
@@ -1879,7 +1880,8 @@ void Content::resized()
 {
     auto r = getLocalBounds();
     auto left = r.removeFromLeft (260);
-    auto header = left.removeFromTop (40);
+    left.removeFromTop (brandH);
+    auto header = left.removeFromTop (36);
     allBtn.setBounds (header.removeFromRight (36).withSizeKeepingCentre (28, 26));
     scroller.setBounds (left.withTrimmedRight (1));
     info->setBounds (r.removeFromBottom (44));
@@ -1895,7 +1897,21 @@ void Content::paint (juce::Graphics& g)
     g.fillRect (left);
     g.setColour (Theme::edge);
     g.fillRect (left.getRight() - 1, 0, 1, getHeight());
-    auto header = left.removeFromTop (40);
+
+    // the name and the Obsidian gem, at the top like the main window's top bar
+    auto brand = left.removeFromTop (brandH);
+    {
+        auto b = brand.withTrimmedLeft (16);
+        Theme::drawGem (g, b.removeFromLeft (20).withSizeKeepingCentre (20, 21).toFloat());
+        b.removeFromLeft (10);
+        g.setColour (Theme::white);
+        g.setFont (Theme::font (15.0f, 700));
+        g.drawText ("Mix Map", b, juce::Justification::centredLeft, false);
+        g.setColour (juce::Colour (0xff2a2c2f));
+        g.fillRect (brand.getX(), brand.getBottom() - 1, brand.getWidth() - 1, 1);
+    }
+
+    auto header = left.removeFromTop (36);
     g.setColour (juce::Colour (0xff2a2c2f));
     g.fillRect (header.getX(), header.getBottom() - 1, header.getWidth() - 1, 1);
     g.setColour (Theme::soft);
