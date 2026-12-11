@@ -37,6 +37,18 @@ Download **ObsidianDAW-windows.zip** from the newest release on this repository'
 - **Bottom bar:** play, record, metronome (a click, with a higher, louder note on beat 1), tempo and time signature, and how busy the CPU is. If no sound is flowing (no interface open, or it is held by another program), a red **No audio** sign shows there instead: click it to try again or to open Settings › Audio. Pressing Play without sound tells you why instead of doing nothing.
 - **Plugin windows:** the plugin's name, its CPU and latency, on / off, keep on top and close. Space, Ctrl+Z / Ctrl+Y and Ctrl+S still work while one is in front (unless the plugin's own screen uses the key). A window last seen on a screen that's no longer connected opens on your main screen.
 
+## Stock plugins
+
+Obsidian's own effects, in the browser with the other plugins (their square is the gem's colour) and in their usual groups. They load instantly, never need scanning, and their settings, automation and windows work like any plugin's.
+
+- **EQ:** 9 bands you drag on the curve (low / high cut at 12, 24 or 48 dB, shelves, bells, notch), with a 3D analyzer behind it.
+- **Compressor:** threshold, ratio, attack, release, makeup or auto gain; knee, mix and a side-chain low cut under More.
+- **Limiter:** look-ahead (1.5 ms), true peak, so nothing passes the ceiling.
+- **Gate:** threshold, range, attack, hold, release; it closes 4 dB below where it opens, so it doesn't chatter.
+- **Reverb:** Room, Hall and Plate; size, decay, pre-delay, damping, mix; depth, rate, diffusion, early reflections, width, low and high cut and Freeze under More.
+- **Delay:** time or note length (Sync), feedback, tone, ping-pong; low cut, width, wobble and duck under More.
+- **Chorus, Flanger, Phaser, Tremolo**, **Saturation** (Tape, Tube, Clip; 4x oversampled), **Filter** (LP, HP, BP, Notch with an LFO), **Utility** (gain, pan, width, mono, swap, phase) and a **Tuner** (chromatic, guitar, bass, with a strobe).
+
 ## Settings
 
 - **Audio:** driver type, audio interface (TEST plays a short sound, the dots show the input level), inputs, outputs, sample rate, buffer size and the delay it gives.

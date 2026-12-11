@@ -116,7 +116,16 @@ target_sources(${APP_TARGET} PRIVATE
     Source/UI/StartWindow.cpp
     Source/UI/MainComponent.cpp
     Source/UI/StressTest.cpp
-    Source/UI/Bench.cpp)
+    Source/UI/Bench.cpp
+    # Obsidian's own stock plugins (their sound in Source/Stock/dsp, plain C++)
+    Source/Stock/StockBase.cpp
+    Source/Stock/StockUI.cpp
+    Source/Stock/StockPlugins.cpp
+    Source/Stock/Plugins/Dynamics.cpp
+    Source/Stock/Plugins/Space.cpp
+    Source/Stock/Plugins/Modulation.cpp
+    Source/Stock/Plugins/Tone.cpp
+    Source/Stock/Plugins/Tools.cpp)
 target_include_directories(${APP_TARGET} PRIVATE Source)
 
 target_compile_definitions(${APP_TARGET} PRIVATE

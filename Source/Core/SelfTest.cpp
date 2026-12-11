@@ -6,6 +6,7 @@
 #include "PluginGuard.h"
 #include "Headroom.h"
 #include "../UI/Browser.h"
+#include "../Stock/StockPlugins.h"
 #include "HitFinder.h"
 #include "WavePeaks.h"
 
@@ -854,6 +855,29 @@ int runSelfTest (te::Engine& engine, juce::PropertiesFile& props)
         l << "\naudio device types:";
         for (auto* t : dm.getAvailableDeviceTypes()) l << " " << t->getTypeName();
         say (l);
+    }
+
+    // ---- Obsidian's own plugins: listed, grouped in the browser and loaded on a track by the engine
+    {
+        const auto stock = StockPlugins::descriptions();
+        int listed = 0;
+        for (auto& d : stock)
+            if (engine.getPluginManager().knownPluginList.getTypeForIdentifierString (d.createIdentifierString()) != nullptr) ++listed;
+        check (listed == 14, "the 14 stock plugins are in the plugin list (" + juce::String (listed) + ")");
+        juce::StringArray groups;
+        for (auto& d : stock) groups.add (d.name + "=" + PluginKinds::of (d).group);
+        check (groups.contains ("Reverb=Reverb") && groups.contains ("EQ=EQ & filter") && groups.contains ("Compressor=Dynamics")
+               && groups.contains ("Saturation=Drive") && groups.contains ("Chorus=Modulation") && groups.contains ("Tuner=Meters & tools"),
+               "stock plugins land in the right browser groups (" + groups.joinIntoString (", ") + ")");
+        if (auto* t = s.addTrack (TrackKind::audio))
+        {
+            int loaded = 0;
+            for (auto& d : stock)
+                if (auto pl = s.addPlugin (*t, d))
+                    if (auto* ext = dynamic_cast<te::ExternalPlugin*> (pl.get()); ext != nullptr && ext->getAudioPluginInstance() != nullptr) ++loaded;
+            check (loaded == 14, "the engine loads every stock plugin on a track (" + juce::String (loaded) + " of 14)");
+            s.deleteTrack (*t);
+        }
     }
 
     s.getFile().getParentDirectory().deleteRecursively();

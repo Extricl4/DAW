@@ -1,5 +1,6 @@
 #include "Browser.h"
 #include "Dialogs.h"
+#include "../Stock/StockPlugins.h"
 #include <map>
 #include <set>
 
@@ -214,6 +215,8 @@ namespace PluginColours
         auto key = maker.trim().toLowerCase();
         if (isNeural (key))
             return juce::Colour (lavender);
+        if (key == "obsidian")
+            return juce::Colour (0xffe8dfcc);                // Obsidian's own plugins: the gem's light facet
         if (key.isEmpty())
             return juce::Colour (0xff8a8d92);                // maker unknown: grey
         auto it = assigned.find (key);
@@ -566,7 +569,7 @@ juce::Array<juce::PluginDescription> Browser::instrumentList (te::Engine& e)
 {
     juce::Array<juce::PluginDescription> out;
     for (auto& d : e.getPluginManager().knownPluginList.getTypes())
-        if (d.isInstrument && d.pluginFormatName == "VST3")
+        if (d.isInstrument && (d.pluginFormatName == "VST3" || StockPlugins::isStock (d)))
             out.add (d);
     std::sort (out.begin(), out.end(), [] (auto& a, auto& b) { return a.name.compareNatural (b.name) < 0; });
     return out;
@@ -605,7 +608,7 @@ void Browser::refill()
     }
     for (auto& d : engine.getPluginManager().knownPluginList.getTypes())
     {
-        if (d.isInstrument != instruments || d.pluginFormatName != "VST3") continue;
+        if (d.isInstrument != instruments || (d.pluginFormatName != "VST3" && ! StockPlugins::isStock (d))) continue;
         auto maker = PluginKinds::maker (d.manufacturerName);
         auto name = PluginKinds::name (d.name, d.manufacturerName);
         if (! seen.insert (name.toLowerCase() + "|" + maker.toLowerCase()).second) continue;

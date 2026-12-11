@@ -9,6 +9,7 @@
 #include "Core/PluginGuard.h"
 #include "Core/Headroom.h"
 #include "Core/CrashReport.h"
+#include "Stock/StockPlugins.h"
 
 int runSelfTest (te::Engine&, juce::PropertiesFile&);
 void startStressTest (MainComponent&, Session&, const juce::String& commandLine);
@@ -144,7 +145,7 @@ public:
     bool moreThanOneInstanceAllowed() override
     {
         const auto args = getCommandLineParameters();
-        if (args.contains ("--uitest") || args.contains ("--selftest") || args.contains ("--bench") || args.contains ("--demo"))
+        if (args.contains ("--uitest") || args.contains ("--selftest") || args.contains ("--bench") || args.contains ("--demo") || args.contains ("--stocktest"))
             return true;                                                     // the tests can run beside the app (and each other)
         if (juce::SystemStats::getEnvironmentVariable ("OBSIDIAN_TEST_NO_SCAN_HELPER", {}).isNotEmpty())
             return false;                                                    // tests: act like builds up to 7 (the helper can't start)
@@ -233,7 +234,7 @@ public:
                             [] { Session::emergencySave(); });
         CrashReport::install();
         const bool quietRun = commandLine.contains ("--uitest") || commandLine.contains ("--stress") || commandLine.contains ("--bench")
-                           || commandLine.contains ("--selftest") || commandLine.contains ("--demo");
+                           || commandLine.contains ("--selftest") || commandLine.contains ("--demo") || commandLine.contains ("--stocktest");
         if (! quietRun || commandLine.contains ("--freezewatch"))
         {
             CrashReport::watchForFreezes (10);
@@ -250,6 +251,8 @@ public:
         engine->getPluginManager().createBuiltInType<MonoPlugin>();    // the tracks' mono switch
         engine->getPluginManager().createBuiltInType<CentrePlugin>();  // one-sided sound kept in the middle
         engine->getPluginManager().createBuiltInType<HeadroomPlugin>(); // the faders' last 6 dB (up to +12)
+        // Obsidian's own plugins (EQ, compressor, reverb, delay...): a plugin format of their own, listed like VST3s
+        StockPlugins::install (engine->getPluginManager().pluginFormatManager, engine->getPluginManager().knownPluginList);
         // the metronome: a woodblock-like click, and a clear higher note on beat 1 (written next to the settings)
         {
             auto dir = props->getFile().getParentDirectory().getChildFile ("Metronome");
@@ -284,6 +287,18 @@ public:
         if (commandLine.contains ("--selftest"))
         {
             setApplicationReturnValue (runSelfTest (*engine, *props));
+            quit();
+            return;
+        }
+
+        // the build machine's check of the stock plugins: each loads, sounds clean at every setting, saves and reloads
+        if (commandLine.contains ("--stocktest"))
+        {
+            juce::String report;
+            const int fails = StockPlugins::runTests (report);
+            std::cout << report << std::flush;
+            juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("ObsidianDAW-stocktest.txt").replaceWithText (report);
+            setApplicationReturnValue (fails == 0 ? 0 : 1);
             quit();
             return;
         }

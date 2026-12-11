@@ -1,17 +1,19 @@
 # Builds "Obsidian DAW.exe" on a Windows machine at GitHub (Visual Studio 2022, ASIO on), tests it there,
 # and publishes it as a Release you can download from the repository's Releases page.
+# Other branches (work in progress, like the stock plugins) are built and tested the same way, but not
+# published: their .exe is under the run's Artifacts, and it never updates itself.
 name: Windows build
 
 on:
   push:
-    branches: [ main ]
+    branches: [ '**' ]
   workflow_dispatch:
 
 permissions:
   contents: write          # to publish the Release
 
 concurrency:
-  group: windows-build
+  group: windows-build-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -34,7 +36,8 @@ jobs:
 
       - name: Configure (downloads the engine, JUCE and the ASIO SDK)
         env:
-          BUILD_NUMBER: ${{ github.run_number }}      # shown in Settings > Updates, compared with the newest release
+          # shown in Settings > Updates, compared with the newest release (a branch build has none: it never updates itself)
+          BUILD_NUMBER: ${{ github.ref == 'refs/heads/main' && github.run_number || '' }}
         run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOBSIDIAN_TEST_PLUGIN=ON -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
 
       - name: Build
@@ -59,6 +62,15 @@ jobs:
             }
             throw "self-test failed (exit code $($p.ExitCode))"
           }
+
+      - name: Stock plugin test (each of Obsidian's own plugins loads, sounds clean at every setting, saves and reloads)
+        shell: pwsh
+        run: |
+          $exe = "build\ObsidianDAW_artefacts\Release\Obsidian DAW.exe"
+          $p = Start-Process -FilePath $exe -ArgumentList "--stocktest" -PassThru
+          if (-not $p.WaitForExit(600000)) { Stop-Process -Id $p.Id -Force; throw "stock plugin test timed out" }
+          Get-Content "$env:TEMP\ObsidianDAW-stocktest.txt" -ErrorAction SilentlyContinue
+          if ($p.ExitCode -ne 0) { throw "stock plugin test failed (exit code $($p.ExitCode))" }
 
       - name: Plugin scan test (finds a test VST3 with the same scanner as Settings > Plugins)
         shell: pwsh
@@ -132,6 +144,7 @@ jobs:
           path: dist/
 
       - name: Publish release
+        if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
