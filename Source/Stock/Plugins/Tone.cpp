@@ -113,9 +113,12 @@ public:
         std::vector<float> ys;
         for (size_t k = 0; k < wf.size(); ++k)
         {
-            const float bin = wf[k] / (float) sr * 4096.0f;
-            const int b0 = juce::jlimit (1, 2046, (int) bin);
-            const float m = juce::jmax (fftIn[(size_t) b0], fftIn[(size_t) b0 + 1]) / 1024.0f;
+            // average over a band about 1/12 octave wide, so the picture is a smooth landscape
+            const int lo = juce::jlimit (1, 2046, (int) (wf[k] / 1.03f / (float) sr * 4096.0f));
+            const int hi = juce::jlimit (lo + 1, 2047, (int) (wf[k] * 1.03f / (float) sr * 4096.0f) + 1);
+            double e = 0;
+            for (int bin = lo; bin < hi; ++bin) e += (double) fftIn[(size_t) bin] * fftIn[(size_t) bin];
+            const float m = (float) std::sqrt (e / (hi - lo)) / 1024.0f;
             const float db = obs::dsp::gainToDb (m) + 3.0f * std::log2 (wf[k] / 1000.0f);     // tilted like pink noise sounds even
             smooth[k] = db > smooth[k] ? db : smooth[k] * 0.8f + db * 0.2f;
             ys.push_back (yBot - (juce::jlimit (-100.0f, -12.0f, smooth[k]) + 100.0f) / 88.0f * (yBot - yTop) * 0.85f);
