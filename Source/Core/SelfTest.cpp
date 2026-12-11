@@ -927,6 +927,31 @@ int runSelfTest (te::Engine& engine, juce::PropertiesFile& props)
 // "--demo": a small project with real audio and MIDI, for trying the UI.
 void makeDemoProject (Session& s)
 {
+    // (screenshots) recordings from a folder instead: a track for each .wav in it, by name
+    if (auto folder = juce::SystemStats::getEnvironmentVariable ("OBSIDIAN_DEMO_AUDIO", {}); folder.isNotEmpty())
+    {
+        auto files = juce::File (folder).findChildFiles (juce::File::findFiles, false, "*.wav");
+        files.sort();
+        for (auto& f : files)
+            if (auto* t = s.addTrack (TrackKind::audio, -1, f.getFileNameWithoutExtension()))
+                s.importFile (f, *t, {});
+        // and a MIDI drum part (kick, snare, hi-hats, a crash)
+        if (auto* kit = s.addTrack (TrackKind::instrument, -1, "Drum Kit"))
+        {
+            s.addBuiltIn (*kit, "4osc");
+            if (auto* clip = s.createMidiClip (*kit, { {}, te::TimePosition::fromSeconds (8.0) }))
+                for (int bar = 0; bar < 4; ++bar)
+                {
+                    const double b0 = bar * 4.0;
+                    for (int e = 0; e < 8; ++e) clip->getSequence().addNote (42, te::BeatPosition::fromBeats (b0 + e * 0.5), te::BeatDuration::fromBeats (0.25), e % 2 ? 70 : 100, 0, nullptr);
+                    for (double k : { 0.0, 1.5, 2.5 }) clip->getSequence().addNote (36, te::BeatPosition::fromBeats (b0 + k), te::BeatDuration::fromBeats (0.25), 110, 0, nullptr);
+                    for (double k : { 1.0, 3.0 }) clip->getSequence().addNote (38, te::BeatPosition::fromBeats (b0 + k), te::BeatDuration::fromBeats (0.25), 105, 0, nullptr);
+                    if (bar == 0) clip->getSequence().addNote (49, te::BeatPosition::fromBeats (0.0), te::BeatDuration::fromBeats (0.25), 110, 0, nullptr);
+                }
+        }
+        s.edit().getUndoManager().clearUndoHistory();
+        return;
+    }
     auto dir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("mydaw_demo_audio");
     dir.createDirectory();
     auto write = [&] (const juce::String& name, int kind)

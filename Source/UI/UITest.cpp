@@ -390,6 +390,58 @@ private:
                         mc.closeAllRollWindows();
                         mc.setRollClip (nullptr);
                     }
+                // the piano roll's names column: only for what isn't pitched (a drum track), never for a piano; and its
+                // copy / paste (pasted at the playhead when the mouse isn't over the roll), cut and duplicate
+                {
+                    auto* drums = session.addTrack (TrackKind::instrument, -1, "Drums");
+                    auto* keys = session.addTrack (TrackKind::instrument, -1, "Piano");
+                    if (drums != nullptr && keys != nullptr)
+                    {
+                        session.addBuiltIn (*drums, "4osc");
+                        session.addBuiltIn (*keys, "4osc");
+                        auto* dp = session.createMidiClip (*drums, { {}, te::TimePosition::fromSeconds (8.0) });
+                        auto* kp = session.createMidiClip (*keys, { {}, te::TimePosition::fromSeconds (8.0) });
+                        if (dp != nullptr && kp != nullptr)
+                        {
+                            mc.setRollClip (kp);
+                            auto& r = mc.roll;
+                            r.updateDrums (true);
+                            const bool pianoPlain = ! r.drumMode && r.namesW == 0;
+                            mc.setRollClip (dp);
+                            r.updateDrums (true);
+                            check (pianoPlain && r.drumMode && r.namesW > 0 && r.drumNames[36] == "Kick" && r.drumNames[38] == "Snare",
+                                   "piano roll: names left of the keys for a drum track (Kick on C1), none for a piano");
+
+                            auto& seq = dp->getSequence();
+                            seq.addNote (36, te::BeatPosition::fromBeats (0.0), te::BeatDuration::fromBeats (0.25), 100, 0, nullptr);
+                            seq.addNote (38, te::BeatPosition::fromBeats (1.0), te::BeatDuration::fromBeats (0.25), 100, 0, nullptr);
+                            r.selected.clear();
+                            for (auto* n : seq.getNotes()) r.selected.add (n->state);
+                            r.copyNotes (false);
+                            session.setPlayhead (session.edit().tempoSequence.toTime (te::BeatPosition::fromBeats (4.0)));
+                            r.pasteNotes();
+                            int at4 = 0, at5 = 0;
+                            for (auto* n : seq.getNotes())
+                            {
+                                if (std::abs (n->getStartBeat().inBeats() - 4.0) < 1.0e-6 && n->getNoteNumber() == 36) ++at4;
+                                if (std::abs (n->getStartBeat().inBeats() - 5.0) < 1.0e-6 && n->getNoteNumber() == 38) ++at5;
+                            }
+                            check (seq.getNumNotes() == 4 && at4 == 1 && at5 == 1 && r.selected.size() == 2,
+                                   "piano roll: copy and paste notes (same keys on a drum track, at the playhead)");
+                            r.duplicateNotes();
+                            check (seq.getNumNotes() == 6, "piano roll: duplicate notes");
+                            r.copyNotes (true);
+                            check (seq.getNumNotes() == 4 && r.selected.isEmpty(), "piano roll: cut notes");
+                            // pasted past the end of the part: the part grows to hold them
+                            session.setPlayhead (session.edit().tempoSequence.toTime (te::BeatPosition::fromBeats (30.0)));
+                            const double endBefore = dp->getEndBeat().inBeats();
+                            r.pasteNotes();
+                            check (dp->getEndBeat().inBeats() > endBefore + 1.0, "piano roll: a paste past the end makes the part longer");
+                        }
+                        mc.setRollClip (nullptr);
+                    }
+                }
+
                 // the piano roll after a track is deleted and the delete undone: its part comes back, in the bottom roll and
                 // in its window (which opens again)
                 if (auto* inst = session.addTrack (TrackKind::instrument, -1, "Keys"))

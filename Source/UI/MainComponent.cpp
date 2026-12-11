@@ -1179,6 +1179,10 @@ bool MainComponent::keyPressed (const juce::KeyPress& k)
         if (code == 'S') { session.save(); return true; }
         if (code == 'O') { openProject(); return true; }
         if (code == 'N') { whenSafeToDiscard ([this] { session.newProject(); }); return true; }
+        // with the mouse over the piano roll, copy and paste are about its notes (pasted where the mouse is)
+        if ((code == 'C' || code == 'X' || code == 'V' || code == 'D') && ! mods.isShiftDown() && roll.isShowing()
+            && roll.getClip() != nullptr && roll.isMouseOver (true))
+            return roll.keyPressed (k);
         if (code == 'D') { duplicateSelectedClips(); return true; }
         if (code == 'A') { selectAllClips(); return true; }
         if (code == 'C') { copyClips (false); return true; }

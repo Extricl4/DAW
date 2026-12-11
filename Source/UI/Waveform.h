@@ -3,8 +3,9 @@
 #include "../Core/WavePeaks.h"
 namespace te = tracktion;
 
-// Draws audio the way the design does: each channel around its own centre line, one light fill, the quiet parts
-// made easier to see ("Fuller", a setting), the clip's fades applied, and red marks at the edges where it clipped.
+// Draws audio: each channel around its own centre line, per screen pixel (sharp on scaled screens), as a smooth shape:
+// the peaks solid, the body of the sound (its average level) lighter on top, a crisp edge; the quiet parts made easier
+// to see ("Fuller", a setting), the clip's fades applied, and red marks at the edges where it clipped.
 // Zoomed in far enough it draws the samples themselves: a line through them, a dot on each when they're far apart.
 namespace Waveform
 {

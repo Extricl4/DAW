@@ -149,6 +149,36 @@ bool draw (juce::Graphics& g, juce::Rectangle<int> area, WavePeaks& wp, const ju
         }
     }
 
+    {
+        // the outline drawn from overlapping windows: each column also sees its neighbours (about a pixel each side),
+        // so the edge is smooth instead of jumping up and down from one column to the next; the body is averaged
+        const int radius = juce::jmax (1, (int) std::round (scale));
+        std::vector<Column> smooth (cols.size());
+        for (int i = 0; i < n; ++i)
+            for (int c = 0; c < fileCh; ++c)
+            {
+                Column out;
+                double rsum = 0; int rn = 0;
+                for (int k = juce::jmax (0, i - radius); k <= juce::jmin (n - 1, i + radius); ++k)
+                {
+                    auto& o = cols[(size_t) (k * fileCh + c)];
+                    if (! o.valid) continue;
+                    out.lo = out.valid ? juce::jmin (out.lo, o.lo) : o.lo;
+                    out.hi = out.valid ? juce::jmax (out.hi, o.hi) : o.hi;
+                    out.valid = true;
+                    rsum += (double) o.rms * o.rms; ++rn;
+                }
+                auto& self = cols[(size_t) (i * fileCh + c)];
+                if (! self.valid) continue;                  // (no data here: none drawn, however near the neighbours)
+                out.rms = rn > 0 ? (float) std::sqrt (rsum / rn) : 0.0f;
+                out.clipped = self.clipped;
+                // the outline: between this column's own peak and its neighbours' (a max filter alone makes it fat)
+                out.hi = 0.5f * (out.hi + self.hi);
+                out.lo = 0.5f * (out.lo + self.lo);
+                smooth[(size_t) (i * fileCh + c)] = out;
+            }
+        cols.swap (smooth);
+    }
     const float minThick = 1.0f / scale;                            // silence still shows: one screen pixel
     for (int c = 0; c < ch; ++c)
     {
@@ -210,10 +240,13 @@ bool draw (juce::Graphics& g, juce::Rectangle<int> area, WavePeaks& wp, const ju
             }
         }
         closeRun();
-        g.setColour (st.wave.withMultipliedAlpha (0.55f));
+        // the peaks solid, the body of the sound (its average level) lighter on top, and a crisp edge
+        g.setColour (st.wave.withMultipliedAlpha (0.82f));
         g.fillPath (peaksPath);
-        g.setColour (st.wave);
+        g.setColour (st.wave.brighter (0.35f));
         g.fillPath (bodyPath);
+        g.setColour (st.wave);
+        g.strokePath (peaksPath, juce::PathStrokeType (1.0f / scale));
         if (! clips.isEmpty())
         {
             g.setColour (juce::Colour (0xffe5484d));

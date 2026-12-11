@@ -30,6 +30,12 @@ public:
     bool keyPressed (const juce::KeyPress&) override;
     bool deleteSelected();
     void quantize();                                    // selected notes (or all) to the grid
+    // Copy / cut the selected notes; paste them where the mouse is (in time, and in pitch unless it's a drum kit),
+    // else at the playhead; duplicate them right after themselves. One clipboard for every piano roll.
+    bool copyNotes (bool cut);
+    bool pasteNotes();
+    bool duplicateNotes();
+    static bool hasCopiedNotes();
     std::function<void()> onPopOut;                     // open in its own window / put back
     void setBig (bool);                                 // in its own window: bigger rows and keys (.roll.big)
     int toolIndex() const                               { return (int) tool; }
@@ -66,7 +72,7 @@ private:
     // drum kits: what each key plays (the plugin's own names, else the General MIDI drum map) in a column left of
     // the keys; drum mode draws each hit as a diamond, like Cubase's drum editor
     std::array<juce::String, 128> drumNames;
-    bool hasDrumNames = false, drumMode = false;
+    bool hasDrumNames = false, drumMode = false, pluginNames = false;   // hasDrumNames: the names column shows (drum mode)
     te::EditItemID drumsFor;                       // the instrument the names were read from (by ID: a pointer could be reused)
     bool drumCheckQueued = false;
     int namesW = 0;                                // the names column
