@@ -50,7 +50,6 @@ Download **ObsidianDAW-windows.zip** from the newest release on this repository'
 
 - **Crash:** the project as it was in memory goes to a backup file, and a short report of where it crashed is saved as `CrashLog.txt` (in `%APPDATA%\Obsidian DAW`). Next start offers the backup. The last saved version is kept as "before-recovery".
 - **A plugin that crashes when a project opens:** next start offers **Open without plugins**. Their settings are kept; remove the bad one, save, restart.
-- **A plugin that froze or crashed the app as you added it:** adding it again asks first.
 - **The window** always opens fully on the screen (a saved size bigger than the screen is made to fit).
 - **A plugin that won't load** (moved, uninstalled): a message says so, the rest of the project works.
 - **Damaged project file:** it is left untouched, you're told why, and a new project opens instead.
