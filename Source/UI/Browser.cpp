@@ -615,7 +615,7 @@ void Browser::refill()
         bool match = true;
         for (auto& w : words) if (! hay.contains (w)) { match = false; break; }
         if (! match) continue;
-        Item it { "ext:" + d.createIdentifierString(), name, byMaker ? kind.group : maker, kind.icon, maker, d.fileOrIdentifier };
+        Item it { "ext:" + d.createIdentifierString(), name, byMaker ? kind.group : juce::String(), kind.icon, maker, d.fileOrIdentifier };   // no maker names under the plugins
         if (byMaker)
             byMakerGroups[maker.isNotEmpty() ? maker : juce::String ("Unknown maker")].push_back (it);
         else

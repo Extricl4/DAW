@@ -738,7 +738,7 @@ public:
             if (auto* ext = dynamic_cast<te::ExternalPlugin*> (inst))
             {
                 auto pn = ext->getNumPrograms() > 0 ? ext->getCurrentProgramName().trim() : juce::String();
-                slot.patch = pn.isNotEmpty() && pn != "Default" && pn != "Init" ? pn : ext->desc.manufacturerName;
+                slot.patch = pn.isNotEmpty() && pn != "Default" && pn != "Init" ? pn : juce::String();
             }
             slot.onClick = [this, id = track->itemID, &s]
             {
@@ -1189,10 +1189,7 @@ namespace Pops
                     auto t = r.withTrimmedLeft (46).withTrimmedRight (on ? 28 : 8);
                     g.setColour (Theme::text);
                     g.setFont (Theme::font (12.5f, 500));
-                    g.drawText (d.name, t.withHeight (16).withY (r.getCentreY() - 15), juce::Justification::centredLeft, true);
-                    g.setColour (Theme::mute);
-                    g.setFont (Theme::font (11.0f));
-                    g.drawText (d.manufacturerName, t.withHeight (14).withY (r.getCentreY() + 1), juce::Justification::centredLeft, true);
+                    g.drawText (d.name, t, juce::Justification::centredLeft, true);
                     if (on)
                         Theme::icon (g, Theme::Icons::check, juce::Rectangle<float> (14.0f, 14.0f).withCentre ({ (float) r.getRight() - 16.0f, (float) r.getCentreY() }), Theme::text, 2.6f);
                 }

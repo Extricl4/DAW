@@ -1,5 +1,6 @@
 #include "MainComponent.h"
 #include "../Core/CrashReport.h"
+#include "../Core/PluginGuard.h"
 #include "Dialogs.h"
 #include "Waveform.h"
 #include "Core/AudioSetup.h"
@@ -834,6 +835,15 @@ void MainComponent::addPluginByKey (const juce::String& key, te::AudioTrack* tar
     else
         return;
 
+    // it froze or crashed the app last time it loaded: ask before trying again
+    if (! builtIn && PluginGuard::froze (desc))
+    {
+        if (! juce::AlertWindow::showOkCancelBox (juce::MessageBoxIconType::WarningIcon, desc.name + " froze or crashed " + APP_NAME + " last time",
+                                                  "Try loading it again?", "Load it", "Cancel", this, nullptr))
+            return;
+        PluginGuard::forgive (desc);
+    }
+
     session.mark (instrument ? "Instrument" : "Add effect");
     if (toMaster && ! instrument && ! builtIn)
     {
@@ -841,6 +851,7 @@ void MainComponent::addPluginByKey (const juce::String& key, te::AudioTrack* tar
         te::Plugin::Ptr pl;
         {
             CrashReport::Doing doing ("Loading " + desc.name + " (" + desc.manufacturerName + ") on the master");
+            PluginGuard::Loading guard (desc);
             pl = session.addMasterPlugin (desc, index);
         }
         CrashReport::reinstall();           // (a plugin can swap the crash handler for its own as it loads)
@@ -883,6 +894,8 @@ void MainComponent::addPluginByKey (const juce::String& key, te::AudioTrack* tar
     te::Plugin::Ptr pl;
     {
         CrashReport::Doing doing ("Loading " + (builtIn ? id : desc.name + " (" + desc.manufacturerName + ", " + desc.pluginFormatName + ")"));
+        std::unique_ptr<PluginGuard::Loading> guard;
+        if (! builtIn) guard = std::make_unique<PluginGuard::Loading> (desc);
         pl = builtIn ? session.addBuiltIn (*target, id, instrument ? -1 : index) : session.addPlugin (*target, desc, instrument ? -1 : index);
     }
     CrashReport::reinstall();               // (a plugin can swap the crash handler for its own as it loads)

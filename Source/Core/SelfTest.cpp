@@ -2,6 +2,8 @@
 // (tracks, import, split, crop, move, undo, plugins, tempo, save/reopen, render). Prints PASS/FAIL lines.
 #include "Session.h"
 #include "MonoPlugin.h"
+#include "CentrePlugin.h"
+#include "PluginGuard.h"
 #include "Headroom.h"
 #include "../UI/Browser.h"
 #include "HitFinder.h"
@@ -35,6 +37,26 @@ namespace
         juce::AudioBuffer<float> b (1, (int) (seconds * 48000));
         for (int i = 0; i < b.getNumSamples(); ++i)
             b.setSample (0, i, peak * std::sin (juce::MathConstants<float>::twoPi * 220.0f * i / 48000.0f));
+        w->writeFromAudioSampleBuffer (b, 0, b.getNumSamples());
+        return f;
+    }
+
+    // two channels: a 220 Hz tone at leftPeak on the left, and on the right a tone at rightPeak (330 Hz when
+    // otherPitch, so the two sides really differ)
+    juce::File writeStereoWav (const juce::File& f, double seconds, float leftPeak, float rightPeak, bool otherPitch)
+    {
+        juce::WavAudioFormat wav;
+        f.deleteFile();
+        std::unique_ptr<juce::OutputStream> out (f.createOutputStream());
+        std::unique_ptr<juce::AudioFormatWriter> w (wav.createWriterFor (out.get(), 48000.0, 2, 24, {}, 0));
+        if (w == nullptr) return {};
+        out.release();
+        juce::AudioBuffer<float> b (2, (int) (seconds * 48000));
+        for (int i = 0; i < b.getNumSamples(); ++i)
+        {
+            b.setSample (0, i, leftPeak * std::sin (juce::MathConstants<float>::twoPi * 220.0f * i / 48000.0f));
+            b.setSample (1, i, rightPeak * std::sin (juce::MathConstants<float>::twoPi * (otherPitch ? 330.0f : 220.0f) * i / 48000.0f));
+        }
         w->writeFromAudioSampleBuffer (b, 0, b.getNumSamples());
         return f;
     }
@@ -117,6 +139,78 @@ int runSelfTest (te::Engine& engine, juce::PropertiesFile& props)
             }
             else
                 check (false, "the mono plugin type is registered");
+
+            // keeping one-sided sound in the middle
+            juce::ValueTree v (te::IDs::PLUGIN);
+            v.setProperty (te::IDs::type, CentrePlugin::xmlTypeName, nullptr);
+            v.setProperty ("role", "out", nullptr);
+            auto cp = s.edit().getPluginCache().createNewPlugin (v);
+            if (auto* c = dynamic_cast<CentrePlugin*> (cp.get()))
+            {
+                c->initialise ({ te::TimePosition(), 48000.0, 512 });
+                juce::AudioBuffer<float> b (2, 512), in (2, 512);
+                int k = 0;
+                auto block = [&] (float l, float r, float rHz)
+                {
+                    for (int i = 0; i < 512; ++i, ++k)
+                    {
+                        in.setSample (0, i, l * std::sin (juce::MathConstants<float>::twoPi * 220.0f * k / 48000.0f));
+                        in.setSample (1, i, r * std::sin (juce::MathConstants<float>::twoPi * rHz * k / 48000.0f));
+                    }
+                    b.makeCopyOf (in);
+                    c->applyToBuffer (te::PluginRenderContext (&b, juce::AudioChannelSet::stereo(), 0, 512, nullptr, 0.0, {}, true, false, false, false));
+                };
+                auto diff = [&]
+                {
+                    float d = 0;
+                    for (int i = 0; i < 512; ++i) d = juce::jmax (d, std::abs (b.getSample (0, i) - b.getSample (1, i)));
+                    return d;
+                };
+                auto same = [&]
+                {
+                    for (int ch = 0; ch < 2; ++ch)
+                        for (int i = 0; i < 512; ++i)
+                            if (b.getSample (ch, i) != in.getSample (ch, i)) return false;
+                    return true;
+                };
+                for (int i = 0; i < 40; ++i) block (0.5f, 0.0f, 220.0f);
+                check (diff() < 1.0e-6f && b.getMagnitude (1, 0, 512) > 0.45f, "centre: sound on the left only plays in the middle");
+                for (int i = 0; i < 40; ++i) block (0.5f, 0.4f, 330.0f);
+                check (same(), "centre: real stereo (both sides playing) goes through untouched");
+                for (int i = 0; i < 400; ++i) block (0.0f, 0.3f, 220.0f);         // (after real stereo it waits a few seconds)
+                check (diff() < 1.0e-6f && b.getMagnitude (0, 0, 512) > 0.25f, "centre: sound on the right only plays in the middle too");
+                for (int i = 0; i < 40; ++i) block (0.5f, 0.5f * 0.2f, 330.0f);
+                check (same(), "centre: a side 14 dB quieter is left alone (panned, not one-sided)");
+                for (int i = 0; i < 40; ++i) block (0.0f, 0.0f, 220.0f);
+                check (b.getMagnitude (0, 512) == 0.0f, "centre: silence stays silent");
+            }
+            else
+                check (false, "the centre plugin type is registered");
+
+            // where the stages sit: "in" first on audio tracks, "out" after the plugins of stereo tracks
+            auto stages = [] (te::AudioTrack& t, int& inAt, int& outAt)
+            {
+                inAt = outAt = -1;
+                for (int i = 0; i < t.pluginList.size(); ++i)
+                    if (auto* c = dynamic_cast<CentrePlugin*> (t.pluginList[i])) (c->isInput() ? inAt : outAt) = i;
+            };
+            int inAt, outAt;
+            stages (*audio, inAt, outAt);
+            check (! s.isStereo (*audio) && inAt == 0 && outAt < 0, "a mono audio track: only the input stage");
+            s.setStereo (*audio, true);
+            if (auto rev = s.addBuiltIn (*audio, "reverb"))
+            {
+                stages (*audio, inAt, outAt);
+                const int revAt = audio->pluginList.indexOf (rev.get());
+                check (inAt == 0 && revAt > inAt && outAt > revAt && outAt < audio->pluginList.indexOf (audio->getVolumePlugin())
+                       && s.userPlugins (*audio).size() == 1, "a stereo audio track: input stage, the plugins, then the output stage (both hidden)");
+                rev->deleteFromParent();
+            }
+            s.setStereo (*audio, false);
+            stages (*audio, inAt, outAt);
+            check (! s.isStereo (*audio) && inAt == 0 && outAt < 0, "back to mono takes the output stage away");
+            stages (*inst, inAt, outAt);
+            check (s.isStereo (*inst) && inAt < 0 && outAt >= 0, "an instrument track: only the output stage");
         }
     }
 
@@ -413,6 +507,80 @@ int runSelfTest (te::Engine& engine, juce::PropertiesFile& props)
                    clk (engine.getPropertyStorage().getProperty (te::SettingID::clickTrackSampleSmall).toString());
         check (acc.getFileName() == "accent-2.wav" && clk.getFileName() == "click-2.wav" && acc.getSize() > 1000 && clk.getSize() > 1000,
                "metronome: the click and the accent sounds are set");
+    }
+
+    // ---- a plugin that froze or crashed the app while loading: remembered, and asked about next time
+    {
+        auto dir = tmp.getChildFile ("guard");
+        dir.createDirectory();
+        juce::PropertiesFile::Options o;
+        o.applicationName = "guardtest";
+        o.filenameSuffix = ".settings";
+        juce::PropertiesFile gp (dir.getChildFile ("guard.settings"), o);
+        juce::PluginDescription d;
+        d.name = "Stuck Amp";
+        d.pluginFormatName = "VST3";
+        d.fileOrIdentifier = "C:\\Plugins\\Stuck Amp.vst3";
+        d.uniqueId = 1234;
+        check (PluginGuard::setup (dir, gp).isEmpty() && ! PluginGuard::froze (d), "plugin guard: nothing stuck at first");
+        {
+            PluginGuard::Loading ok (d);
+            check (dir.getChildFile ("Loading plugin.txt").existsAsFile(), "plugin guard: a loading plugin is written down");
+        }
+        check (! dir.getChildFile ("Loading plugin.txt").existsAsFile() && ! PluginGuard::froze (d), "plugin guard: a load that finished is forgotten");
+        auto* hung = new PluginGuard::Loading (d);              // the app stopped during this load: no destructor
+        juce::ignoreUnused (hung);
+        const auto name = PluginGuard::setup (dir, gp);       // the next start
+        check (name == "Stuck Amp" && PluginGuard::froze (d) && ! dir.getChildFile ("Loading plugin.txt").existsAsFile(),
+               "plugin guard: the plugin that was loading when the app stopped is remembered");
+        PluginGuard::forgive (d);
+        check (! PluginGuard::froze (d), "plugin guard: loading it anyway takes it off the list");
+        delete hung;
+        PluginGuard::settings() = nullptr;
+        PluginGuard::markerFile() = juce::File();
+    }
+
+    // ---- a stereo track: sound on one side only is heard in the middle; real stereo stays stereo
+    {
+        s.getFile().getParentDirectory().deleteRecursively();
+        s.newProject();
+        auto* a = s.addTrack (TrackKind::audio);
+        auto play = [&] (const juce::File& wav, float& l, float& r, float& diff)
+        {
+            l = r = diff = 0;
+            for (auto* c : a->getClips()) c->removeFromParent();
+            s.importFile (wav, *a, {});
+            auto f = tmp.getChildFile ("centre.wav");
+            f.deleteFile();
+            Session::ExportOptions eo;
+            eo.file = f;
+            eo.tailSeconds = 0.0;
+            if (! s.exportAudio (eo).isEmpty())
+                if (auto reader = std::unique_ptr<juce::AudioFormatReader> (juce::WavAudioFormat().createReaderFor (f.createInputStream().release(), true)))
+                {
+                    juce::AudioBuffer<float> b ((int) reader->numChannels, (int) reader->lengthInSamples);
+                    reader->read (&b, 0, (int) reader->lengthInSamples, 0, true, true);
+                    const int from = juce::jmin (b.getNumSamples(), 4800);    // after its first 0.1 s (it listens for a moment)
+                    l = b.getMagnitude (0, from, b.getNumSamples() - from);
+                    r = b.getNumChannels() > 1 ? b.getMagnitude (1, from, b.getNumSamples() - from) : 0.0f;
+                    if (b.getNumChannels() > 1)
+                        for (int i = from; i < b.getNumSamples(); ++i)
+                            diff = juce::jmax (diff, std::abs (b.getSample (0, i) - b.getSample (1, i)));
+                }
+        };
+        if (a != nullptr)
+        {
+            s.setStereo (*a, true);
+            float l, r, d;
+            play (writeStereoWav (tmp.getChildFile ("left-only.wav"), 1.0, 0.1f, 0.0f, false), l, r, d);
+            say ("stereo track, sound on the left only: left " + juce::String (l, 3) + ", right " + juce::String (r, 3));
+            check (l > 0.09f && d < 1.0e-4f, "a stereo track: sound on one side only plays in the middle");
+            play (writeStereoWav (tmp.getChildFile ("wide.wav"), 1.0, 0.1f, 0.08f, true), l, r, d);
+            say ("stereo track, real stereo: left " + juce::String (l, 3) + ", right " + juce::String (r, 3) + ", differ by " + juce::String (d, 3));
+            check (std::abs (l - 0.1f) < 0.005f && std::abs (r - 0.08f) < 0.005f && d > 0.05f, "a stereo track: real stereo stays as it is");
+        }
+        else
+            check (false, "a track for the centre test");
     }
 
     // ---- what you hear: mono, the faders' +12 dB, solo, and projects from before the +12 dB faders

@@ -5,6 +5,7 @@
 
 #include "MainComponent.h"
 #include "../Core/MonoPlugin.h"
+#include "../Core/CentrePlugin.h"
 #include "../Core/HitFinder.h"
 #include "../Core/WavePeaks.h"
 #include "PluginWindows.h"
@@ -350,6 +351,25 @@ private:
                 if (++monoMismatches <= 5)
                     std::cout << "MONO MISMATCH after step " << done << " on " << t->getName() << ": stereo " << (int) session.isStereo (*t)
                               << ", mono plugins " << monos << std::endl;
+            }
+            // the stages that keep one-sided sound in the middle: "in" first on an audio track, "out" after the
+            // plugins of a stereo audio or instrument track
+            const auto kind = Session::kindOf (*t);
+            int ins = 0, outs = 0, inAt = -1, outAt = -1, lastUser = -1;
+            auto& pl = t->pluginList;
+            for (int i = 0; i < pl.size(); ++i)
+                if (auto* c = dynamic_cast<CentrePlugin*> (pl[i])) { if (c->isInput()) { ++ins; inAt = i; } else { ++outs; outAt = i; } }
+            for (auto* u : session.userPlugins (*t)) lastUser = juce::jmax (lastUser, pl.indexOf (u));
+            const bool wantIn = kind == TrackKind::audio;
+            const bool wantOut = (kind == TrackKind::audio || kind == TrackKind::instrument) && session.isStereo (*t);
+            if (ins != (wantIn ? 1 : 0) || outs != (wantOut ? 1 : 0) || (wantIn && inAt != 0) || (wantOut && outAt < lastUser))
+            {
+                if (++monoMismatches <= 5)
+                    std::cout << "CENTRE MISMATCH after step " << done << " on " << t->getName() << ": kind " << (int) kind
+                              << ", stereo " << (int) session.isStereo (*t) << ", in " << ins << " at " << inAt << ", out " << outs
+                              << " at " << outAt << ", last plugin at " << lastUser << ":";
+                    for (auto* p : pl.getPlugins()) std::cout << " " << p->getPluginType();
+                    std::cout << std::endl;
             }
         }
     }

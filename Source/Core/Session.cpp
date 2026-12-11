@@ -2,6 +2,7 @@
 #include <map>
 #include <set>
 #include "MonoPlugin.h"
+#include "CentrePlugin.h"
 #include "Headroom.h"
 #include "HitFinder.h"
 #include "WavePeaks.h"
@@ -333,7 +334,10 @@ te::AudioTrack* Session::addTrack (TrackKind kind, int insertIndex, juce::String
         applyInputs();
     }
     else if (kind == TrackKind::instrument)
+    {
         t->state.setProperty (stereoProp, true, nullptr);
+        applyMonoPlugin (*t);
+    }
     else if (kind == TrackKind::folder)
     {
         // a colour of its own straight away, so it's clear which tracks are in which folder
@@ -841,6 +845,38 @@ void Session::applyMonoPlugin (te::AudioTrack& t)
     }
     else if (! want && mono != nullptr)
         mono->deleteFromParent();
+
+    // keeping one-sided sound in the middle: before an audio track's plugins (a single input of a stereo pair
+    // reaches them on both sides) and after a stereo track's plugins (a plugin set to mono, playing on the left only)
+    CentrePlugin* in = nullptr;
+    CentrePlugin* out = nullptr;
+    for (auto* p : t.pluginList.getPlugins())
+        if (auto* c = dynamic_cast<CentrePlugin*> (p)) (c->isInput() ? in : out) = c;
+    const auto kind = kindOf (t);
+    const bool wantIn = kind == TrackKind::audio;
+    const bool wantOut = (kind == TrackKind::audio || kind == TrackKind::instrument) && isStereo (t);
+    auto make = [this] (const char* role)
+    {
+        juce::ValueTree v (te::IDs::PLUGIN);
+        v.setProperty (te::IDs::type, CentrePlugin::xmlTypeName, nullptr);
+        v.setProperty ("role", role, nullptr);
+        return editPtr->getPluginCache().createNewPlugin (v);
+    };
+    if (wantIn && in == nullptr)
+        if (auto p = make ("in"))
+            t.pluginList.insertPlugin (p, 0, nullptr);
+    if (! wantIn && in != nullptr)
+        in->deleteFromParent();
+    if (wantOut && out == nullptr)
+        if (auto p = make ("out"))
+        {
+            int at = t.pluginList.indexOf (t.getVolumePlugin());
+            for (auto* x : t.pluginList.getPlugins())
+                if (dynamic_cast<HeadroomPlugin*> (x) != nullptr) at = t.pluginList.indexOf (x);
+            t.pluginList.insertPlugin (p, at < 0 ? t.pluginList.size() : at, nullptr);
+        }
+    if (! wantOut && out != nullptr)
+        out->deleteFromParent();
 }
 
 void Session::setStereo (te::AudioTrack& t, bool stereo, bool ownUndoStep)
@@ -1239,8 +1275,9 @@ juce::Array<te::Plugin*> Session::userPlugins (te::AudioTrack& t)
     juce::Array<te::Plugin*> list;
     for (auto* p : t.pluginList.getPlugins())
         if (p != t.getVolumePlugin() && p != t.getLevelMeterPlugin() && dynamic_cast<MonoPlugin*> (p) == nullptr
-            && dynamic_cast<HeadroomPlugin*> (p) == nullptr
-            && dynamic_cast<te::AuxSendPlugin*> (p) == nullptr && dynamic_cast<te::AuxReturnPlugin*> (p) == nullptr)
+            && dynamic_cast<HeadroomPlugin*> (p) == nullptr && dynamic_cast<CentrePlugin*> (p) == nullptr
+            && dynamic_cast<te::AuxSendPlugin*> (p) == nullptr && dynamic_cast<te::AuxReturnPlugin*> (p) == nullptr
+            && dynamic_cast<te::FreezePointPlugin*> (p) == nullptr)        // (the engine's own marker while a track is frozen)
             list.add (p);
     return list;
 }
@@ -1274,7 +1311,8 @@ te::Plugin::Ptr Session::insert (te::AudioTrack& t, te::Plugin::Ptr p, int index
         // effects go before the track's own hidden stages (mono, headroom) and its volume
         int before = t.pluginList.indexOf (t.getVolumePlugin());
         for (auto* x : t.pluginList.getPlugins())
-            if (dynamic_cast<HeadroomPlugin*> (x) != nullptr || dynamic_cast<MonoPlugin*> (x) != nullptr)
+            if (dynamic_cast<HeadroomPlugin*> (x) != nullptr || dynamic_cast<MonoPlugin*> (x) != nullptr
+                || (dynamic_cast<CentrePlugin*> (x) != nullptr && ! dynamic_cast<CentrePlugin*> (x)->isInput()))
                 before = juce::jmin (before < 0 ? 1 << 30 : before, t.pluginList.indexOf (x));
         index = users.isEmpty() ? before
                                 : (index < users.size() ? t.pluginList.indexOf (users[index]) : t.pluginList.indexOf (users.getLast()) + 1);
@@ -1282,6 +1320,8 @@ te::Plugin::Ptr Session::insert (te::AudioTrack& t, te::Plugin::Ptr p, int index
     }
 
     t.pluginList.insertPlugin (p, index, nullptr);
+    if (p->isSynth())
+        applyMonoPlugin (t);                       // an instrument track: no input stage, the output stage when stereo
     return p;
 }
 

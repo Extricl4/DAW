@@ -144,6 +144,10 @@ namespace
     {
         juce::String r;
         HANDLE process = GetCurrentProcess();
+        // the symbol helper starts only when a report is written: nothing of it runs in the app (or near a
+        // copy-protected plugin) before that
+        static bool symbols = SymInitialize (process, nullptr, TRUE) != FALSE;
+        juce::ignoreUnused (symbols);
         char symbolBuffer[sizeof (SYMBOL_INFO) + 256] = {};
         for (int i = 0; i < n; ++i)
         {
@@ -318,7 +322,6 @@ void endAfter (int milliseconds)
 void install()
 {
     mainThreadId = GetCurrentThreadId();
-    SymInitialize (GetCurrentProcess(), nullptr, TRUE);
     juce::SystemStats::setApplicationCrashHandler (onCrash);
     // abort(), errors nothing caught, pure virtual calls, bad C runtime parameters: reported too (the C runtime
     // would otherwise end the app straight away, past the crash handler)

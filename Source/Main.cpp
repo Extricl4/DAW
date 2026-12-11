@@ -5,6 +5,8 @@
 #include "Core/AudioSetup.h"
 #include "Core/Updater.h"
 #include "Core/MonoPlugin.h"
+#include "Core/CentrePlugin.h"
+#include "Core/PluginGuard.h"
 #include "Core/Headroom.h"
 #include "Core/CrashReport.h"
 
@@ -57,9 +59,31 @@ public:
             centreWithSize (1440, 900);
             setFullScreen (true);              // start maximised the first time
         }
+        fitOnScreen();
         setVisible (true);
         toFront (true);
         if (main != nullptr) main->grabKeyboardFocus();
+    }
+
+    // A saved place that hangs off the screen (a bigger screen before, another screen unplugged, scaling changed)
+    // is pulled in and shrunk to fit, so nothing at the edges (the Stereo Out strip, the side panel) is cut off.
+    void fitOnScreen()
+    {
+        if (isFullScreen() || isMinimised()) return;
+        auto b = getBounds();
+        auto* peer = getPeer();
+        if (peer != nullptr)
+            if (auto f = peer->getFrameSizeIfPresent()) f->addTo (b);
+        const auto* d = juce::Desktop::getInstance().getDisplays().getDisplayForRect (b);
+        if (d == nullptr) return;
+        const auto area = d->userArea;
+        if (area.isEmpty() || area.contains (b)) return;
+        b.setSize (juce::jmin (b.getWidth(), area.getWidth()), juce::jmin (b.getHeight(), area.getHeight()));
+        b.setPosition (juce::jlimit (area.getX(), area.getRight() - b.getWidth(), b.getX()),
+                       juce::jlimit (area.getY(), area.getBottom() - b.getHeight(), b.getY()));
+        if (peer != nullptr)
+            if (auto f = peer->getFrameSizeIfPresent()) f->subtractFrom (b);
+        setBounds (b);
     }
 
     ~MainWindow() override
@@ -224,6 +248,7 @@ public:
         auto* behaviour = eb.get();
         engine = std::make_unique<te::Engine> (APP_NAME, std::move (ui), std::move (eb));
         engine->getPluginManager().createBuiltInType<MonoPlugin>();    // the tracks' mono switch
+        engine->getPluginManager().createBuiltInType<CentrePlugin>();  // one-sided sound kept in the middle
         engine->getPluginManager().createBuiltInType<HeadroomPlugin>(); // the faders' last 6 dB (up to +12)
         // the metronome: a woodblock-like click, and a clear higher note on beat 1 (written next to the settings)
         {
@@ -299,6 +324,9 @@ public:
                 toOpen = juce::File();
         }
 
+        // a plugin that was loading when the app stopped last time: adding it again asks first
+        const auto stuckPlugin = PluginGuard::setup (crashLogFile.getParentDirectory(), *props);
+
         // a crash (or a freeze it never came back from) last time
         if (crashLogFile.existsAsFile() && crashLogFile.getLastModificationTime().toMilliseconds() > props->getValue ("crashSeen").getLargeIntValue())
         {
@@ -306,7 +334,8 @@ public:
             props->saveIfNeeded();
             const auto text = crashLogFile.loadFileAsString();
             if (! text.contains ("It came back by itself"))
-                session->startupNote << APP_NAME << (text.contains (": freeze ") ? " stopped responding" : " crashed") << " last time. A report was saved here:\n"
+                session->startupNote << APP_NAME << (text.contains (": freeze ") ? " stopped responding" : " crashed") << " last time"
+                                     << (stuckPlugin.isNotEmpty() ? " while loading " + stuckPlugin : juce::String()) << ". A report was saved here:\n"
                                      << crashLogFile.getFullPathName() << "\n\n";
         }
 
