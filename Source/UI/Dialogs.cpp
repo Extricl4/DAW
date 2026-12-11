@@ -247,7 +247,7 @@ namespace
                 session.audio->showControlPanel();
                 refresh();
             };
-            reset.setTooltip ("Close the interface and open it again");
+            reset.setTooltip ("Restart the audio interface");
             reset.onClick = [this]
             {
                 session.transport().stop (false, false);

@@ -162,8 +162,8 @@ void TrackHeader::refresh (int n)
     channels.setVisible (! fx && ! compact());       // audio and instrument tracks
     chainBtn.setVisible (! compact());
     {
-        const int n = Session::userPlugins (*track).size();
-        chainBtn.setTooltip (n == 0 ? juce::String ("Plugins") : "Plugins (" + juce::String (n) + ")");
+        const int count = Session::userPlugins (*track).size();
+        chainBtn.setTooltip (count == 0 ? juce::String ("Plugins") : "Plugins (" + juce::String (count) + ")");
     }
     pan.setVisible ((! fx || folder) && ! compact());
     if (! name.isBeingEdited())
@@ -313,10 +313,10 @@ void TrackHeader::paint (juce::Graphics& g)
         const auto c = hasColour (*track) ? track->getColour() : juce::Colour (0xff8a8e94);
         g.setColour (picked ? sel : rail);
         g.fillRect (main);
-        g.setColour (c.withAlpha (picked ? 0.20f : 0.14f));
+        g.setColour (c.withAlpha (picked ? 0.32f : 0.24f));
         g.fillRect (main);
         g.setColour (c);
-        g.fillRect (main.withWidth (4));
+        g.fillRect (main.withWidth (5));
         g.setColour (line2);
         g.fillRect (main.withTop (h - 1));
         const bool folded = view.session.isFolded (*track);
@@ -352,9 +352,14 @@ void TrackHeader::paint (juce::Graphics& g)
     }
     g.setColour (picked ? sel : (number % 2 == 0 ? rail2 : rail));
     g.fillRect (main);
-    if (auto* f = indent > 0 ? view.session.folderOf (*track) : nullptr)
+    if (hasColour (*track))
     {
-        g.setColour ((hasColour (*f) ? f->getColour() : juce::Colour (0xff8a8e94)).withAlpha (0.06f));   // a hint of its folder's colour
+        g.setColour (track->getColour().withAlpha (picked ? 0.14f : 0.10f));          // the track's colour, softly, behind it all
+        g.fillRect (main);
+    }
+    else if (auto* f = indent > 0 ? view.session.folderOf (*track) : nullptr)
+    {
+        g.setColour ((hasColour (*f) ? f->getColour() : juce::Colour (0xff8a8e94)).withAlpha (0.08f));   // its folder's colour
         g.fillRect (main);
     }
     g.setColour (line2);
@@ -366,7 +371,7 @@ void TrackHeader::paint (juce::Graphics& g)
     if (coloured)
     {
         g.setColour (colour);
-        g.fillRect (main.withX (indent > 0 ? 6 : 0).withWidth (3).withTrimmedBottom (1));
+        g.fillRect (main.withX (indent > 0 ? 6 : 0).withWidth (5).withTrimmedBottom (1));
     }
     {
         auto box = colourBox.toFloat();
@@ -398,7 +403,7 @@ void TrackHeader::paint (juce::Graphics& g)
     }
     else
     {
-        g.setColour (Theme::mute);
+        g.setColour (coloured ? colour.interpolatedWith (Theme::white, 0.25f) : Theme::mute);   // the number in the track's colour
         g.setFont (Theme::mono (11.0f));
         g.drawText (juce::String (number), r1.removeFromLeft (16), juce::Justification::centred, false);
     }
@@ -408,7 +413,7 @@ void TrackHeader::paint (juce::Graphics& g)
             // in a folder: a bar down the left in the folder's colour, and the folder's name in the second row
             const auto fc = Theme::hasColour (*f) ? f->getColour() : juce::Colour (0xff8a8e94);
             g.setColour (fc);
-            g.fillRect (0, 0, 4, getHeight());
+            g.fillRect (0, 0, 5, getHeight());
             if (folderTag.isEmpty() && ! folderMark.isEmpty())
                 icon (g, kindIcon (TrackKind::folder), folderMark.toFloat().withSizeKeepingCentre (13.0f, 13.0f), fc, 2.2f);   // no room for its name
             if (! folderTag.isEmpty())
@@ -444,16 +449,18 @@ void TrackHeader::paint (juce::Graphics& g)
 
 te::AudioTrack* TrackHeader::edgeAt (int y) const
 {
-    // the bottom edge of this row is this track's; the top edge is the bottom of the track above
+    // the bottom edge of this row is this track's; the top edge is the bottom of the track shown above it.
+    // Folders keep their slim row: their edges don't resize.
+    te::AudioTrack* t = nullptr;
     if (y >= getHeight() - 5)
-        return track.get();
-    if (y <= 3)
+        t = track.get();
+    else if (y <= 3)
     {
         auto list = view.session.tracks();
-        const int i = list.indexOf (track.get());
-        if (i > 0) return list[i - 1];
+        for (int i = list.indexOf (track.get()) - 1; i >= 0 && t == nullptr; --i)
+            if (! view.isFoldedAway (*list[i])) t = list[i];
     }
-    return nullptr;
+    return t != nullptr && ! Session::isFolder (*t) ? t : nullptr;
 }
 
 void TrackHeader::mouseMove (const juce::MouseEvent& e)
@@ -557,7 +564,7 @@ void TrackHeader::mouseDrag (const juce::MouseEvent& e)
 {
     if (resizing.isValid())
         if (auto* t = te::findTrackForID (view.session.edit(), resizing))
-            view.setHeight (*t, resizeStart + (e.getScreenY() - resizeDownY));    // screen position: this row itself may move
+            view.setHeight (*t, ViewState::snapHeight (resizeStart + (e.getScreenY() - resizeDownY)));    // screen position: this row itself may move
 }
 
 void TrackHeader::mouseUp (const juce::MouseEvent&)
@@ -765,7 +772,13 @@ void TrackHeaders::itemDropped (const SourceDetails& d)
 
 void TrackHeaders::timerCallback()
 {
+    if (! isShowing()) return;
     for (auto* h : headers)
         if (h->isVisible())
             h->tick();
+    // the faders follow automation while it plays; stopped, they only move when you edit (a few looks a second)
+    auto& tc = view.session.transport();
+    const int want = tc.isPlaying() || tc.isRecording() ? 30 : 5;
+    if (getTimerInterval() != 1000 / want)
+        startTimerHz (want);
 }

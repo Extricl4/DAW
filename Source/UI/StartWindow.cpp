@@ -217,16 +217,16 @@ struct StartWindow::Content : public juce::Component
     juce::PropertiesFile& props;
     ProjectList list;
     juce::Viewport viewport;
-    HubButton newBtn { "New project", "An empty song to start from", true },
-              openBtn { juce::String::fromUTF8 ("Open other\xe2\x80\xa6"), "A project somewhere else", false };
+    HubButton newBtn { "New project", {}, true },
+              openBtn { juce::String::fromUTF8 ("Open other\xe2\x80\xa6"), {}, false };
     ShowAtStart atStart;
     static constexpr int leftW = 300;
 
     void resized() override
     {
         auto left = getLocalBounds().removeFromLeft (leftW).reduced (28, 0);
-        newBtn.setBounds (left.getX(), 262, left.getWidth(), 56);
-        openBtn.setBounds (left.getX(), 262 + 56 + 10, left.getWidth(), 56);
+        newBtn.setBounds (left.getX(), 262, left.getWidth(), 44);
+        openBtn.setBounds (left.getX(), 262 + 44 + 10, left.getWidth(), 44);
         atStart.setBounds (left.getX(), getHeight() - 46, left.getWidth(), 24);
 
         auto right = getLocalBounds().withTrimmedLeft (leftW).reduced (22, 0).withTrimmedTop (74).withTrimmedBottom (18);

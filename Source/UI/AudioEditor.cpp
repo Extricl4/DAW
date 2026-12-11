@@ -48,7 +48,7 @@ AudioEditor::AudioEditor (ViewState& v) : view (v), vblank (this, [this]
         clip->setGainDB (juce::jlimit (-24.0f, 12.0f, -0.1f - peakDb));
         updateInfo();
     };
-    reverse.setTooltip ("Play the clip backwards");
+    reverse.setTooltip ("Reverse");
     reverse.onClick = [this] { if (clip != nullptr) { view.session.mark ("Reverse"); clip->setIsReversed (! clip->getIsReversed()); updateInfo(); } };
 
     for (auto* cb : { &fadeInShape, &fadeOutShape })

@@ -125,7 +125,7 @@ void Session::adopt (std::unique_ptr<te::Edit> newEdit, const juce::File& f)
         // a track in a folder that's gone (or isn't one): back out on its own
         if (t->state.hasProperty (folderProp))
         {
-            if (auto* f = folderOf (*t)) { if (t->getOutput().getDestinationTrack() != f) t->getOutput().setOutputToTrack (f); }
+            if (auto* folder = folderOf (*t)) { if (t->getOutput().getDestinationTrack() != folder) t->getOutput().setOutputToTrack (folder); }
             else { t->state.removeProperty (folderProp, nullptr); t->getOutput().setOutputToDefaultDevice (false); }
         }
     }
@@ -296,6 +296,18 @@ te::AudioTrack* Session::addTrack (TrackKind kind, int insertIndex, juce::String
                                     : kind == TrackKind::folder ? "folder" : "audio", &editPtr->getUndoManager());
 
     ensureHeadroom (t.get(), false);                      // the fader reaches +12 dB; a new track starts at 0 dB
+
+    if (kind != TrackKind::folder)
+    {
+        // a colour of its own from the start, the next in the palette (never the same as the track above it)
+        static const int order[] = { 5, 0, 3, 2, 8, 1, 4, 7, 6, 9 };
+        int made = 0;
+        for (auto* x : all) if (! isFolder (*x)) ++made;
+        auto pick = TrackColours::list[order[made % 10]];
+        if (preceding != nullptr && preceding->getColour() == pick)
+            pick = TrackColours::list[order[(made + 1) % 10]];
+        t->setColour (pick);
+    }
 
     if (kind == TrackKind::fx)
     {
@@ -477,9 +489,9 @@ te::AudioTrack* Session::folderOf (const te::AudioTrack& t) const
 {
     if (editPtr == nullptr || ! t.state.hasProperty (folderProp)) return nullptr;
     auto id = te::EditItemID::fromVar (t.state.getProperty (folderProp));
-    for (auto* x : tracks())
-        if (x->itemID == id && x != &t && kindOf (*x) == TrackKind::folder) return x;
-    return nullptr;
+    // looked up in place (no list built): this runs for every track on every repaint
+    auto* x = dynamic_cast<te::AudioTrack*> (te::findTrackForID (*editPtr, id));
+    return x != nullptr && x != &t && isFolder (*x) ? x : nullptr;
 }
 
 juce::Array<te::AudioTrack*> Session::tracksIn (const te::AudioTrack& folder) const
@@ -490,6 +502,12 @@ juce::Array<te::AudioTrack*> Session::tracksIn (const te::AudioTrack& folder) co
     for (auto* x : tracks())
         if (x != &folder && x->state.getProperty (folderProp) == id) out.add (x);
     return out;
+}
+
+bool Session::isHidden (const te::AudioTrack& t) const
+{
+    auto* f = folderOf (t);
+    return f != nullptr && isFolded (*f);
 }
 
 bool Session::isFolded (const te::AudioTrack& folder) const
@@ -515,6 +533,8 @@ void Session::putInFolder (te::AudioTrack& t, te::AudioTrack& folder, bool ownUn
         editPtr->moveTrack (&t, te::TrackInsertPoint (nullptr, after));
     t.state.setProperty (folderProp, folder.itemID.toVar(), um);
     t.getOutput().setOutputToTrack (&folder);                  // it plays through the folder
+    if (isFolded (folder))
+        folder.state.setProperty (foldedProp, false, nullptr); // open, so the track you just put there can be seen
     sendChangeMessage();
 }
 
@@ -994,8 +1014,8 @@ void Session::ensureHeadroom (te::AudioTrack* t, bool olderProject)
             points.push_back ({ curve.getPointTime (i), lower (curve.getPointValue (i)), curve.getPointCurve (i) });
         curve.clear();
         vp->setVolumeDb (juce::jmax (Headroom::silent, te::volumeFaderPositionToDB (vp->volParam->getCurrentExplicitValue()) - Headroom::boostDb));
-        for (auto& p : points)
-            curve.addPoint (p.t, p.v, p.c);
+        for (auto& pt : points)
+            curve.addPoint (pt.t, pt.v, pt.c);
     }
     else
         vp->setVolumeDb (Headroom::engineFromShown (0.0f));     // a new track starts at 0 dB
@@ -1034,6 +1054,9 @@ void Session::syncFolderOutputs()
         auto device = t.state.getChildWithName (te::IDs::OUTPUTDEVICES).getChildWithName (te::IDs::DEVICE);
         if (device.isValid() && device.getProperty (te::IDs::name).toString() != name)
             device.setProperty (te::IDs::name, name, nullptr);
+        else
+            t.getOutput().updateOutput();      // the right name already, read while its folder wasn't there yet (an undo
+                                               // puts things back one by one): look it up again
     };
     for (auto* t : tracks())
     {
@@ -1323,7 +1346,7 @@ juce::Array<te::Clip*> Session::paste (te::TimePosition at, te::AudioTrack* firs
         // the clip keeps its place relative to the others; it lands on the first track below that fits its kind
         int idx = base + cc.trackOffset;
         auto wanted = cc.audio ? TrackKind::audio : TrackKind::instrument;
-        while (idx < all.size() && kindOf (*all[idx]) != wanted) ++idx;
+        while (idx < all.size() && (kindOf (*all[idx]) != wanted || isHidden (*all[idx]))) ++idx;   // not onto a track folded away
         auto* t = idx < all.size() ? all[idx] : addTrack (wanted);
         all = tracks();
         if (t == nullptr) continue;
@@ -1457,11 +1480,13 @@ juce::StringArray Session::exportAudio (const ExportOptions& o)
 
     for (auto* t : tracks())
     {
-        if (kindOf (*t) == TrackKind::fx || t->getClips().isEmpty()) continue;
+        if (kindOf (*t) == TrackKind::fx || kindOf (*t) == TrackKind::folder || t->getClips().isEmpty()) continue;
         auto f = base.getSiblingFile (base.getFileNameWithoutExtension() + " - " + juce::File::createLegalFileName (t->getName())).withFileExtension (ext);
         p.destFile = f;
         p.tracksToDo.clear();
         p.tracksToDo.setBit (all.indexOf (t));
+        if (auto* folder = folderOf (*t))
+            p.tracksToDo.setBit (all.indexOf (folder));   // it plays through its folder: without it the file would be silent
         if (te::Renderer::renderToFile ("Export " + t->getName(), p).existsAsFile())
             written.add (f.getFullPathName());
     }

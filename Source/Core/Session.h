@@ -66,6 +66,7 @@ public:
     juce::Array<te::AudioTrack*> tracks() const     { return te::getAudioTracks (*editPtr); }
     static TrackKind kindOf (const te::AudioTrack&);
     static bool isFolder (const te::Track&);
+    bool isHidden (const te::AudioTrack&) const;               // in a folder that's folded
     te::AudioTrack* addTrack (TrackKind, int insertIndex = -1, juce::String name = {});
     void deleteTrack (te::AudioTrack&);
     te::AudioTrack* duplicateTrack (te::AudioTrack&);

@@ -130,6 +130,10 @@ private:
     bool startAudioIfNeeded();                      // before Play/Record: no sound running? try to start it (true = running)
     void showNoSound();                             // Play was pressed but no sound comes out: why, and what to do
     void openProject();
+public:
+    bool isStartWindowOpen() const                  { return startWindow != nullptr; }
+    void openFromOutside (const juce::File&);       // a project double-clicked in Windows while the app is open
+private:
     void chooseProjectToOpen();
     void saveProjectAs();
     void trackMenu (te::AudioTrack*);

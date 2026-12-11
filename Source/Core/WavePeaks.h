@@ -48,6 +48,16 @@ private:
                                                      .withDesiredThreadPriority (juce::Thread::Priority::low) };
     std::mutex lock;
     std::map<juce::String, std::shared_ptr<const Peaks>> found;   // key: path + size + date
+    // memory: the waveforms not drawn for the longest time are let go past a budget (their cache files stay,
+    // so they come back quickly if needed again)
+    std::map<juce::String, juce::uint32> lastUsed;                // key -> when it was last drawn
+    size_t foundBytes = 0;
+    static constexpr size_t budgetBytes = (size_t) 160 << 20;   // 160 MB: about five hours of stereo audio
+    void trimToBudget();                                           // (with the lock held)
+public:
+    size_t memoryUsed()                           { const std::scoped_lock sl (lock); return foundBytes; }   // (for tests)
+    static size_t sizeOf (const Peaks& p)         { return (p.fine.size() + p.coarse.size()) * sizeof (int16_t); }
+private:
     std::set<juce::String> pending;                              // paths
     juce::AudioFormatManager formats;                             // message thread only
 

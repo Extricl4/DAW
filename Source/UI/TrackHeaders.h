@@ -102,7 +102,16 @@ private:
 
     void rebuild();
     void layout();
-    void changeListenerCallback (juce::ChangeBroadcaster*) override  { layout(); for (auto* h : headers) h->repaint(); }
+    // the view changes all the time (scrolling sideways, zooming): the rows are only redrawn when they could look
+    // different (another track picked, or a change from the project), not on every scroll step
+    void changeListenerCallback (juce::ChangeBroadcaster* b) override
+    {
+        layout();
+        if (b == &view && view.selectedTrack == shownSelected) return;
+        shownSelected = view.selectedTrack;
+        for (auto* h : headers) h->repaint();
+    }
+    te::EditItemID shownSelected;
     void handleAsyncUpdate() override                                  { rebuild(); }
     void timerCallback() override;
     void valueTreePropertyChanged (juce::ValueTree& t, const juce::Identifier&) override;

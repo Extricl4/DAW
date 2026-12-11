@@ -549,6 +549,28 @@ int runSelfTest (te::Engine& engine, juce::PropertiesFile& props)
                         if (other != nullptr) s.deleteTrack (*other);
                         auto in = render ("folder-in");
                         check (near (in.l, base.l), "in a folder it sounds the same");
+                        {
+                            // one file per track: a track in a folder still gets its own sound (not silence)
+                            Session::ExportOptions eo;
+                            eo.file = tmp.getChildFile ("stems.wav");
+                            eo.tailSeconds = 0.0;
+                            eo.perTrack = true;
+                            auto files = s.exportAudio (eo);
+                            float peak = 0.0f;
+                            juce::String names;
+                            for (auto& path : files)
+                            {
+                                names << juce::File (path).getFileName() << " ";
+                                if (! path.contains (t1->getName())) continue;
+                                if (auto reader = std::unique_ptr<juce::AudioFormatReader> (juce::WavAudioFormat().createReaderFor (juce::File (path).createInputStream().release(), true)))
+                                {
+                                    juce::AudioBuffer<float> b ((int) reader->numChannels, (int) reader->lengthInSamples);
+                                    reader->read (&b, 0, (int) reader->lengthInSamples, 0, true, true);
+                                    peak = b.getMagnitude (0, b.getNumSamples());
+                                }
+                            }
+                            check (near (peak, base.l), "one file per track: a track in a folder has its sound (" + names.trim() + ", peak " + juce::String (peak, 3) + ")");
+                        }
                         s.setVolumeDb (folder, -6.0f);
                         auto down = render ("folder-down");
 
@@ -572,6 +594,7 @@ int runSelfTest (te::Engine& engine, juce::PropertiesFile& props)
                         const bool out = s.folderOf (*t1) == nullptr && t1->getOutput().getDestinationTrack() == nullptr;
                         s.undo();
                         check (out && s.folderOf (*t1) == folder && t1->getOutput().getDestinationTrack() == folder, "take a track out of its folder, and undo it");
+
                         check (s.save() && s.open (s.getFile()), "save and reopen with a folder");
                         auto tr = s.tracks();
                         te::AudioTrack* f2 = nullptr, *c2 = nullptr;
@@ -584,6 +607,34 @@ int runSelfTest (te::Engine& engine, juce::PropertiesFile& props)
                             check (s.folderOf (*c2) == nullptr && c2->getOutput().getDestinationTrack() == nullptr && s.tracks().contains (c2),
                                    "removing a folder keeps its tracks (they play on their own again)");
                         }
+                    }
+                }
+                {
+                    // remove a folder, then undo (with a track added above it, so the track numbers move): its track
+                    // plays through it again
+                    s.newProject();
+                    auto* a1 = s.addTrack (TrackKind::audio);
+                    auto* f1 = a1 != nullptr ? s.newFolderWith ({ a1 }) : nullptr;
+                    if (f1 != nullptr)
+                    {
+                        const auto folderId = f1->itemID, trackId = a1->itemID;
+                        s.mark ("Add track");
+                        s.addTrack (TrackKind::audio, 0);
+                        s.syncFolderOutputs();
+                        s.mark ("Remove track");
+                        s.deleteTrack (*f1);
+                        s.undo();
+                        s.syncFolderOutputs();                 // (what the app does a moment after)
+                        auto* f3 = dynamic_cast<te::AudioTrack*> (te::findTrackForID (s.edit(), folderId));
+                        auto* c3 = dynamic_cast<te::AudioTrack*> (te::findTrackForID (s.edit(), trackId));
+                        check (f3 != nullptr && c3 != nullptr && s.folderOf (*c3) == f3 && c3->getOutput().getDestinationTrack() == f3,
+                               "remove a folder and undo: its track plays through it again");
+                        s.undo();                              // the track above goes again: the numbers move back
+                        s.syncFolderOutputs();
+                        f3 = dynamic_cast<te::AudioTrack*> (te::findTrackForID (s.edit(), folderId));
+                        c3 = dynamic_cast<te::AudioTrack*> (te::findTrackForID (s.edit(), trackId));
+                        check (f3 != nullptr && c3 != nullptr && c3->getOutput().getDestinationTrack() == f3,
+                               "undo a track added above a folder: its track still plays through it");
                     }
                 }
             }

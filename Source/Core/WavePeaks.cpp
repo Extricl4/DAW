@@ -208,7 +208,10 @@ std::shared_ptr<const WavePeaks::Peaks> WavePeaks::peaksFor (const juce::File& f
     {
         const std::scoped_lock sl (lock);
         if (auto it = found.find (c.key); it != found.end())
+        {
+            lastUsed[c.key] = now;
             return it->second;
+        }
         if (pending.count (f.getFullPathName()) > 0)
             return {};
         // still being written: look again in a moment (a file that keeps changing would otherwise be read again and again)
@@ -231,10 +234,42 @@ void WavePeaks::finished (const juce::String& key, std::shared_ptr<const Peaks> 
         auto path = key.upToFirstOccurrenceOf ("|", false, false);
         pending.erase (path);
         for (auto it = found.begin(); it != found.end();)          // an older version of the same file: forget it
-            it = it->first.startsWith (path + "|") ? found.erase (it) : std::next (it);
+        {
+            if (it->first.startsWith (path + "|"))
+            {
+                foundBytes -= it->second != nullptr ? sizeOf (*it->second) : 0;
+                lastUsed.erase (it->first);
+                it = found.erase (it);
+            }
+            else
+                ++it;
+        }
+        foundBytes += peaks != nullptr ? sizeOf (*peaks) : 0;
+        lastUsed[key] = juce::Time::getMillisecondCounter();
         found[key] = std::move (peaks);
+        trimToBudget();
     }
     triggerAsyncUpdate();
+}
+
+void WavePeaks::trimToBudget()
+{
+    // the least recently drawn go first; whatever a clip on screen holds stays alive with it (shared)
+    while (foundBytes > budgetBytes && found.size() > 1)
+    {
+        auto oldest = found.end();
+        juce::uint32 oldestAt = 0;
+        const auto now = juce::Time::getMillisecondCounter();
+        for (auto it = found.begin(); it != found.end(); ++it)
+        {
+            const auto age = now - lastUsed[it->first];
+            if (oldest == found.end() || age > oldestAt) { oldest = it; oldestAt = age; }
+        }
+        if (oldest == found.end() || oldestAt < 2000) break;   // all drawn just now: keep them
+        foundBytes -= oldest->second != nullptr ? sizeOf (*oldest->second) : 0;
+        lastUsed.erase (oldest->first);
+        found.erase (oldest);
+    }
 }
 
 bool WavePeaks::busy()

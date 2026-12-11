@@ -243,7 +243,8 @@ private:
                                                    0.0f, 0.0f, 0.0f, 0.0f, h, h, now, down.toFloat(), now, 1, true);
                     h->mouseDrag (moved);
                     h->mouseUp (ev (down + juce::Point<int> (0, 30), {}, true, down));
-                    check (v.heightOf (*track()) == before + 30, "dragging the line under a track in the track list resizes it ("
+                    check (v.heightOf (*track()) == ViewState::snapHeight (before + 30) && v.heightOf (*track()) != before,
+                           "dragging the line under a track in the track list resizes it, in steps ("
                            + juce::String (before) + " -> " + juce::String (v.heightOf (*track())) + " px)");
                 }
 
@@ -259,6 +260,14 @@ private:
                 tc.setPosition (v.toTime (endBeat + 40.0));
                 mc.songEnd.timerCallback();
                 check (std::abs (v.toBeat (tc.getPosition()) - endBeat) < 1.0e-6, "the playhead can't stay past bar 300");
+                {
+                    // a playhead drag whose mouse-up never came (a box opened in the middle of it): the playhead is let go
+                    tc.setUserDragging (true);
+                    tc.setPosition (v.toTime (endBeat + 40.0));
+                    mc.songEnd.timerCallback();
+                    check (! tc.isUserDragging() && std::abs (v.toBeat (tc.getPosition()) - endBeat) < 1.0e-6,
+                           "a playhead drag left hanging (no mouse button down) is let go, and the playhead comes back inside");
+                }
 
                 // numpad 0: back to where playback started; twice quickly: back to bar 1
                 mc.playFrom = v.toTime (12.0);                 // started at bar 4

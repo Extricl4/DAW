@@ -30,6 +30,14 @@ struct ViewState : public juce::ChangeBroadcaster
     static constexpr int autoH = 56;
 
     static constexpr int minHeight = 34, maxHeight = 160;
+    // dragging a track's edge snaps to these heights: slim, then steps of 16 (64 is the usual height)
+    static int snapHeight (int h)
+    {
+        static const int stops[] = { 34, 48, 64, 80, 96, 112, 128, 144, 160 };
+        int best = stops[0];
+        for (int s : stops) if (std::abs (s - h) < std::abs (best - h)) best = s;
+        return best;
+    }
 
     // the grid sizes in the top bar (the design's list), in beats
     static juce::StringArray gridNames()          { return { "Bar", "1/4", "1/8", "1/16", "1/32", "1/8 T", "1/16 T" }; }
@@ -99,7 +107,10 @@ struct ViewState : public juce::ChangeBroadcaster
         if (! session.hasEdit()) return;
         for (auto* t : session.tracks())
             if (auto* f = session.folderOf (*t); f != nullptr && session.isFolded (*f))
+            {
                 foldedAway.insert (t->itemID);
+                if (t->itemID == selectedTrack) selectedTrack = f->itemID;     // what was selected went out of sight: its folder is
+            }
     }
     bool isFoldedAway (const te::Track& t) const    { return foldedAway.count (t.itemID) > 0; }
 
@@ -115,7 +126,9 @@ struct ViewState : public juce::ChangeBroadcaster
     void setHeight (const te::Track& t, int h)
     {
         if (Session::isFolder (t)) return;          // folders keep their slim row
-        heights[t.itemID] = juce::jlimit (minHeight, maxHeight, h);
+        h = juce::jlimit (minHeight, maxHeight, h);
+        if (heightOf (t) == h && heights.count (t.itemID) > 0) return;   // (dragging between two steps: nothing new)
+        heights[t.itemID] = h;
         changed();
     }
 

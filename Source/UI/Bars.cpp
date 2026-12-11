@@ -291,9 +291,9 @@ void BottomBar::timerCallback()
         if (noAudio)
         {
             auto name = view.session.audio->deviceName();
-            setTooltip ((name.isEmpty() ? juce::String ("No audio device is open.") : name + " isn't running (no sound is flowing).")
+            setTooltip ((name.isEmpty() ? juce::String ("No audio device") : name + " isn't running")
                         + (view.session.audio->problem.isNotEmpty() ? "\n" + view.session.audio->problem : juce::String())
-                        + "\nClick to try again or choose one in Settings > Audio.");
+                        + "\nClick to retry");
         }
         else
             setTooltip ({});

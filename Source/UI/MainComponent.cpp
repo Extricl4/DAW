@@ -23,7 +23,7 @@ MainComponent::MainComponent (Session& s, juce::PropertiesFile& p) : session (s)
     headers.lanes = &arrange.lanes;
 
     showBrowser = settings.getBoolValue ("showBrowser", true);
-    showBottom = settings.getBoolValue ("showBottom", true);
+    showBottom = true;                         // every start: the bottom panel is up, on the Mixer
     showTracks = settings.getBoolValue ("showTracks", true);
     bottomH = ctrlH;
     view.follow = settings.getBoolValue ("follow", true);
@@ -112,7 +112,7 @@ MainComponent::MainComponent (Session& s, juce::PropertiesFile& p) : session (s)
         session.peaks->onReady = [this] { arrange.lanes.restyleClips(); editor.repaint(); };
     arrange.onRebuilt = [this] { checkEditors(); };
     editChanged();
-    setBottomTab (settings.getIntValue ("bottomTab", 0));
+    setBottomTab (0);                          // (the Mixer)
     startTimerHz (2);
     songEnd.startTimerHz (30);
     juce::Desktop::getInstance().addGlobalMouseListener (&focusFollower);
@@ -272,7 +272,15 @@ void MainComponent::SongEnd::timerCallback()
     if (! mc.session.hasEdit()) return;
     auto& tc = mc.session.transport();
     const auto end = mc.view.endTime();
-    const bool loopsBeforeEnd = tc.looping && tc.getLoopRange().getEnd() <= end && tc.getLoopRange().getLength() > te::TimeDuration();
+    // a playhead drag whose mouse-up never arrived (a box popped up mid-drag, a window closed under it) would
+    // leave the transport scrubbing for good: with no mouse button down there's no drag
+    if (tc.isUserDragging() && ! juce::ModifierKeys::getCurrentModifiersRealtime().isAnyMouseButtonDown())
+        tc.setUserDragging (false);
+    // a loop that ends at the song's end goes round by itself; but a playhead already past the loop (a tempo change
+    // pulled the end in under it, say) never comes back to it: that one is stopped like any other
+    const auto loop = tc.getLoopRange();
+    const bool loopsBeforeEnd = tc.looping && loop.getEnd() <= end && loop.getLength() > te::TimeDuration()
+                             && tc.getPosition() <= loop.getEnd() + te::TimeDuration::fromSeconds (0.25);
     if (tc.getPosition() >= end && ! (loopsBeforeEnd && tc.isPlaying()))
     {
         if (tc.isPlaying() || tc.isRecording())
@@ -1239,6 +1247,18 @@ void MainComponent::clipMenu (te::Clip& c)
         else if (r == 4) safe->deleteSelectedClips();
         else if (r >= 100)
             if (auto* wc = dynamic_cast<te::WaveAudioClip*> (safe->clipById (id))) { safe->session.mark ("Choose take"); wc->setCurrentTake (r - 100); }
+    });
+}
+
+void MainComponent::openFromOutside (const juce::File& f)
+{
+    if (startWindow != nullptr)
+        startWindow->closeButtonPressed();                   // (it reveals the main window as it goes)
+    juce::Component::SafePointer<MainComponent> safe (this);
+    whenSafeToDiscard ([safe, f]
+    {
+        if (safe != nullptr && ! safe->session.open (f))
+            Theme::notify ("Couldn't open \"" + f.getFileNameWithoutExtension() + "\"", safe->session.lastError + "\n\n" + f.getFullPathName(), safe.getComponent());
     });
 }
 

@@ -335,7 +335,7 @@ private:
         if ((! moving && at > end + te::TimeDuration::fromSeconds (1.0e-6)) || at > end + te::TimeDuration::fromSeconds (1.0)
             || v.scrollBeats > v.maxScroll() + 1.0e-6)
             if (++pastEnd <= 5)
-                std::cout << "PAST THE END after step " << done << ": playhead " << at.inSeconds() << " s (end " << end.inSeconds()
+                std::cout << "PAST THE END after step " << done << ": playhead " << at.inSeconds() << " s (end " << end.inSeconds() << ", playing " << (int) moving << ", looping " << (int) session.transport().looping.get() << ", dragging " << (int) session.transport().isUserDragging()
                           << " s), scroll " << v.scrollBeats << " (max " << v.maxScroll() << ")" << std::endl;
     }
     void checkMono()
@@ -677,8 +677,49 @@ private:
             // tonight's additions: renaming, track heights, the song's end, the start window
             what = "rename / height / song end / start window";
             auto list = tracks();
-            switch (rng.nextInt (8))
+            switch (rng.nextInt (10))
             {
+                case 8:
+                {
+                    // markers: add (by key or directly), move, rename, remove, jump to them
+                    counts["markers"]++;
+                    auto ms = s.markers();
+                    const int op = rng.nextInt (6);
+                    if (op == 0 || ms.empty())
+                    {
+                        if (rng.nextBool()) mc.keyPressed (juce::KeyPress ('m', juce::ModifierKeys::commandModifier, 0));
+                        else s.addMarker (rng.nextDouble() * mc.view.endBeat());
+                    }
+                    else
+                    {
+                        auto m = ms[(size_t) rng.nextInt ((int) ms.size())];
+                        if (op == 1) s.moveMarker (m.state, rng.nextDouble() * mc.view.endBeat(), true);
+                        else if (op == 2) s.renameMarker (m.state, rng.nextBool() ? "Chorus" : "Verse " + juce::String (rng.nextInt (5)));
+                        else if (op == 3) { s.removeMarker (m.state); }
+                        else
+                        {
+                            static const juce::KeyPress keys[] = {
+                                juce::KeyPress (juce::KeyPress::numberPad1), juce::KeyPress (juce::KeyPress::numberPad2), juce::KeyPress (juce::KeyPress::numberPad9),
+                                juce::KeyPress (juce::KeyPress::leftKey, juce::ModifierKeys::commandModifier, 0),
+                                juce::KeyPress (juce::KeyPress::rightKey, juce::ModifierKeys::commandModifier, 0) };
+                            mc.keyPressed (keys[rng.nextInt ((int) std::size (keys))]);
+                        }
+                    }
+                    break;
+                }
+                case 9:
+                {
+                    // the piano roll's drum mode, for whatever part is open
+                    counts["drum mode"]++;
+                    if (mc.roll.getClip() == nullptr)
+                        for (auto* c : allClips()) if (dynamic_cast<te::MidiClip*> (c) != nullptr) { mc.openClip (*c); break; }
+                    if (mc.roll.getClip() != nullptr)
+                    {
+                        if (rng.nextBool()) mc.roll.setDrumMode (! mc.roll.drumMode, true);
+                        else mc.roll.updateDrums (true);
+                    }
+                    break;
+                }
                 case 5: case 6:
                 {
                     // folders: a new one, a track in or out, fold / unfold, or a folder removed (keeping its tracks)

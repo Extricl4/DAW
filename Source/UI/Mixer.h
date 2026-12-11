@@ -16,7 +16,7 @@ public:
     void mouseUp (const juce::MouseEvent&) override;
     void mouseDoubleClick (const juce::MouseEvent&) override;
     void refresh();
-    void tick();
+    bool tick();                                   // true while its meter moves
 
     te::AudioTrack::Ptr track;
     std::function<void (te::AudioTrack&)> onMenu;
@@ -53,6 +53,7 @@ public:
     void resized() override;
     void paint (juce::Graphics& g) override;
     void visibilityChanged() override              { if (isVisible()) startTimerHz (30); else stopTimer(); }
+    int quietTicks = 0;                            // how long nothing has moved: then the meters are looked at less often
     std::function<void (te::AudioTrack&)> onMenu;
 private:
     friend class UITest;

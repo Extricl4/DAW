@@ -397,8 +397,7 @@ public:
             if (i >= 0 && i < (int) rows.size()) repaint (rows[(size_t) i].r);
         if (h >= 0 && rows[(size_t) h].item >= 0)
         {
-            setTooltip (owner.instruments ? "Click to use on the selected instrument track (or make a new one), or drag onto a track"
-                                          : "Click to add to the selected track, or drag onto a track");
+            setTooltip ({});
             setMouseCursor (juce::MouseCursor::DraggingHandCursor);
         }
         else
@@ -413,7 +412,7 @@ public:
         if (hover >= 0 && rows[(size_t) hover].item >= 0)
         {
             const bool onStar = starArea (rows[(size_t) hover]).contains (e.getPosition());
-            if (onStar) setTooltip ("Favourite: shown on top");
+            if (onStar) setTooltip ("Favourite");
             setMouseCursor (onStar ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::DraggingHandCursor);
             repaint (starArea (rows[(size_t) hover]).expanded (2));
         }

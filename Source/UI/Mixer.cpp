@@ -149,7 +149,7 @@ void MixerStrip::refresh()
     repaint();
 }
 
-void MixerStrip::tick()
+bool MixerStrip::tick()
 {
     if (track == nullptr)
     {
@@ -175,6 +175,7 @@ void MixerStrip::tick()
     const bool outMoved = meter.update();
     if (inMoved || (outMoved && ! input.active()))
         repaint (fbox);
+    return inMoved || outMoved;
 }
 
 void MixerStrip::resized()
@@ -226,12 +227,24 @@ void MixerStrip::paint (juce::Graphics& g)
     g.setColour (juce::Colour (0xff3e4044));
     g.drawRect (r, 1);
 
-    // the track's colour: a bar along the top
+    // the track's colour: the strip tinted with it, a bar along the top and the name row in it;
+    // a track in a folder: the folder's colour along the bottom
     if (track != nullptr && Theme::hasColour (*track))
     {
-        g.setColour (track->getColour());
-        g.fillRect (r.reduced (1, 0).withTrimmedTop (1).withHeight (3));
+        const auto c = track->getColour();
+        g.setColour (c.withAlpha (0.09f));
+        g.fillRect (r.reduced (1));
+        g.setColour (c.withAlpha (0.22f));
+        g.fillRect (nameArea.withX (1).withRight (getWidth() - 1));
+        g.setColour (c);
+        g.fillRect (r.reduced (1, 0).withTrimmedTop (1).withHeight (4));
     }
+    if (track != nullptr)
+        if (auto* f = view.session.folderOf (*track))
+        {
+            g.setColour (Theme::hasColour (*f) ? f->getColour() : juce::Colour (0xff8a8e94));
+            g.fillRect (r.reduced (1, 0).withTrimmedBottom (1).withTop (r.getBottom() - 5));
+        }
 
     // .sname
     if (! rename.isVisible())
@@ -432,10 +445,10 @@ void MixerPanel::paintFolders (juce::Graphics& g)
         {
             const auto c = Theme::hasColour (*f) ? f->getColour() : juce::Colour (0xff8a8e94);
             auto r = juce::Rectangle<int> (strips[i]->getX(), 6, strips[j - 1]->getRight() - strips[i]->getX(), 18);
-            g.setColour (c.withAlpha (0.16f));
+            g.setColour (c.withAlpha (0.30f));
             g.fillRoundedRectangle (r.toFloat(), 4.0f);
             g.setColour (c);
-            g.fillRoundedRectangle (r.toFloat().withWidth (3.0f), 1.5f);
+            g.fillRoundedRectangle (r.toFloat().withWidth (4.0f), 1.5f);
             auto in = r.reduced (9, 0);
             Theme::icon (g, Theme::Icons::folder, in.removeFromLeft (12).withSizeKeepingCentre (12, 12).toFloat(), c, 2.2f);
             in.removeFromLeft (5);
@@ -449,8 +462,16 @@ void MixerPanel::paintFolders (juce::Graphics& g)
 
 void MixerPanel::timerCallback()
 {
-    for (auto* s : strips) s->tick();
-    if (master != nullptr) master->tick();
+    if (! isShowing()) return;                     // minimised, or covered by another tab: nothing to show
+    bool moved = false;
+    for (auto* s : strips) moved = s->tick() || moved;
+    if (master != nullptr) moved = master->tick() || moved;
+    // quiet (stopped, no sound coming in): a few looks a second are enough to notice sound starting
+    auto& tc = view.session.transport();
+    quietTicks = moved || tc.isPlaying() || tc.isRecording() ? 0 : quietTicks + 1;
+    const int want = quietTicks > 60 ? 6 : 30;
+    if (getTimerInterval() != 1000 / want)
+        startTimerHz (want);
 }
 
 //==============================================================================

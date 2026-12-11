@@ -37,7 +37,7 @@ class MainWindow : public juce::DocumentWindow
 public:
     // showNow false: the window waits (the start window is shown first, on its own) until reveal()
     MainWindow (Session& s, juce::PropertiesFile& p, bool showNow)
-        : juce::DocumentWindow (APP_NAME, Theme::bg, juce::DocumentWindow::allButtons), props (p)
+        : juce::DocumentWindow (APP_NAME, Theme::bg, juce::DocumentWindow::allButtons, showNow), props (p)   // waiting: not on the screen at all yet
     {
         setUsingNativeTitleBar (true);
         setIcon (Theme::appIcon());                // the Obsidian gem
@@ -56,6 +56,8 @@ public:
     {
         if (revealed) return;
         revealed = true;
+        if (! isOnDesktop())
+            addToDesktop (getDesktopWindowStyleFlags());     // it waited behind the start window: now it gets its own window
         auto saved = props.getValue ("window");
         if (saved.isEmpty() || ! restoreWindowStateFromString (saved))
         {
@@ -124,6 +126,9 @@ public:
     // (one plugin per run, so a broken plugin can't crash the app). Refusing it made every scan find nothing.
     bool moreThanOneInstanceAllowed() override
     {
+        const auto args = getCommandLineParameters();
+        if (args.contains ("--uitest") || args.contains ("--selftest") || args.contains ("--bench") || args.contains ("--demo"))
+            return true;                                                     // the tests can run beside the app (and each other)
         if (juce::SystemStats::getEnvironmentVariable ("OBSIDIAN_TEST_NO_SCAN_HELPER", {}).isNotEmpty())
             return false;                                                    // tests: act like builds up to 7 (the helper can't start)
         return getCommandLineParameters().contains ("--PluginScan:")       // the engine's scanner (PluginScanHelpers::commandLineUID)
@@ -442,7 +447,25 @@ public:
             quit();
     }
 
-    void anotherInstanceStarted (const juce::String&) override {}
+    // Started again while it's open (its icon clicked, a project double-clicked): this one comes to the front
+    // instead, and opens the project if one was given (asking about unsaved changes first).
+    void anotherInstanceStarted (const juce::String& commandLine) override
+    {
+        if (window == nullptr || window->main == nullptr) return;
+        auto arg = commandLine.unquoted().trim();
+        juce::File f = juce::File::isAbsolutePath (arg) ? juce::File (arg) : juce::File();
+        auto* mc = window->main;
+        if (! mc->isStartWindowOpen())
+        {
+            window->reveal();
+            if (window->isMinimised()) window->setMinimised (false);
+            window->toFront (true);
+        }
+        else
+            mc->showStartWindow();                               // (it's in front: it brings itself forward)
+        if (f.existsAsFile() && f.hasFileExtension (te::editFileSuffix))
+            mc->openFromOutside (f);
+    }
 
     // An error that would otherwise close the app (usually from a plugin): note it, back up the project, carry on.
     void unhandledException (const std::exception* e, const juce::String& sourceFile, int line) override

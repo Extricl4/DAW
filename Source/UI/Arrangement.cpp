@@ -42,7 +42,7 @@ void ClipView::paint (juce::Graphics& g)
     const auto colour = coloured ? owner->getColour() : juce::Colour();
     if (coloured)
     {
-        g.setColour (colour.withAlpha (sel ? 0.10f : 0.14f));
+        g.setColour (colour.withAlpha (sel ? 0.16f : 0.26f));
         g.fillPath (shape);
     }
     {
@@ -83,6 +83,8 @@ void ClipView::paintWave (juce::Graphics& g, te::WaveAudioClip& w, juce::Rectang
 
     Waveform::Style st;
     st.wave = sel ? Theme::waveSel : Theme::wave;
+    if (track != nullptr && Theme::hasColour (*track) && ! sel)
+        st.wave = track->getColour().interpolatedWith (Theme::waveSel, 0.45f);      // the wave in a light shade of the track's colour
     st.split = getHeight() >= 100 - 7;      // both channels only when the track is tall (100 px; the part is 7 px shorter)
     st.fuller = Waveform::fullerWaves;
     st.height = st.split ? 0.9f : 0.92f;
@@ -162,7 +164,8 @@ void ClipView::paintNotes (juce::Graphics& g, te::MidiClip& m, juce::Rectangle<i
     // Notes sit on exactly the same beat scale as the grid behind the clip (.ptbody i: 2 px at least, 6 px at most).
     const double contentStart = m.getContentStartBeat().inBeats();
     const double clipX = view.beatToX (m.getStartBeat().inBeats());
-    g.setColour (Theme::rec);
+    g.setColour (clip->getTrack() != nullptr && Theme::hasColour (*clip->getTrack())
+                     ? clip->getTrack()->getColour().interpolatedWith (Theme::waveSel, 0.25f) : Theme::rec);   // notes in the track's colour
     for (auto* n : seq.getNotes())
     {
         auto x0 = view.beatToX (contentStart + n->getStartBeat().inBeats()) - clipX;
@@ -515,7 +518,7 @@ void Ruler::mouseDrag (const juce::MouseEvent& e)
         case Drag::loopMove: { auto d = view.snapBeat (loopA0 + (beat - grabBeat)) - loopA0; setLoop (loopA0 + d, loopB0 + d); break; }
         case Drag::marker:
         {
-            if (! grabbedMarker.isValid() || e.getDistanceFromDragStartX() == 0 && ! markerMoved) break;
+            if (! grabbedMarker.isValid() || (e.getDistanceFromDragStartX() == 0 && ! markerMoved)) break;
             const double to = juce::jlimit (0.0, view.endBeat(), view.snapBeat (markerBeat0 + (beat - grabBeat)));
             if (std::abs (to - (double) grabbedMarker.getProperty ("beat")) > 1.0e-9)
             {
@@ -584,9 +587,11 @@ te::AudioTrack* Lanes::boundaryAbove (int y) const
     int bottom = -view.scrollY;
     for (auto* t : tracks)
     {
-        bottom += view.rowHeight (*t);
+        const int rh = view.rowHeight (*t);
+        if (rh == 0) continue;                                  // folded away: no edge of its own
+        bottom += rh;
         if (std::abs (y - bottom) <= 4)
-            return t;
+            return Session::isFolder (*t) ? nullptr : t;        // a folder's slim row isn't resized
     }
     return nullptr;
 }
@@ -874,17 +879,24 @@ void Lanes::paint (juce::Graphics& g)
         {
             if (tracks[i]->itemID == view.selectedTrack)  { g.setColour (juce::Colour (0x1a6ea5e6)); g.fillRect (0, y, w, th - 1); }
             else if (i % 2 == 1)                          { g.setColour (juce::Colour (0x03ffffff)); g.fillRect (0, y, w, th - 1); }
+            if (Theme::hasColour (*tracks[i]) && ! Session::isFolder (*tracks[i]))
+            {
+                // the track's colour along its lane
+                g.setColour (tracks[i]->getColour().withAlpha (0.06f));
+                g.fillRect (0, y, w, th - 1);
+            }
             if (auto* f = view.session.folderOf (*tracks[i]))
             {
-                // a track in a folder: a hint of the folder's colour along its lane
-                g.setColour ((Theme::hasColour (*f) ? f->getColour() : juce::Colour (0xff8a8e94)).withAlpha (0.045f));
+                // a track in a folder: the folder's colour along its lane too, and a bar at its left edge
+                const auto fc = Theme::hasColour (*f) ? f->getColour() : juce::Colour (0xff8a8e94);
+                g.setColour (fc.withAlpha (0.05f));
                 g.fillRect (0, y, w, th - 1);
             }
             if (Session::kindOf (*tracks[i]) == TrackKind::folder && th > 8)
             {
                 // a folder's row: its colour, and where the parts inside it are, at a glance
                 const auto col = Theme::hasColour (*tracks[i]) ? tracks[i]->getColour() : juce::Colour (0xff8a8e94);
-                g.setColour (col.withAlpha (0.10f));
+                g.setColour (col.withAlpha (0.18f));
                 g.fillRect (0, y, w, th - 1);
                 for (auto* child : view.session.tracksIn (*tracks[i]))
                     for (auto* c : child->getClips())
@@ -892,7 +904,7 @@ void Lanes::paint (juce::Graphics& g)
                         auto r = c->getEditTimeRange();
                         const float x0 = (float) view.beatToX (view.toBeat (r.getStart())), x1 = (float) view.beatToX (view.toBeat (r.getEnd()));
                         if (x1 < (float) clip.getX() || x0 > (float) clip.getRight()) continue;
-                        g.setColour (col.withAlpha (0.35f));
+                        g.setColour (col.withAlpha (0.6f));
                         g.fillRoundedRectangle (juce::Rectangle<float> (x0, (float) y + 7.0f, juce::jmax (2.0f, x1 - x0 - 1.0f), (float) th - 15.0f), 3.0f);
                     }
             }
@@ -1300,7 +1312,8 @@ void Lanes::mouseMove (const juce::MouseEvent& e)
 
 bool Lanes::fits (te::Clip& c, te::AudioTrack& t) const
 {
-    // audio goes on audio tracks; MIDI on instrument tracks
+    // audio goes on audio tracks; MIDI on instrument tracks; never onto a track folded away (it can't be seen)
+    if (view.isFoldedAway (t)) return false;
     return isAudioClip (c) ? Session::kindOf (t) == TrackKind::audio : Session::kindOf (t) == TrackKind::instrument;
 }
 
@@ -1423,7 +1436,7 @@ void Lanes::mouseDrag (const juce::MouseEvent& e)
     {
         case Mode::resizeTrack:
             if (auto* t = dynamic_cast<te::AudioTrack*> (te::findTrackForID (view.session.edit(), resizeTarget)))
-                view.setHeight (*t, resizeStart + e.getDistanceFromDragStartY());
+                view.setHeight (*t, ViewState::snapHeight (resizeStart + e.getDistanceFromDragStartY()));
             return;
 
         case Mode::box:

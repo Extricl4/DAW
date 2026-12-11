@@ -32,9 +32,7 @@ PianoRoll::PianoRoll (ViewState& v) : view (v), vblank (this, [this]
     drumBtn.setTooltip ("Drum mode");
     drumBtn.onClick = [this] { setDrumMode (! drumMode, true); };
 
-    const char* tips[] = { "Cursor (1): click to select, drag notes to move them, drag the right edge to resize, drag empty space to select several",
-                           "Pencil (2): click to add a note, drag to set its length",
-                           "Eraser (3): click or drag over notes to delete them" };
+    const char* tips[] = { "Select (1)", "Pencil (2)", "Eraser (3)" };
     for (int i = 0; i < 3; ++i)
     {
         tools[i].setTooltip (tips[i]);
@@ -142,8 +140,10 @@ void PianoRoll::updateDrums (bool force)
     te::Plugin* inst = nullptr;
     auto* track = clip != nullptr ? dynamic_cast<te::AudioTrack*> (clip->getTrack()) : nullptr;
     if (track != nullptr) inst = view.session.instrumentOf (*track);
-    if (! force && inst == drumsFor) return;
-    drumsFor = inst;
+    drumCheckQueued = false;
+    const auto id = inst != nullptr ? inst->itemID : te::EditItemID();
+    if (! force && id == drumsFor) return;
+    drumsFor = id;
     const bool hadNames = hasDrumNames;
     hasDrumNames = false;
     for (auto& n : drumNames) n = {};
@@ -151,7 +151,9 @@ void PianoRoll::updateDrums (bool force)
     if (auto* ext = dynamic_cast<te::ExternalPlugin*> (inst))
     {
         drumKit = PluginKinds::of (ext->desc).group == "Drums";
-        if (auto* pi = ext->getAudioPluginInstance())
+        // only drum kits are asked for their key names: it calls into the plugin, and some synths don't take
+        // well to being asked about 128 keys the moment they've loaded
+        if (auto* pi = drumKit ? ext->getAudioPluginInstance() : nullptr)
         {
             // the plugin's own names for its keys (VST3 drum kits often have them)
             int named = 0;
@@ -221,6 +223,8 @@ PianoRoll::~PianoRoll()
 {
     releaser.stopTimer();
     stopNotes();
+    if (mode == Mode::scrub && view.session.hasEdit())
+        view.session.transport().setUserDragging (false);     // closed in the middle of dragging the playhead
     view.removeChangeListener (this);
     if (watched.isValid()) watched.removeListener (this);
 }
@@ -228,6 +232,11 @@ PianoRoll::~PianoRoll()
 void PianoRoll::setClip (te::MidiClip* c)
 {
     stopNotes();
+    if (mode == Mode::scrub)                      // the part changed in the middle of dragging the playhead: let it go
+    {
+        view.session.transport().setUserDragging (false);
+        mode = Mode::none;
+    }
     if (watched.isValid()) watched.removeListener (this);
     clip = c;
     selected.clear();
@@ -542,9 +551,13 @@ void PianoRoll::paintKeys (juce::Graphics& g)
 
 void PianoRoll::paint (juce::Graphics& g)
 {
-    if (clip != nullptr)
-        if (auto* t = dynamic_cast<te::AudioTrack*> (clip->getTrack()); t != nullptr && view.session.instrumentOf (*t) != drumsFor)
-            juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<PianoRoll> (this)] { if (safe != nullptr) safe->updateDrums(); });
+    if (clip != nullptr && ! drumCheckQueued)
+        if (auto* t = dynamic_cast<te::AudioTrack*> (clip->getTrack()))
+            if (auto* inst = view.session.instrumentOf (*t); (inst != nullptr ? inst->itemID : te::EditItemID()) != drumsFor)
+            {
+                drumCheckQueued = true;            // once: not a new message for every repaint until it's done
+                juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<PianoRoll> (this)] { if (safe != nullptr) safe->updateDrums(); });
+            }
     g.fillAll (Theme::panel);
 
     // toolbar (.cbar)
