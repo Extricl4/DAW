@@ -65,6 +65,8 @@ private:
     void restartIntoUpdate();                       // asks to save, then closes; the new version opens the same project
     void offerUpdateRestart();
     juce::uint32 lastAutoRetry = 0;
+    std::map<juce::String, juce::uint32> brokenTold;      // track (or "master") -> when its broken sound was last mentioned
+    void checkBrokenSound();
     te::TimePosition playFrom;                      // where Play / Record last started (numpad 0 goes back there)
     juce::uint32 lastReturnKey = 0;
     int bottomTab = 0, bottomH = 300, splitStart = 0;

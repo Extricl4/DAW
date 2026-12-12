@@ -36,6 +36,26 @@ namespace Headroom
                 return marks[i - 1].db + (pos - marks[i - 1].pos) / (marks[i].pos - marks[i - 1].pos) * (marks[i].db - marks[i - 1].db);
         return topDb;
     }
+
+    // A plugin that goes wrong can put NaN or infinite numbers out. Passed on, they spread through everything after
+    // them (the master, the speakers: a full-scale bang or dead silence). Such a block is turned into silence instead.
+    // Returns true when it had to. (x * 0 is 0 for every real number and NaN otherwise, so the sum shows it.)
+    inline bool silenceIfBroken (juce::AudioBuffer<float>& b, int start, int num) noexcept
+    {
+        for (int c = 0; c < b.getNumChannels(); ++c)
+        {
+            const float* d = b.getReadPointer (c, start);
+            float sum = 0.0f;
+            for (int i = 0; i < num; ++i)
+                sum += d[i] * 0.0f;
+            if (sum != sum)
+            {
+                b.clear (start, num);
+                return true;
+            }
+        }
+        return false;
+    }
 }
 
 // The hidden +6 dB stage (see above). It never shows in the chain.
@@ -63,9 +83,12 @@ public:
     {
         if (fc.destBuffer == nullptr)
             return;
+        if (Headroom::silenceIfBroken (*fc.destBuffer, fc.bufferStartSample, fc.bufferNumSamples))
+            brokenBlocks.fetch_add (1, std::memory_order_relaxed);
         probe.write (*fc.destBuffer, fc.bufferStartSample, fc.bufferNumSamples);
         fc.destBuffer->applyGain (fc.bufferStartSample, fc.bufferNumSamples, juce::Decibels::decibelsToGain (Headroom::boostDb));
     }
 
     MixProbe probe;
+    std::atomic<int> brokenBlocks { 0 };       // blocks of broken numbers silenced here
 };

@@ -189,6 +189,35 @@ int runSelfTest (te::Engine& engine, juce::PropertiesFile& props)
             else
                 check (false, "the centre plugin type is registered");
 
+            // broken numbers from a plugin (NaN, infinite) are cut off at the hidden stage, fine sound goes through
+            {
+                auto hp = s.edit().getPluginCache().createNewPlugin (HeadroomPlugin::xmlTypeName, {});
+                if (auto* h = dynamic_cast<HeadroomPlugin*> (hp.get()))
+                {
+                    h->initialise ({ te::TimePosition(), 48000.0, 256 });
+                    juce::AudioBuffer<float> b (2, 256);
+                    auto run = [&] (float bad, int at)
+                    {
+                        for (int c = 0; c < 2; ++c) for (int i = 0; i < 256; ++i) b.setSample (c, i, 0.25f);
+                        if (at >= 0) b.setSample (1, at, bad);
+                        h->applyToBuffer (te::PluginRenderContext (&b, juce::AudioChannelSet::stereo(), 0, 256, nullptr, 0.0, {}, true, false, false, false));
+                    };
+                    run (0.0f, -1);
+                    check (std::abs (b.getSample (0, 7) - 0.25f * juce::Decibels::decibelsToGain (Headroom::boostDb)) < 1e-5f
+                           && h->brokenBlocks.load() == 0, "broken sound: fine sound goes through the hidden stage");
+                    run (std::numeric_limits<float>::quiet_NaN(), 200);
+                    check (b.getMagnitude (0, 256) == 0.0f && h->brokenBlocks.load() == 1, "broken sound: a NaN makes the block silent");
+                    run (std::numeric_limits<float>::infinity(), 3);
+                    check (b.getMagnitude (0, 256) == 0.0f && h->brokenBlocks.load() == 2, "broken sound: an infinite sample makes the block silent");
+                    run (-std::numeric_limits<float>::infinity(), 255);
+                    check (b.getMagnitude (0, 256) == 0.0f && h->brokenBlocks.load() == 3, "broken sound: so does minus infinity");
+                    run (1.0e30f, 0);
+                    check (b.getMagnitude (0, 256) > 1.0e29f && h->brokenBlocks.load() == 3, "broken sound: a huge but real number is not cut");
+                }
+                else
+                    check (false, "the headroom plugin type is registered");
+            }
+
             // where the stages sit: "in" first on audio tracks, "out" after the plugins of stereo tracks
             auto stages = [] (te::AudioTrack& t, int& inAt, int& outAt)
             {

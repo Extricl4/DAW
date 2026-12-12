@@ -8,6 +8,7 @@
 #include "PluginWindows.h"
 #include "Core/HitFinder.h"
 #include "Core/WavePeaks.h"
+#include "Core/Headroom.h"
 
 static constexpr int barH = 44, headerW = 340, browserW = 260, ctrlH = 360;
 
@@ -340,6 +341,29 @@ void MainComponent::FocusFollower::mouseDown (const juce::MouseEvent& e)
     });
 }
 
+// A plugin put out broken numbers and its track's sound was cut for it (Headroom.h): say which track, once a minute at most.
+void MainComponent::checkBrokenSound()
+{
+    if (! session.hasEdit()) return;
+    auto look = [this] (te::PluginList& list, const juce::String& key, const juce::String& name)
+    {
+        for (auto* p : list.getPlugins())
+            if (auto* h = dynamic_cast<HeadroomPlugin*> (p))
+                if (h->brokenBlocks.exchange (0, std::memory_order_relaxed) > 0)
+                {
+                    const auto now = juce::Time::getMillisecondCounter();
+                    auto& told = brokenTold[key];
+                    if (told != 0 && now - told < 60000) return;
+                    told = juce::jmax (1u, now);
+                    Theme::notify ("Broken sound cut off", "A plugin on " + name + " sent out broken audio, so it was silenced.", this);
+                    return;
+                }
+    };
+    for (auto* t : session.tracks())
+        look (t->pluginList, t->itemID.toString(), t->getName());
+    look (session.edit().getMasterPluginList(), "master", "the master");
+}
+
 void MainComponent::SongEnd::timerCallback()
 {
     if (! mc.session.hasEdit()) return;
@@ -387,6 +411,7 @@ void MainComponent::SongEnd::timerCallback()
 void MainComponent::timerCallback()
 {
     checkEditors();
+    checkBrokenSound();
 
     // dropouts during a take: say so when it ends (the take may have clicks in it)
     const bool rec = session.transport().isRecording();

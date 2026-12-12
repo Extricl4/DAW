@@ -77,6 +77,7 @@ Obsidian's own effects, in the browser with the other plugins (their square is t
 - **A plugin that crashes when a project opens:** next start offers **Open without plugins**. Their settings are kept; remove the bad one, save, restart.
 - **The window** always opens fully on the screen (a saved size bigger than the screen is made to fit).
 - **A plugin that won't load** (moved, uninstalled): a message says so, the rest of the project works.
+- **A plugin that sends out broken audio** (NaN or infinite numbers): that track is silenced instead of the bang or dead silence spreading to the master, and a message names the track.
 - **Damaged project file:** it is left untouched, you're told why, and a new project opens instead.
 - Saving writes to a temporary file first, so a save can never leave a half-written project.
 
