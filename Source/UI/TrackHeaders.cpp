@@ -692,6 +692,7 @@ void TrackHeaders::trackDrop (TrackHeader& h)
     te::AudioTrack::Ptr keep (t);           // the row is rebuilt as the track moves
     juce::MessageManager::callAsync ([&s = view.session, keep, id = dropAfter, into = dropInto]
     {
+        if (! s.hasEdit() || &keep->edit != &s.edit()) return;      // (another project opened in between)
         auto* a = id.isValid() ? dynamic_cast<te::AudioTrack*> (te::findTrackForID (s.edit(), id)) : nullptr;
         if (keep->state.getParent().isValid() && (! id.isValid() || a != nullptr))
             s.moveTrack (*keep, a, into);

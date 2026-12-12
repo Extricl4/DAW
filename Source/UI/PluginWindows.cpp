@@ -253,13 +253,13 @@ void AppUIBehaviour::runTaskWithProgressBar (te::ThreadPoolJobWithProgress& job)
             while (! threadShouldExit())
             {
                 if (task.runJob() != juce::ThreadPoolJob::jobNeedsRunningAgain) break;
-                progress = (double) task.getCurrentTaskProgress();
+                progress = (double) task.getCurrentTaskProgress();        // (atomic: the window reads it)
             }
             if (threadShouldExit()) task.signalJobShouldExit();
             finished = true;
         }
         te::ThreadPoolJobWithProgress& task;
-        double progress = 0.0;
+        std::atomic<double> progress { 0.0 };
         std::atomic<bool> finished { false };
     };
 
@@ -280,12 +280,16 @@ void AppUIBehaviour::runTaskWithProgressBar (te::ThreadPoolJobWithProgress& job)
         blocker.exitModalState (0);
         return;
     }
-    TaskProgressWindow window (job.getJobName(), worker.progress);
+    double shown = 0.0;                                 // the bar's copy, only ever touched here on the message thread
+    TaskProgressWindow window (job.getJobName(), shown);
     window.onCancel = [&worker] { worker.signalThreadShouldExit(); };
     window.enterModalState (true);
     worker.startThread();
     while (! worker.finished)
+    {
         juce::MessageManager::getInstance()->runDispatchLoopUntil (10);
+        shown = worker.progress.load();
+    }
     worker.stopThread (-1);
     window.exitModalState (0);
 }

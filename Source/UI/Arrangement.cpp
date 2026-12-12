@@ -735,16 +735,18 @@ juce::int64 Lanes::lookOf (const ClipView& cv) const
 
 juce::int64 Lanes::lookOf (const ClipView& cv, const te::Track* track) const
 {
-    juce::int64 h = lookGeneration;
-    h = h * 1000003 + juce::roundToInt (view.pxPerBeat * 1000.0);
-    h = h * 1000003 + cv.getWidth();
-    h = h * 1000003 + cv.getHeight();
-    h = h * 31 + (view.isSelected (*cv.clip) ? 1 : 0);
-    h = h * 31 + (track != nullptr && track->itemID == view.selectedTrack ? 1 : 0);
-    h = h * 1000003 + (track != nullptr ? (juce::int64) track->getColour().getARGB() : 0);     // its colour
-    h = h * 31 + (cv.preview.isEmpty() ? 0 : 1);
-    h = h * 1000003 + juce::jmin (0, cv.getX());    // the name follows the left edge when the clip starts off-screen
-    return h;
+    // (mixed in unsigned arithmetic: it wraps around as intended; signed numbers overflowing would be undefined)
+    juce::uint64 h = (juce::uint64) lookGeneration;
+    auto mix = [&h] (juce::uint64 k, juce::int64 v) { h = h * k + (juce::uint64) v; };
+    mix (1000003, juce::roundToInt (view.pxPerBeat * 1000.0));
+    mix (1000003, cv.getWidth());
+    mix (1000003, cv.getHeight());
+    mix (31, view.isSelected (*cv.clip) ? 1 : 0);
+    mix (31, track != nullptr && track->itemID == view.selectedTrack ? 1 : 0);
+    mix (1000003, track != nullptr ? (juce::int64) track->getColour().getARGB() : 0);      // its colour
+    mix (31, cv.preview.isEmpty() ? 0 : 1);
+    mix (1000003, juce::jmin (0, cv.getX()));       // the name follows the left edge when the clip starts off-screen
+    return (juce::int64) h;
 }
 
 void Lanes::layoutClips()
