@@ -67,6 +67,7 @@ namespace MixMap
         float width = 0.0f, balance = 0.0f;
         float loud = -100.0f;                     // its usual level while playing (dB)
         float loudPre = -100.0f;                  // the same, before its fader (dB)
+        float showDb = -100.0f;                   // the level as drawn: the meter's, smoothed every frame (dB)
         float probeDb = -100.0f;                  // the last measured stretch's level, before the fader (dB)
         bool heard = false;                       // it has played since the map opened
         bool analysed = false;                    // its sound has been measured (so its place up / down is known)
@@ -139,6 +140,7 @@ namespace MixMap
         friend class TreeList;
         friend class MapView;
         friend class InfoBar;
+        friend int runTest (te::Engine&, juce::PropertiesFile&);
         ViewState& view;
         State& state;
         std::unique_ptr<Model> model;
@@ -149,8 +151,10 @@ namespace MixMap
         DButton allBtn { DButton::Kind::ib, {}, nullptr };
         juce::VBlankAttachment vblank;
         juce::ValueTree watched;
-        double lastFrame = 0.0, lastFacts = 0.0;
-        bool idle = false;
+        double lastFrame = 0.0, lastFacts = 0.0, lastMeters = 0.0;
+        bool idle = false, wasPlaying = false;
+        juce::uint64 lastLook = 0;                 // what the map showed last time it drew (a fingerprint)
+        juce::uint64 look() const;
         void valueTreePropertyChanged (juce::ValueTree&, const juce::Identifier&) override;
         // a track (or a plugin) added, removed or moved: the list follows; notes, clips and automation don't matter here
         static bool matters (const juce::ValueTree& parent, const juce::ValueTree& child)

@@ -1,4 +1,5 @@
 #include "MixMap.h"
+#include <thread>
 #include "Browser.h"
 #include "../Core/Headroom.h"
 #include "../Core/MixProbe.h"
@@ -31,7 +32,8 @@ namespace
     float gainOf (float db)                         { return db <= -99.0f ? 0.0f : juce::Decibels::decibelsToGain (db); }
 
     // How much of a track is reverb or echo: its reverb and delay plugins (their mix), and its sends.
-    float wetOf (te::AudioTrack& t)
+    // (what kind each plugin is: worked out once per plugin, not twice a second)
+    float wetOf (te::AudioTrack& t, std::map<te::EditItemID, int>& kinds)
     {
         float dry = 1.0f;
         auto take = [&dry] (float w) { dry *= 1.0f - juce::jlimit (0.0f, 1.0f, w); };
@@ -43,21 +45,28 @@ namespace
                 take (0.8f * juce::jlimit (0.0f, 1.0f, gainOf (send->getGainDb())));
                 continue;
             }
-            bool space = false, echo = false;
             auto* ext = dynamic_cast<te::ExternalPlugin*> (p);
-            if (ext != nullptr)
+            auto known = kinds.find (p->itemID);
+            if (known == kinds.end())
             {
-                const auto kind = PluginKinds::of (ext->desc);
-                space = kind.group == "Reverb";
-                echo = kind.group == "Delay";
+                bool space = false, echo = false;
+                if (ext != nullptr)
+                {
+                    const auto kind = PluginKinds::of (ext->desc);
+                    space = kind.group == "Reverb";
+                    echo = kind.group == "Delay";
+                }
+                else
+                {
+                    const auto n = p->getName().toLowerCase();
+                    space = n.contains ("reverb");
+                    echo = n.contains ("delay") || n.contains ("echo");
+                }
+                if (kinds.size() > 4000) kinds.clear();
+                known = kinds.emplace (p->itemID, space ? 1 : echo ? 2 : 0).first;
             }
-            else
-            {
-                const auto n = p->getName().toLowerCase();
-                space = n.contains ("reverb");
-                echo = n.contains ("delay") || n.contains ("echo");
-            }
-            if (! space && ! echo) continue;
+            if (known->second == 0) continue;
+            const bool space = known->second == 1;
             // its mix: "Mix", "Dry/Wet" or "Blend" first, else a "...Mix" or "Wet..." setting (an external plugin's own
             // "Wet Level" / "Dry Level" are the engine's output levels, not the plugin's mix)
             float mix = -1.0f;
@@ -152,6 +161,9 @@ public:
     ViewState& view;
     State& state;
     std::vector<std::unique_ptr<Group>> groups;          // folders and the tracks in no folder, in the track list's order
+    // the track list row by row, exactly as it is (a folder: track = nullptr). Usually a folder's tracks follow it,
+    // but wherever a track really is, that's where the map's list shows it
+    std::vector<std::pair<Group*, Track*>> order;
     std::vector<std::unique_ptr<Track>> tracks;          // every track (no folders), in the track list's order
     std::vector<Clash> clashes;                          // fighting pairs (worked out a few times a second)
     te::EditItemID hover;                                // under the mouse (map or list)
@@ -161,6 +173,7 @@ public:
         if (! tracks.empty()) state.heard.clear();          // only the tracks there are now
         for (auto& t : tracks) keep (*t);
         clashes.clear();
+        order.clear();                                   // (before the groups and tracks it points at go)
         groups.clear();
         tracks.clear();
         hover = {};
@@ -172,22 +185,33 @@ public:
         for (auto& t : tracks) old[t->id] = std::move (t);
         tracks.clear();
         groups.clear();
+        order.clear();
         clashes.clear();
         auto& s = view.session;
         if (! s.hasEdit()) return;
 
+        // the folders first (a track can sit above its folder in the list), then everything in order
+        std::map<te::EditItemID, std::unique_ptr<Group>> made;
         std::map<te::EditItemID, Group*> folders;
+        for (auto* at : s.tracks())
+            if (Session::isFolder (*at))
+            {
+                auto g = std::make_unique<Group>();
+                g->id = at->itemID;
+                g->folder = true;
+                folders[at->itemID] = g.get();
+                made[at->itemID] = std::move (g);
+            }
         int number = 0;
         for (auto* at : s.tracks())
         {
             ++number;                                    // numbered as the track list numbers them (folders count)
             if (Session::isFolder (*at))
             {
-                auto g = std::make_unique<Group>();
-                g->id = at->itemID;
-                g->folder = true;
+                auto& g = made[at->itemID];
+                if (g == nullptr) continue;
                 g->number = number;
-                folders[at->itemID] = g.get();
+                order.push_back ({ g.get(), nullptr });
                 groups.push_back (std::move (g));
                 // a folder the list hasn't met yet starts open or closed as it is in the project
                 if (state.seenFolders.insert (at->itemID).second)
@@ -239,6 +263,7 @@ public:
             }
             tr->group = g->id;
             g->tracks.push_back (tr.get());
+            order.push_back ({ g, tr.get() });
             tracks.push_back (std::move (tr));
         }
         cursor = 0;
@@ -280,7 +305,7 @@ public:
             tr->colour = Theme::hasColour (*t) ? t->getColour() : (f != nullptr && Theme::hasColour (*f) ? f->getColour() : noColour);
             if (auto* vp = t->getVolumePlugin()) tr->pan = vp->getPan();
             tr->faderDb = s.volumeDb (t);
-            tr->wet = wetOf (*t);
+            tr->wet = wetOf (*t, pluginKinds);
         }
         for (auto& g : groups)
         {
@@ -317,11 +342,8 @@ public:
             }
             const float lv = juce::jmax (tr->meter.level[0], tr->meter.level[1]);
             if (lv > tr->levelDb + 4.0f && lv > -40.0f && tr->ring > 0.25f)
-                tr->ring = 0.0f;
-            else
-                tr->ring = juce::jmin (1.0f, tr->ring + dt * 2.1f);
+                tr->ring = 0.0f;                         // a hit: a ring goes out (animate() grows it)
             tr->levelDb = lv;
-            tr->amp = juce::jlimit (0.0f, 1.0f, (lv + 48.0f) / 48.0f);
             if (lv > -60.0f)
             {
                 // its usual level is kept before the fader, so moving the fader (even stopped) resizes it at once
@@ -331,6 +353,21 @@ public:
             }
             if (tr->heard)
                 tr->loud = juce::jmax (-100.0f, tr->loudPre + tr->faderDb);
+        }
+    }
+
+    // every drawn frame (up to 60 a second): the level as drawn eases to the meter's, so an orb pumps smoothly
+    // between meter readings (which come ~30 times a second); rings grow
+    void animate (float dt)
+    {
+        const float up = juce::jmin (1.0f, dt * 45.0f), down = juce::jmin (1.0f, dt * 14.0f);
+        for (auto& tr : tracks)
+        {
+            const float target = tr->levelDb;
+            tr->showDb += (target - tr->showDb) * (target > tr->showDb ? up : down);
+            if (tr->showDb < -99.0f || (target <= -100.0f && tr->showDb < -70.0f)) tr->showDb = target;
+            tr->amp = juce::jlimit (0.0f, 1.0f, (tr->showDb + 48.0f) / 48.0f);
+            tr->ring = juce::jmin (1.0f, tr->ring + dt * 2.1f);
         }
     }
 
@@ -360,6 +397,11 @@ public:
     // one measured stretch of a track's sound (the test feeds these in too)
     void take (Track& tr, const Frame& fr)
     {
+        // a frame that isn't all real numbers (it can't come from the probe, which only gets checked sound) is let
+        // go of, so it can never get into the averages and stick there
+        bool sane = std::isfinite (fr.energyDb) && std::isfinite (fr.width) && std::isfinite (fr.balance);
+        for (auto v : fr.band) sane = sane && std::isfinite (v);
+        if (! sane) return;
         tr.probeDb = fr.energyDb;
         double total = 0.0;
         for (auto b : fr.band) total += b;
@@ -519,6 +561,7 @@ public:
     Group* groupOf (te::EditItemID id) const        { for (auto& g : groups) if (g->id == id) return g.get(); return nullptr; }
     bool playing() const                            { return forcePlaying || (view.session.hasEdit() && (view.session.transport().isPlaying() || view.session.transport().isRecording())); }
     bool forcePlaying = false;                       // (the test's pictures of it playing)
+    std::map<te::EditItemID, int> pluginKinds;       // each plugin: 0 neither, 1 reverb, 2 delay
 
     // the selected track's tracks: the track, or every track of the selected folder
     bool isSelected (const Track& t) const          { return t.id == view.selectedTrack || (t.group == view.selectedTrack && t.group != t.id); }
@@ -542,34 +585,69 @@ public:
         Group* group = nullptr;
         Track* track = nullptr;
         juce::Rectangle<int> box, solo, eye, chevron;
+        juce::Rectangle<int> meterBox;           // where its meter is drawn (known after the first paint)
+        int drawnFill = -1;                      // the meter as last drawn (pixels)
+        bool drawnMuted = false;                 // muted in the project, as last drawn
     };
     std::vector<Row> rows;
+
+    // the meter: the track's level, or its folder's tracks together, in pixels of 26
+    static int meterPx (const Row& r)
+    {
+        float sum = 0.0f;
+        if (r.track != nullptr) sum = juce::square (gainOf (r.track->levelDb));
+        else for (auto* t : r.group->tracks) sum += juce::square (gainOf (t->levelDb));
+        const float db = sum > 1.0e-10f ? 10.0f * std::log10 (sum) : -100.0f;
+        return juce::roundToInt (26.0f * juce::jlimit (0.0f, 1.0f, (db + 48.0f) / 48.0f));
+    }
+    // muted in the project: the track, or every track of the folder
+    static bool rowMuted (const Row& r)
+    {
+        if (r.track != nullptr) return r.track->muted;
+        if (r.group->tracks.empty()) return false;
+        for (auto* t : r.group->tracks) if (! t->muted) return false;
+        return true;
+    }
+
+    // each frame: only the meters that moved (and rows whose mute changed) are drawn again, not the whole list
+    void tickMeters()
+    {
+        for (auto& r : rows)
+        {
+            const bool m = rowMuted (r);
+            if (m != r.drawnMuted) { r.drawnMuted = m; repaint (r.box); continue; }
+            if (r.meterBox.isEmpty()) continue;
+            const int px = meterPx (r);
+            if (px != r.drawnFill) { r.drawnFill = px; repaint (r.meterBox); }
+        }
+    }
 
     void build()
     {
         rows.clear();
         auto& m = *owner.model;
         int y = 6;
-        for (auto& g : m.groups)
+        for (auto [g, t] : m.order)                     // row by row, as the track list has them
         {
+            if (t != nullptr && g->folder)
+            {
+                if (owner.state.open.count (g->id) == 0) continue;      // in a closed folder
+                Row c;
+                c.kind = Row::Kind::child;
+                c.group = g;
+                c.track = t;
+                c.box = { 6, y, getWidth() - 12, 26 };
+                y += 26;
+                rows.push_back (c);
+                continue;
+            }
             Row r;
             r.kind = g->folder ? Row::Kind::folder : Row::Kind::loose;
-            r.group = g.get();
-            r.track = g->folder ? nullptr : (g->tracks.empty() ? nullptr : g->tracks.front());
+            r.group = g;
+            r.track = t;
             r.box = { 6, y + 2, getWidth() - 12, 32 };
             y += 34;
             rows.push_back (r);
-            if (g->folder && owner.state.open.count (g->id) > 0)
-                for (auto* t : g->tracks)
-                {
-                    Row c;
-                    c.kind = Row::Kind::child;
-                    c.group = g.get();
-                    c.track = t;
-                    c.box = { 6, y, getWidth() - 12, 26 };
-                    y += 26;
-                    rows.push_back (c);
-                }
         }
         for (auto& r : rows)
         {
@@ -592,6 +670,8 @@ public:
         const auto selected = owner.view.selectedTrack;
         for (auto& r : rows)
         {
+            if (! g.clipRegionIntersects (r.box)) continue;      // (most frames redraw only a few meters)
+            r.drawnMuted = rowMuted (r);
             const bool child = r.kind == Row::Kind::child;
             const auto id = child || r.kind == Row::Kind::loose ? (r.track != nullptr ? r.track->id : te::EditItemID()) : r.group->id;
             const bool hidden = st.hidden.count (id) > 0 || (child && st.hidden.count (r.group->id) > 0);
@@ -667,27 +747,20 @@ public:
             }
             // the level meter: the track's, or the folder's tracks together
             {
-                float sum = 0.0f;
-                if (r.track != nullptr) sum = juce::square (gainOf (r.track->levelDb));
-                else for (auto* t : r.group->tracks) sum += juce::square (gainOf (t->levelDb));
-                const float db = sum > 1.0e-10f ? 10.0f * std::log10 (sum) : -100.0f;
-                const float fill = juce::jlimit (0.0f, 1.0f, (db + 48.0f) / 48.0f);
+                const int px = meterPx (r);
                 auto meter = a.removeFromRight (26).withSizeKeepingCentre (26, 4).toFloat();
+                r.meterBox = meter.getSmallestIntegerContainer().expanded (1);
+                if (g.clipRegionIntersects (r.meterBox)) r.drawnFill = px;
                 g.setColour (juce::Colour (0xff2c2d30));
                 g.fillRoundedRectangle (meter, 2.0f);
                 const auto c = r.track != nullptr ? r.track->colour : r.group->colour;
                 g.setColour (c.withMultipliedAlpha (alpha));
-                if (fill > 0.0f) g.fillRoundedRectangle (meter.withWidth (meter.getWidth() * fill), 2.0f);
+                if (px > 0) g.fillRoundedRectangle (meter.withWidth ((float) px), 2.0f);
                 a.removeFromRight (8);
             }
             // muted in the project: M, as on its track
             {
-                bool projectMuted = r.track != nullptr && r.track->muted;
-                if (r.track == nullptr && ! r.group->tracks.empty())
-                {
-                    projectMuted = true;
-                    for (auto* t : r.group->tracks) projectMuted = projectMuted && t->muted;
-                }
+                const bool projectMuted = rowMuted (r);
                 if (projectMuted)
                 {
                     auto tag = a.removeFromRight (16).withSizeKeepingCentre (16, 14).toFloat();
@@ -977,16 +1050,94 @@ public:
 
     void paint (juce::Graphics& g) override
     {
-        const auto bounds = getLocalBounds().toFloat();
-        g.setGradientFill (juce::ColourGradient (juce::Colour (0xff212326), bounds.getCentreX(), bounds.getHeight() * 0.55f,
-                                                 juce::Colour (0xff18191b), 0.0f, 0.0f, true));
-        g.fillAll();
         items.clear();
         hits.clear();
         labels.clear();
+        drawBackground (g);
         if (owner.state.threeD) paint3D (g);
         else                    paint2D (g);
     }
+
+    // ---- what doesn't move (the shading, bands, grid and axes; in 3D the room) is drawn once into a picture at
+    //      the screen's own resolution, and drawn again only when the size, the view or the camera changes
+    juce::Image bg, shade;
+    struct BgKey
+    {
+        int w = 0, h = 0; float scale = 0.0f; bool threeD = false; float yaw = 0.0f, pitch = 0.0f, dist = 0.0f;
+        bool operator== (const BgKey& o) const
+        {
+            return w == o.w && h == o.h && scale == o.scale && threeD == o.threeD && yaw == o.yaw && pitch == o.pitch && dist == o.dist;
+        }
+    } bgKey;
+
+    void drawBackground (juce::Graphics& g)
+    {
+        const float scale = juce::jlimit (1.0f, 4.0f, g.getInternalContext().getPhysicalPixelScaleFactor());
+        const bool threeD = owner.state.threeD;
+        BgKey k { getWidth(), getHeight(), scale, threeD, threeD ? cam.yaw : 0.0f, threeD ? cam.pitch : 0.0f, threeD ? cam.dist : 0.0f };
+        if (! (k == bgKey) || ! bg.isValid())
+        {
+            const int pw = juce::jmax (1, juce::roundToInt ((float) getWidth() * scale)), ph = juce::jmax (1, juce::roundToInt ((float) getHeight() * scale));
+            if (k.w != bgKey.w || k.h != bgKey.h || k.scale != bgKey.scale || ! shade.isValid())
+            {
+                // the soft shading: only for a new size (turning the 3D room only redraws the room on top of it)
+                shade = juce::Image (juce::Image::RGB, pw, ph, false);
+                juce::Graphics sg (shade);
+                sg.addTransform (juce::AffineTransform::scale (scale));
+                const auto bounds = getLocalBounds().toFloat();
+                sg.setGradientFill (juce::ColourGradient (juce::Colour (0xff212326), bounds.getCentreX(), bounds.getHeight() * 0.55f,
+                                                          juce::Colour (0xff18191b), 0.0f, 0.0f, true));
+                sg.fillAll();
+            }
+            bgKey = k;
+            if (! bg.isValid() || bg.getWidth() != pw || bg.getHeight() != ph)
+                bg = juce::Image (juce::Image::RGB, pw, ph, false);
+            juce::Graphics ig (bg);
+            ig.drawImageAt (shade, 0, 0);
+            ig.addTransform (juce::AffineTransform::scale (scale));
+            if (threeD) paintRoom (ig);
+            else        paintGrid (ig);
+        }
+        g.drawImageTransformed (bg, juce::AffineTransform::scale (1.0f / scale));
+    }
+
+    // ---- the 2D chart's geometry
+    struct Geo2
+    {
+        float W, H, X0, X1, YT, YB, PW, PH;
+        float px (float pan) const     { return X0 + 24.0f + (pan + 1.0f) * 0.5f * (PW - 48.0f); }          // pan -1..1
+        float y (float log2hz) const   { return YB - juce::jlimit (0.0f, 1.0f, (log2hz - log2Hz (25.0f)) / (log2Hz (16000.0f) - log2Hz (25.0f))) * PH; }
+    };
+    Geo2 geo2() const
+    {
+        Geo2 c;
+        c.W = (float) getWidth(); c.H = (float) getHeight();
+        c.X0 = 74.0f; c.X1 = juce::jmax (c.X0 + 200.0f, c.W - 122.0f); c.YT = 114.0f; c.YB = juce::jmax (c.YT + 120.0f, c.H - 40.0f);
+        c.PW = c.X1 - c.X0; c.PH = c.YB - c.YT;
+        return c;
+    }
+
+    // ---- the 3D room's projection
+    static constexpr float XW = 1.3f, RY0 = -0.72f, RY1 = 0.72f;
+    struct Pt { juce::Point<float> p; float z, s; };
+    struct Proj3
+    {
+        float F, cx, cy, cyw, syw, cp, sp, dist;
+        Pt operator() (float x, float y, float z) const
+        {
+            const float x1 = x * cyw - z * syw, z1 = x * syw + z * cyw;
+            const float y1 = y * cp + z1 * sp, z2 = z1 * cp - y * sp;
+            const float zc = juce::jmax (0.5f, z2 + dist), s = F / zc;
+            return Pt { { cx + x1 * s, cy - y1 * s }, zc, s };
+        }
+    };
+    Proj3 proj3() const
+    {
+        const float W = (float) getWidth(), H = (float) getHeight();
+        return { 1000.0f * juce::jmin (W / 1018.0f, H / 679.0f), W * 0.5f - 12.0f, H * 0.48f,
+                 std::cos (cam.yaw), std::sin (cam.yaw), std::cos (cam.pitch), std::sin (cam.pitch), cam.dist };
+    }
+    static float FY (float log2hz) { return -0.72f + 1.44f * juce::jlimit (-0.1f, 1.1f, (log2hz - log2Hz (40.0f)) / (log2Hz (12000.0f) - log2Hz (40.0f))); }
 
     // ---- mouse
     void mouseMove (const juce::MouseEvent& e) override     { setHover (hitAt (e.position)); }
@@ -1058,7 +1209,7 @@ private:
     std::vector<Label> labels;
 
     std::map<std::pair<juce::uint32, int>, juce::Image> orbCache;
-    std::map<juce::uint32, juce::Image> glowCache;
+    std::map<te::EditItemID, int> lastSpot;          // where each name went last frame (0-7; -1 none)
 
     void aim (Cam c)                                 { camT = c; repaint(); }
 
@@ -1111,19 +1262,83 @@ private:
         return img;
     }
 
-    juce::Image glow (juce::Colour c)
+    // an orb is drawn from one of a few sizes of picture (the next one up, shrunk a little): a handful of
+    // pictures per colour, not one for every size a pumping orb passes through
+    static int orbBucket (float size)
     {
-        if (auto it = glowCache.find (c.getARGB()); it != glowCache.end()) return it->second;
-        juce::Image img (juce::Image::ARGB, 128, 128, true);
+        for (int d : { 12, 16, 22, 30, 40, 54, 72, 96 })
+            if ((float) d >= size) return d;
+        return 96;
+    }
+
+    // names: each drawn once (with its shadow) into a small picture at the screen's resolution, then only placed
+    std::map<std::tuple<juce::String, bool, juce::uint32, int>, juce::Image> labelCache;
+    std::map<std::pair<juce::String, bool>, float> widthCache;
+
+    float textWidth (const juce::String& text, bool bold)
+    {
+        const auto key = std::make_pair (text, bold);
+        if (auto it = widthCache.find (key); it != widthCache.end()) return it->second;
+        if (widthCache.size() > 2000) widthCache.clear();
+        const float w = (float) juce::GlyphArrangement::getStringWidthInt (Theme::font (bold ? 11.5f : 11.0f, bold ? 600 : 500), text) + 4.0f;
+        widthCache[key] = w;
+        return w;
+    }
+
+    void drawLabel (juce::Graphics& g, const juce::Rectangle<float>& box, const juce::String& text, juce::Colour colour, bool bold, float scale)
+    {
+        const auto key = std::make_tuple (text, bold, colour.getARGB(), juce::roundToInt (scale * 100.0f));
+        auto it = labelCache.find (key);
+        if (it == labelCache.end())
         {
-            juce::Graphics ig (img);
-            juce::ColourGradient gr (c.withAlpha (0.62f), 64.0f, 64.0f, c.withAlpha (0.0f), 128.0f, 64.0f, true);
-            gr.addColour (0.45, c.withAlpha (0.2f));
-            ig.setGradientFill (gr);
-            ig.fillEllipse (0.0f, 0.0f, 128.0f, 128.0f);
+            if (labelCache.size() > 400) labelCache.clear();
+            const float w = box.getWidth(), h = box.getHeight();
+            juce::Image img (juce::Image::ARGB, juce::jmax (1, (int) std::ceil (w * scale)), juce::jmax (1, (int) std::ceil ((h + 1.0f) * scale)), true);
+            {
+                juce::Graphics ig (img);
+                ig.addTransform (juce::AffineTransform::scale (scale));
+                ig.setFont (Theme::font (bold ? 11.5f : 11.0f, bold ? 600 : 500));
+                ig.setColour (juce::Colour (0xd00b0c0d));
+                ig.drawText (text, juce::Rectangle<float> (0.0f, 1.0f, w, h), juce::Justification::centredLeft, false);
+                ig.setColour (colour);
+                ig.drawText (text, juce::Rectangle<float> (0.0f, 0.0f, w, h), juce::Justification::centredLeft, false);
+            }
+            it = labelCache.emplace (key, img).first;
         }
-        glowCache[c.getARGB()] = img;
-        return img;
+        // on whole screen pixels, so the picture lands 1:1
+        const float x = std::round (box.getX() * scale) / scale, y = std::round (box.getY() * scale) / scale;
+        g.drawImageTransformed (it->second, juce::AffineTransform::scale (1.0f / scale).translated (x, y));
+    }
+
+    // a glow: a soft halo, pre-drawn at a few sizes (10% apart, in screen pixels) and copied pixel for pixel,
+    // which is far quicker than scaling a picture for every orb in every frame
+    std::map<std::pair<juce::uint32, int>, juce::Image> glowCache;
+
+    void drawGlow (juce::Graphics& g, juce::Colour c, juce::Point<float> centre, float diameter, float alpha, float scale)
+    {
+        if (alpha <= 0.01f || diameter < 2.0f) return;
+        int d = 24;
+        while ((float) d < diameter * scale && d < 1200) d = juce::roundToInt ((float) d * 1.1f) + 1;
+        const auto key = std::make_pair (c.getARGB(), d);
+        auto it = glowCache.find (key);
+        if (it == glowCache.end())
+        {
+            if (glowCache.size() > 240) glowCache.clear();
+            juce::Image img (juce::Image::ARGB, d, d, true);
+            {
+                juce::Graphics ig (img);
+                const float r = (float) d * 0.5f;
+                juce::ColourGradient gr (c.withAlpha (0.62f), r, r, c.withAlpha (0.0f), (float) d, r, true);
+                gr.addColour (0.45, c.withAlpha (0.2f));
+                ig.setGradientFill (gr);
+                ig.fillEllipse (0.0f, 0.0f, (float) d, (float) d);
+            }
+            it = glowCache.emplace (key, img).first;
+        }
+        const float x = std::round (centre.x * scale - (float) d * 0.5f), y = std::round (centre.y * scale - (float) d * 0.5f);
+        g.setOpacity (juce::jlimit (0.0f, 1.0f, alpha));
+        g.drawImageTransformed (it->second, juce::AffineTransform::translation (x, y).scaled (1.0f / scale));
+        g.setOpacity (1.0f);
     }
 
     void drawImageCentred (juce::Graphics& g, const juce::Image& img, juce::Point<float> c, float w, float alpha)
@@ -1140,21 +1355,18 @@ private:
         const float usual = Model::usualDb (t);
         float db = usual;
         if (playing)
-            db = t.levelDb < -60.0f ? t.levelDb : juce::jmax (t.levelDb, usual - 9.0f);
+            db = t.showDb < -60.0f ? t.showDb : juce::jmax (t.showDb, usual - 9.0f);
         const float v = juce::jlimit (0.0f, 1.0f, (db + 48.0f) / 48.0f);
         return 10.0f + 46.0f * std::pow (v, 1.5f);
     }
 
     //==========================================================================
-    void paint2D (juce::Graphics& g)
+    void paintGrid (juce::Graphics& g)
     {
-        auto& m = *owner.model;
-        const float W = (float) getWidth(), H = (float) getHeight();
-        const float X0 = 74.0f, X1 = juce::jmax (X0 + 200.0f, W - 122.0f), YT = 114.0f, YB = juce::jmax (YT + 120.0f, H - 40.0f);
-        const float PW = X1 - X0, PH = YB - YT;
-        auto PX = [&] (float pan) { return X0 + 24.0f + (pan + 1.0f) * 0.5f * (PW - 48.0f); };          // pan -1..1
-        auto Y2 = [&] (float log2hz) { return YB - juce::jlimit (0.0f, 1.0f, (log2hz - log2Hz (25.0f)) / (log2Hz (16000.0f) - log2Hz (25.0f))) * PH; };
-
+        const auto geo = geo2();
+        const float X0 = geo.X0, X1 = geo.X1, YT = geo.YT, YB = geo.YB, PW = geo.PW, PH = geo.PH;
+        auto PX = [&] (float pan) { return geo.px (pan); };
+        auto Y2 = [&] (float log2hz) { return geo.y (log2hz); };
         // bands, named, every other one shaded
         const struct { const char* name; float a, b; } bands[] = { { "SUB", 25, 60 }, { "BASS", 60, 250 }, { "LOW MID", 250, 500 }, { "MID", 500, 2000 },
                                                                      { "HIGH MID", 2000, 4000 }, { "PRESENCE", 4000, 6000 }, { "AIR", 6000, 16000 } };
@@ -1189,6 +1401,15 @@ private:
         for (auto [v, t] : { std::pair<float, const char*> { -1.0f, "L100" }, { -0.5f, "L50" }, { 0.0f, "C" }, { 0.5f, "R50" }, { 1.0f, "R100" } })
             g.drawText (t, juce::Rectangle<float> (PX (v) - 30.0f, YB + 8.0f, 60.0f, 12.0f), juce::Justification::centred, false);
 
+    }
+
+    void paint2D (juce::Graphics& g)
+    {
+        auto& m = *owner.model;
+        const auto geo = geo2();
+        const float W = geo.W, X0 = geo.X0, X1 = geo.X1, YT = geo.YT, PW = geo.PW, PH = geo.PH;
+        auto PX = [&] (float pan) { return geo.px (pan); };
+        auto Y2 = [&] (float log2hz) { return geo.y (log2hz); };
         const bool playing = m.playing();
         std::vector<Track*> shown;
         for (auto& t : m.tracks) if (m.visible (*t)) shown.push_back (t.get());
@@ -1368,22 +1589,10 @@ private:
     }
 
     //==========================================================================
-    void paint3D (juce::Graphics& g)
+    void paintRoom (juce::Graphics& g)
     {
-        auto& m = *owner.model;
-        const float W = (float) getWidth(), H = (float) getHeight();
-        const float F = 1000.0f * juce::jmin (W / 1018.0f, H / 679.0f), cx = W * 0.5f - 12.0f, cy = H * 0.48f, XW = 1.3f;
-        const float cyw = std::cos (cam.yaw), syw = std::sin (cam.yaw), cp = std::cos (cam.pitch), sp = std::sin (cam.pitch);
-        struct Pt { juce::Point<float> p; float z, s; };
-        auto P = [&] (float x, float y, float z)
-        {
-            const float x1 = x * cyw - z * syw, z1 = x * syw + z * cyw;
-            const float y1 = y * cp + z1 * sp, z2 = z1 * cp - y * sp;
-            const float zc = juce::jmax (0.5f, z2 + cam.dist), s = F / zc;
-            return Pt { { cx + x1 * s, cy - y1 * s }, zc, s };
-        };
-        auto FY = [] (float log2hz) { return -0.72f + 1.44f * juce::jlimit (-0.1f, 1.1f, (log2hz - log2Hz (40.0f)) / (log2Hz (12000.0f) - log2Hz (40.0f))); };
-        const float Y0 = -0.72f, Y1 = 0.72f;
+        const auto P = proj3();
+        const float Y0 = RY0, Y1 = RY1;
         auto line = [&] (Pt a, Pt b) { g.drawLine (a.p.x, a.p.y, b.p.x, b.p.y, 1.0f); };
 
         Pt fl[4] = { P (-XW, Y0, -1), P (XW, Y0, -1), P (XW, Y0, 1), P (-XW, Y0, 1) };
@@ -1426,6 +1635,14 @@ private:
             label (P (XW + 0.08f, Y0, 0.85f), "Back", juce::Justification::centredLeft);
         }
 
+    }
+
+    void paint3D (juce::Graphics& g)
+    {
+        auto& m = *owner.model;
+        const auto P = proj3();
+        const float Y0 = RY0;
+
         const bool playing = m.playing();
         for (auto& tp : m.tracks)
         {
@@ -1466,6 +1683,7 @@ private:
     void drawItems (juce::Graphics& g, bool playing, bool twoD, juce::Rectangle<float> labelArea)
     {
         auto& m = *owner.model;
+        const float scale = juce::jlimit (1.0f, 4.0f, g.getInternalContext().getPhysicalPixelScaleFactor());
         std::sort (items.begin(), items.end(), [] (const Item& a, const Item& b) { return a.key > b.key; });
         const auto selected = owner.view.selectedTrack;
         auto* selTrack = m.trackOf (selected);
@@ -1485,7 +1703,7 @@ private:
             const bool hover = t.id == m.hover || t.group == m.hover;
             const bool sel = m.isSelected (t);
             // a solid orb once it has been heard; before that (or silent while playing) just a ring where it is
-            const bool live = t.analysed && (! playing || t.levelDb > -60.0f);
+            const bool live = t.analysed && (! playing || t.showDb > -60.0f);
             float size = it.size;
             if (twoD && it.wb.x - it.wa.x > 6.0f)
             {
@@ -1504,9 +1722,9 @@ private:
                 g.setColour (t.colour.withAlpha (0.18f));
                 g.strokePath (bar, juce::PathStrokeType (10.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
             }
-            if (playing && live)
+            if (playing && live && t.amp * it.haze > 0.04f)
             {
-                drawImageCentred (g, glow (t.colour), it.c, size * 3.1f, 0.95f * t.amp * it.haze);
+                drawGlow (g, t.colour, it.c, size * 2.8f, 0.95f * t.amp * it.haze, scale);
                 if (t.ring < 1.0f)
                 {
                     const float rs = size * (1.15f + 1.9f * t.ring);
@@ -1516,7 +1734,7 @@ private:
             }
             if (live)
             {
-                const int d = juce::jmax (4, juce::roundToInt (size));
+                const int d = orbBucket (size);
                 const auto img = orb (t.colour, d);
                 const float scale = size / (float) d;
                 const float side = (float) (d + 12) * scale;
@@ -1574,8 +1792,7 @@ private:
         {
             auto& t = *ip->t;
             const bool strong = rank (ip) <= 1;
-            const auto font = Theme::font (strong ? 11.5f : 11.0f, strong ? 600 : 500);
-            const float w = (float) juce::GlyphArrangement::getStringWidthInt (font, t.name) + 4.0f, h = 14.0f;
+            const float w = textWidth (t.name, strong), h = 14.0f;
             const float r = ip->size * 0.5f + 5.0f;
             const juce::Point<float> c = ip->c;
             const juce::Rectangle<float> tries[] = {
@@ -1585,13 +1802,20 @@ private:
                 { c.x - r * 0.7f - w, c.y - r * 0.7f - h, w, h }, { c.x - r * 0.7f - w, c.y + r * 0.7f, w, h } };
             juce::Rectangle<float> spot;
             bool crowded = true;
-            for (auto& b : tries)
+            // the spot it had last frame first (so names don't hop around as the orbs pump), then the others in turn
+            const int before = [&] { auto f = lastSpot.find (t.id); return f != lastSpot.end() ? f->second : -1; }();
+            int chosen = -1;
+            for (int k = -1; k < 8 && crowded; ++k)
             {
+                const int i = k < 0 ? before : k;
+                if (i < 0 || (k >= 0 && i == before)) continue;
+                const auto& b = tries[i];
                 if (! labelArea.contains (b)) continue;
                 bool free = true;
                 for (auto& q : placed) if (q.intersects (b.expanded (2.0f, 0.5f))) { free = false; break; }
-                if (free) { spot = b; crowded = false; break; }
+                if (free) { spot = b; crowded = false; chosen = i; }
             }
+            lastSpot[t.id] = chosen;
             if (crowded)
                 spot = tries[0].getX() + w < labelArea.getRight() ? tries[0] : tries[1];       // no free spot: still named, over the others
             placed.push_back (spot);
@@ -1600,14 +1824,7 @@ private:
             labels.push_back ({ spot, t.name, crowded ? colour.withMultipliedAlpha (0.7f) : colour, strong });
         }
         for (auto& l : labels)
-        {
-            const auto font = Theme::font (l.bold ? 11.5f : 11.0f, l.bold ? 600 : 500);
-            g.setFont (font);
-            g.setColour (juce::Colour (0xd00b0c0d));
-            g.drawText (l.text, l.box.translated (0.0f, 1.0f), juce::Justification::centredLeft, false);
-            g.setColour (l.colour);
-            g.drawText (l.text, l.box, juce::Justification::centredLeft, false);
-        }
+            drawLabel (g, l.box, l.text, l.colour, l.bold, scale);
     }
 };
 
@@ -1924,38 +2141,70 @@ void Content::paint (juce::Graphics& g)
     g.drawText (juce::String (shown) + " / " + juce::String ((int) model->tracks.size()), header.withTrimmedRight (44), juce::Justification::centredRight, false);
 }
 
+// a fingerprint of what the map would draw when stopped: when it hasn't changed, nothing is redrawn
+juce::uint64 Content::look() const
+{
+    juce::uint64 h = 1469598103934665603ull;
+    auto mix = [&h] (juce::uint64 v) { h = (h ^ v) * 1099511628211ull; };
+    auto q = [] (float v, float step) { return (juce::uint64) (juce::int64) std::lround (v / step); };
+    for (auto& tp : model->tracks)
+    {
+        auto& t = *tp;
+        mix (q (t.sx, 0.001f)); mix (q (t.sfc, 0.002f)); mix (q (t.sdepth, 0.001f)); mix (q (t.spreadX, 0.002f));
+        mix (q (Model::usualDb (t), 0.1f)); mix (t.colour.getARGB()); mix ((juce::uint64) t.muted | ((juce::uint64) t.analysed << 1));
+        mix ((juce::uint64) t.name.hashCode64()); mix ((juce::uint64) model->visible (t));
+    }
+    mix (model->clashes.size());
+    mix ((juce::uint64) view.selectedTrack.getRawID());
+    mix ((juce::uint64) model->hover.getRawID());
+    return h;
+}
+
 void Content::tick()
 {
-    // ~30 frames a second while something moves (playing, a meter, a ring, an orb on its way); a few when it's all still
+    // while playing (or while something moves): up to 60 frames a second, the meters and the measuring ~30 a second.
+    // Stopped and still: nothing is drawn at all until something changes
     if (! view.session.hasEdit()) return;
     const double now = juce::Time::getMillisecondCounterHiRes();
-    const bool busy = ! idle || model->playing();
-    if (now - lastFrame < (busy ? 30.0 : 120.0))
+    const bool playing = model->playing();
+    const bool busy = playing || ! idle;
+    if (now - lastFrame < (busy ? 12.5 : 100.0))      // (12.5 ms: every frame of a 60 Hz screen, every 2nd of 120/144 Hz...)
         return;
     const float dt = (float) juce::jlimit (0.001, 0.2, (now - lastFrame) / 1000.0);
     lastFrame = now;
     if (! isShowing()) return;
     if (! frozen)
     {
-        model->live (dt);
-        model->analyse (10);
+        if (now - lastMeters >= 31.0)
+        {
+            const float mdt = (float) juce::jlimit (0.001, 0.2, (now - lastMeters) / 1000.0);
+            lastMeters = now;
+            model->live (mdt);
+            model->analyse (10);
+        }
         if (now - lastFacts > 500.0)
         {
             lastFacts = now;
             model->refreshFacts();
             model->findClashes();
             info->repaint();
-            repaint (0, 0, 260, 40);
+            repaint (0, brandH, 260, 36);            // the "shown / total" count
         }
     }
+    model->animate (dt);
     model->place (dt, false);
     const bool camMoving = map->step (dt);
-    bool metersMoving = false;
-    for (auto& t : model->tracks) if (t->levelDb > -99.0f) { metersMoving = true; break; }
-    idle = ! camMoving && ! metersMoving && model->settled();
-    map->repaint();
-    tree->repaint();
-    if (busy) info->repaint();
+    const auto seen = look();
+    const bool changed = seen != lastLook || playing != wasPlaying;
+    lastLook = seen;
+    wasPlaying = playing;
+    bool metersMoving = false;                       // (after stop the meters still fall: keep their pace)
+    for (auto& t : model->tracks) if (t->levelDb > -99.0f || t->showDb > -99.0f) { metersMoving = true; break; }
+    idle = ! playing && ! camMoving && ! changed && ! metersMoving && model->settled();
+    if (playing || camMoving || changed)
+        map->repaint();
+    tree->tickMeters();
+    if (playing) info->repaint();
 }
 
 //==============================================================================
@@ -2222,6 +2471,7 @@ int runTest (te::Engine& engine, juce::PropertiesFile& props)
         {
             if (! t->heard) { t->heard = true; t->loud = t->levelDb > -60.0f ? t->levelDb : -14.0f; t->loudPre = t->loud - t->faderDb; }
             t->levelDb = t->levelDb > -60.0f ? t->levelDb : t->loud;
+            t->showDb = t->levelDb;
             t->amp = juce::jlimit (0.0f, 1.0f, (t->levelDb + 48.0f) / 48.0f);
             t->ring = t.get() == mk ? 0.25f : 1.0f;
         }
@@ -2366,21 +2616,19 @@ int runTest (te::Engine& engine, juce::PropertiesFile& props)
         auto fromMap = [&]
         {
             std::vector<Row> out;
-            for (auto& g : content->getModel().groups)
+            for (auto [g, t] : content->getModel().order)
             {
-                if (g->folder)
+                Row r;
+                if (t == nullptr)
                 {
-                    Row r;
                     r.folder = true; r.name = g->name; r.colour = g->colour.getARGB(); r.number = g->number;
-                    out.push_back (r);
                 }
-                for (auto* t : g->tracks)
+                else
                 {
-                    Row r;
                     r.name = t->name; r.colour = t->colour.getARGB(); r.number = t->number; r.muted = t->muted;
                     r.in = g->folder ? g->id : te::EditItemID();
-                    out.push_back (r);
                 }
+                out.push_back (r);
             }
             return out;
         };
@@ -2473,6 +2721,7 @@ int runTest (te::Engine& engine, juce::PropertiesFile& props)
                 t->heard = true;
                 t->loudPre = t->levelDb - t->faderDb;
                 t->loud = t->levelDb;
+                t->showDb = t->levelDb;
             }
         m.place (0.0f, true);
         int measured = 0;
@@ -2507,8 +2756,251 @@ int runTest (te::Engine& engine, juce::PropertiesFile& props)
         check (kick2 != nullptr && kick2->analysed && std::pow (2.0f, kick2->fc) < 150.0f,
                "a map opened again remembers what it heard (the Kick still sits low)");
         same ("and still lists the song exactly as the track list does");
+
+        // ---- 600 random edits with the map open, drawing frames in between (some before the map has caught up
+        //      with the edit): nothing breaks, nothing goes NaN, and in the end the map still matches the track list
+        {
+            juce::Random rnd (juce::SystemStats::getEnvironmentVariable ("OBSIDIAN_MIXMAP_SEED", "2026").getLargeIntValue());
+            juce::Image frame (juce::Image::ARGB, 1280, 760, true);
+            int made = 0;
+            auto anyTrack = [&] (bool folders) -> te::AudioTrack*
+            {
+                juce::Array<te::AudioTrack*> pick;
+                for (auto* t : s.tracks()) if (Session::isFolder (*t) == folders) pick.add (t);
+                return pick.isEmpty() ? nullptr : pick[rnd.nextInt (pick.size())];
+            };
+            auto drawFrame = [&]
+            {
+                auto& mm = content->getModel();
+                mm.forcePlaying = rnd.nextBool();
+                for (auto& t : mm.tracks)
+                {
+                    t->levelDb = rnd.nextFloat() < 0.2f ? -100.0f : -40.0f + 38.0f * rnd.nextFloat();
+                    if (rnd.nextFloat() < 0.1f) t->ring = 0.0f;
+                }
+                for (auto* hp : [&] { std::vector<HeadroomPlugin*> v; for (auto& t : mm.tracks) if (auto* h = dynamic_cast<HeadroomPlugin*> (t->headroom.get())) v.push_back (h); return v; }())
+                {
+                    juce::AudioBuffer<float> b (2, 700);
+                    for (int i = 0; i < 700; ++i) { b.setSample (0, i, 0.3f * (rnd.nextFloat() - 0.5f)); b.setSample (1, i, 0.3f * sine (300.0f, i)); }
+                    hp->probe.write (b, 0, 700);
+                }
+                mm.animate (0.016f);
+                mm.analyse (6);
+                if (rnd.nextInt (3) == 0) { mm.refreshFacts(); mm.findClashes(); }
+                mm.place (0.03f, false);
+                content->getMap().step (0.016f);
+                (void) content->look();
+                content->tree->tickMeters();
+                juce::Graphics g (frame);
+                content->paintEntireComponent (g, true);
+            };
+            for (int step = 0; step < 600; ++step)
+            {
+                switch (rnd.nextInt (18))
+                {
+                    case 16: content->releaseEdit(); content->editChanged(); break;     // the project let go of and opened again
+                    case 0:  s.addTrack (TrackKind::audio, rnd.nextInt (s.tracks().size() + 1), "Take " + juce::String (++made)); break;
+                    case 1:  s.addTrack (TrackKind::instrument, -1, "Synth " + juce::String (++made)); break;
+                    case 2:  if (s.tracks().size() > 4) if (auto* t = anyTrack (false)) s.deleteTrack (*t); break;
+                    case 3:  if (rnd.nextInt (3) == 0) if (auto* f = anyTrack (true)) s.deleteTrack (*f); break;
+                    case 4:  if (auto* t = anyTrack (rnd.nextInt (4) == 0)) s.renameTrack (*t, "Renamed " + juce::String (step)); break;
+                    case 5:  if (auto* t = anyTrack (rnd.nextInt (4) == 0)) t->setColour (rnd.nextBool() ? juce::Colour() : Theme::trackColours[(size_t) rnd.nextInt (10)]); break;
+                    case 6:  if (auto* t = anyTrack (false)) if (auto* f = anyTrack (true)) s.putInFolder (*t, *f); break;
+                    case 7:  if (auto* t = anyTrack (false)) if (s.folderOf (*t) != nullptr) s.takeOutOfFolder (*t); break;
+                    case 8:
+                    {
+                        juce::Array<te::AudioTrack*> in;
+                        for (int k = 0; k < 1 + rnd.nextInt (3); ++k)
+                            if (auto* t = anyTrack (false)) if (s.folderOf (*t) == nullptr) in.addIfNotAlreadyThere (t);
+                        if (! in.isEmpty()) s.newFolderWith (in);
+                        break;
+                    }
+                    case 9:  if (auto* t = anyTrack (rnd.nextBool())) s.moveTrack (*t, rnd.nextBool() ? nullptr : anyTrack (false), false); break;
+                    case 10: if (auto* f = anyTrack (true)) s.setFolded (*f, ! s.isFolded (*f)); break;
+                    case 11: if (auto* t = anyTrack (rnd.nextInt (4) == 0)) { if (rnd.nextBool()) t->setMute (! t->isMuted (false)); else t->setSolo (! t->isSolo (false)); } break;
+                    case 12: if (rnd.nextBool()) s.undo(); else s.redo(); break;
+                    case 13:
+                    {
+                        auto& mm = content->getModel();
+                        if (! mm.tracks.empty())
+                        {
+                            auto id = mm.tracks[(size_t) rnd.nextInt ((int) mm.tracks.size())]->id;
+                            auto& set = rnd.nextBool() ? state.hidden : state.solo;
+                            if (set.count (id)) set.erase (id); else set.insert (id);
+                        }
+                        for (auto& gr : mm.groups) if (gr->folder && rnd.nextBool()) { if (state.open.count (gr->id)) state.open.erase (gr->id); else state.open.insert (gr->id); }
+                        if (rnd.nextInt (4) == 0) content->setView (rnd.nextBool(), rnd.nextBool());
+                        content->layoutTree();
+                        break;
+                    }
+                    case 14: view.selectTrack (anyTrack (rnd.nextInt (4) == 0)); break;
+                    case 15: if (auto* t = anyTrack (false)) { s.setVolumeDb (t, -30.0f + 36.0f * rnd.nextFloat()); if (auto* vp = t->getVolumePlugin()) vp->setPan (rnd.nextFloat() * 2.0f - 1.0f); } break;
+                    default: content->getModel().hover = content->getModel().tracks.empty() ? te::EditItemID() : content->getModel().tracks[(size_t) rnd.nextInt ((int) content->getModel().tracks.size())]->id; break;
+                }
+                if (step % 37 == 0) { state.solo.clear(); state.hidden.clear(); }
+                drawFrame();                                  // (before the map has heard about the edit)
+                if (rnd.nextBool()) { settle(); drawFrame(); }
+            }
+            settle();
+            for (int i = 0; i < 3; ++i) drawFrame();
+            bool sane = true;
+            for (auto& t : content->getModel().tracks)
+                sane = sane && std::isfinite (t->x) && std::isfinite (t->sx) && std::isfinite (t->fc) && std::isfinite (t->sfc)
+                            && std::isfinite (t->depth) && std::isfinite (t->showDb) && std::isfinite (t->amp);
+            check (sane, "600 random edits with the map open and drawing: still standing, nothing NaN (" + juce::String (s.tracks().size()) + " tracks now)");
+            content->getModel().forcePlaying = false;
+            same ("after all that, the map still matches the track list row for row");
+        }
         content->releaseEdit();
     }
+    // ---- light: a big song (48 tracks in 6 folders) played for a while. What one frame costs, and that the
+    //      measuring stays sane while an "audio thread" keeps writing to the probes as fast as it can
+    {
+        Session s (engine, props);
+        s.newProject();
+        const char* folderNames[] = { "Drums", "Bass", "Guitars", "Keys", "Vocals", "Strings" };
+        std::vector<te::AudioTrack*> all;
+        for (int f = 0; f < 6; ++f)
+        {
+            juce::Array<te::AudioTrack*> in;
+            for (int i = 0; i < 8; ++i)
+                if (auto* t = s.addTrack (TrackKind::audio, -1, juce::String (folderNames[f]) + " " + juce::String (i + 1)))
+                {
+                    if (auto* vp = t->getVolumePlugin()) vp->setPan (-1.0f + 2.0f * (float) i / 7.0f);
+                    if (i % 3 == 0) t->setColour (Theme::trackColours[(size_t) ((f + i) % 10)]);
+                    in.add (t);
+                    all.push_back (t);
+                }
+            if (auto* folder = s.newFolderWith (in)) s.renameTrack (*folder, folderNames[f]);
+        }
+        check (all.size() == 48, "a big song: 48 tracks in 6 folders");
+
+        ViewState view (s);
+        State state;
+        MixProbe::Listen listen;
+        Content content (view, state);
+        content.setSize (1280, 760);
+        content.frozen = true;
+        auto& m = content.getModel();
+        m.forcePlaying = true;
+        for (auto& g : m.groups) if (g->folder) state.open.insert (g->id);
+        content.layoutTree();
+
+        // what the audio thread would write: a tone per track, 1600 samples (a 30 ms frame at 48 kHz) at a time
+        std::vector<HeadroomPlugin*> probes;
+        for (auto& t : m.tracks) if (auto* hp = dynamic_cast<HeadroomPlugin*> (t->headroom.get())) probes.push_back (hp);
+        check (probes.size() == 48, "each track has its probe (" + juce::String ((int) probes.size()) + ")");
+        juce::AudioBuffer<float> block (2, 1600);
+        auto feed = [&] (int frame)
+        {
+            for (size_t k = 0; k < probes.size(); ++k)
+            {
+                const float hz = 40.0f * std::pow (2.0f, (float) (k % 9)), lv = 0.05f + 0.4f * (float) ((k * 7) % 10) / 10.0f;
+                for (int i = 0; i < block.getNumSamples(); ++i)
+                {
+                    const float v = lv * sine (hz, frame * 1600 + i);
+                    block.setSample (0, i, v);
+                    block.setSample (1, i, v * (k % 2 == 0 ? 1.0f : 0.7f));
+                }
+                probes[k]->probe.write (block, 0, block.getNumSamples());
+            }
+            for (size_t k = 0; k < m.tracks.size(); ++k)                 // the meters, pumping
+            {
+                auto& t = *m.tracks[k];
+                const float beat = std::fmod ((float) frame * 0.03f * 2.333f + (float) k * 0.13f, 1.0f);
+                t.levelDb = -30.0f + 24.0f * std::exp (-6.0f * beat) + (float) (k % 5);
+                if (beat < 0.035f) t.ring = 0.0f;
+            }
+        };
+
+        juce::Image img (juce::Image::ARGB, 1280, 760, true);
+        double model = 0.0, paint2D = 0.0, paint3D = 0.0, list = 0.0;
+        const int frames = 90;
+        auto now = [] { return juce::Time::getMillisecondCounterHiRes(); };
+        for (int f = 0; f < frames * 2; ++f)
+        {
+            feed (f);
+            const bool threeD = f >= frames;
+            if (f == frames) content.setView (true, false);
+            auto t0 = now();
+            m.animate (0.016f);
+            m.analyse (10);
+            if (f % 16 == 0) { m.refreshFacts(); m.findClashes(); }
+            m.place (0.03f, f == 0);
+            content.getMap().step (0.03f);
+            auto t1 = now();
+            {
+                juce::Graphics g (img);
+                g.setOrigin (content.getMap().getPosition());
+                content.getMap().paintEntireComponent (g, true);
+            }
+            auto t2 = now();
+            {
+                juce::Graphics g (img);
+                content.tree->paintEntireComponent (g, true);
+            }
+            auto t3 = now();
+            if ((f > 4 && f < frames) || f > frames + 4)               // (the first frames warm the caches)
+            {
+                model += t1 - t0;
+                (threeD ? paint3D : paint2D) += t2 - t1;
+                list += t3 - t2;
+            }
+        }
+        const double n = (double) (frames - 5);
+        say ("  one frame, 48 tracks: model " + juce::String (model / (2 * n), 2) + " ms, map 2D " + juce::String (paint2D / n, 2)
+             + " ms, map 3D " + juce::String (paint3D / n, 2) + " ms, list " + juce::String (list / (2 * n), 2) + " ms");
+        report << "LIGHT " << juce::String (model / (2 * n), 2) << " " << juce::String (paint2D / n, 2) << " "
+               << juce::String (paint3D / n, 2) << " " << juce::String (list / (2 * n), 2) << "\n";
+        int measured = 0;
+        for (auto& t : m.tracks) measured += t->analysed ? 1 : 0;
+        check (measured == 48, "every track measured while playing (" + juce::String (measured) + " of 48)");
+        check (model / (2 * n) < 4.0, "the measuring costs little per frame");
+        check (paint2D / n < 30.0 && paint3D / n < 30.0, "a frame of the map draws in well under a frame's time");
+
+        // an "audio thread" writing as fast as it can while the map reads and draws: nothing breaks, nothing goes NaN
+        std::atomic<bool> stop { false };
+        std::thread writer ([&]
+        {
+            juce::AudioBuffer<float> b (2, 512);
+            juce::Random r (3);
+            while (! stop.load())
+            {
+                for (int i = 0; i < 512; ++i) { b.setSample (0, i, r.nextFloat() - 0.5f); b.setSample (1, i, r.nextFloat() - 0.5f); }
+                for (auto* p : probes) p->probe.write (b, 0, 512);
+            }
+        });
+        const double until = now() + 1500.0;
+        int rounds = 0;
+        while (now() < until)
+        {
+            m.analyse (48);
+            m.place (0.03f, false);
+            juce::Graphics g (img);
+            content.getMap().paintEntireComponent (g, true);
+            ++rounds;
+        }
+        stop = true;
+        writer.join();
+        bool sane = true;
+        for (auto& t : m.tracks)
+            sane = sane && std::isfinite (t->x) && std::isfinite (t->fc) && std::isfinite (t->depth) && std::isfinite (t->width) && std::isfinite (t->balance);
+        check (sane && rounds > 5, "probes written flat out by another thread while the map reads: all sane (" + juce::String (rounds) + " frames)");
+
+        // a measurement that isn't real numbers is let go of
+        {
+            auto& t = *m.tracks.front();
+            const float fcBefore = t.fc;
+            Frame bad;
+            for (auto& v : bad.band) v = std::numeric_limits<float>::quiet_NaN();
+            bad.energyDb = std::numeric_limits<float>::infinity();
+            m.take (t, bad);
+            m.place (0.03f, false);
+            check (std::isfinite (t.fc) && std::isfinite (t.slow[0]) && std::abs (t.fc - fcBefore) < 1.0f, "a measurement of NaN or infinite numbers is ignored");
+        }
+        content.releaseEdit();
+    }
+
     props.setValue ("lastProject", keepLast);
     tmp.deleteRecursively();
 
