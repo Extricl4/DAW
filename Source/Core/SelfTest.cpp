@@ -6,6 +6,7 @@
 #include "PluginGuard.h"
 #include "Headroom.h"
 #include "../UI/Browser.h"
+#include "../UI/Waveform.h"
 #include "../Stock/StockPlugins.h"
 #include "HitFinder.h"
 #include "WavePeaks.h"
@@ -456,6 +457,73 @@ int runSelfTest (te::Engine& engine, juce::PropertiesFile& props)
         check (WavePeaks::save (p, "file|1|2", pf) && WavePeaks::load (back, "file|1|2", pf) && back.fine == p.fine
                && back.coarse == p.coarse && back.length == p.length && back.sampleRate == p.sampleRate, "waveform: saved and read back the same");
         check (! WavePeaks::load (back, "file|1|3", pf), "waveform: a file that changed isn't drawn from its old save");
+
+        // drawn in pieces (a playhead strip, a selection redrawn) it looks exactly like drawn whole, at every zoom and
+        // on a scaled screen (no seams where the pieces meet)
+        {
+            auto noisy = tmp.getChildFile ("noisy.wav");
+            {
+                juce::Random rnd (3);
+                juce::AudioBuffer<float> nb (1, 48000 * 4);
+                for (int i = 0; i < nb.getNumSamples(); ++i)
+                    nb.setSample (0, i, (rnd.nextFloat() * 2.0f - 1.0f) * 0.6f * (0.2f + 0.8f * (float) std::abs (std::sin (i / 9000.0))));
+                noisy.deleteFile();
+                std::unique_ptr<juce::OutputStream> out (noisy.createOutputStream());
+                if (auto w = std::unique_ptr<juce::AudioFormatWriter> (juce::WavAudioFormat().createWriterFor (out.get(), 48000.0, 1, 16, {}, 0)))
+                {
+                    out.release();
+                    w->writeFromAudioSampleBuffer (nb, 0, nb.getNumSamples());
+                }
+            }
+            WavePeaks wp (tmp.getChildFile ("peakcache"));
+            bool same = false;
+            juce::String where;
+            for (int i = 0; i < 500 && ! same; ++i)
+            {
+                same = wp.peaksFor (noisy) != nullptr;
+                if (! same) juce::Thread::sleep (10);
+            }
+            if (! same) where << " the waveform wasn't worked out";
+            for (float scale : { 1.0f, 1.25f, 1.5f })
+                for (double secs : { 4.0, 1.0, 0.08 })              // the stored levels (coarse, fine) and straight from the file
+                {
+                    const int w = 600, h = 80;
+                    Waveform::Style st;
+                    st.split = false;
+                    auto paint = [&] (std::initializer_list<std::pair<int, int>> pieces)
+                    {
+                        juce::Image img (juce::Image::ARGB, (int) std::ceil (w * scale), (int) std::ceil (h * scale), true, juce::SoftwareImageType());
+                        juce::Graphics g (img);
+                        g.addTransform (juce::AffineTransform::scale (scale));
+                        for (auto [x0, x1] : pieces)
+                        {
+                            juce::Graphics::ScopedSaveState s (g);
+                            g.reduceClipRegion (x0, 0, x1 - x0, h);
+                            Waveform::draw (g, { 0, 0, w, h }, wp, noisy, 0.0, secs, 1.0f, st);
+                        }
+                        return img;
+                    };
+                    auto whole = paint ({ { 0, w } }), pieces = paint ({ { 0, 173 }, { 173, 401 }, { 401, 600 } });
+                    // (the screen pixel a piece's edge cuts through is drawn by both pieces here, so it's left out
+                    // on scaled screens; and edges are smoothed, so a level or two either way is the same picture)
+                    auto cut = [scale] (int x) { return std::abs (x * scale - std::round (x * scale)) > 0.001f; };
+                    int differ = 0;
+                    for (int y = 0; y < whole.getHeight(); ++y)
+                        for (int x = 0; x < whole.getWidth(); ++x)
+                        {
+                            bool edge = false;
+                            for (int b : { 173, 401 })
+                                if (cut (b) && x == (int) std::floor (b * scale)) edge = true;
+                            const auto p = whole.getPixelAt (x, y), q = pieces.getPixelAt (x, y);
+                            const int d = std::max ({ std::abs (p.getRed() - q.getRed()), std::abs (p.getGreen() - q.getGreen()),
+                                                        std::abs (p.getBlue() - q.getBlue()), std::abs (p.getAlpha() - q.getAlpha()) });
+                            if (! edge && d > 4 && ++differ <= 3)
+                                where << " [" << x << "," << y << "]";
+                        }
+                    if (differ > 0) { same = false; where << " " << juce::String (scale) << "x/" << juce::String (secs) << "s: " << differ; }
+                }
+            check (same, "waveform: drawn in pieces it looks exactly like drawn whole" + (where.isEmpty() ? juce::String() : " (pixels off:" + where + ")"));
+        }
     }
 
     // ---- the browser's groups, for plugins people really have

@@ -93,9 +93,16 @@ bool draw (juce::Graphics& g, juce::Rectangle<int> area, WavePeaks& wp, const ju
     // sound (its average level) solid on top.
     const float scale = juce::jlimit (1.0f, 4.0f, g.getInternalContext().getPhysicalPixelScaleFactor());
     const double colW = 1.0 / scale;                                // a column's width in (logical) pixels
-    const int n = juce::jmax (1, (int) std::ceil (vis.getWidth() * scale));
+    // The columns sit on one grid for the whole area (from its left edge), and a few beyond what's being drawn are
+    // worked out too: a part redrawn in pieces (a playhead strip, a selection) looks exactly like one drawn whole,
+    // with no seams where the pieces meet.
+    const int radius = juce::jmax (1, (int) std::round (scale));            // (the smoothing below reaches this far)
+    const int allCols = juce::jmax (1, (int) std::ceil (area.getWidth() * scale));
+    const int c0 = juce::jmax (0, (int) std::floor ((vis.getX() - area.getX()) * scale) - radius - 2);
+    const int c1 = juce::jmin (allCols, (int) std::ceil ((vis.getRight() - area.getX()) * scale) + radius + 2);
+    const int n = juce::jmax (1, c1 - c0);
     const double spc = spp * colW;                                  // file samples in one column
-    auto colX = [&] (int i) { return vis.getX() + i * colW; };
+    auto colX = [&] (int i) { return area.getX() + (c0 + i) * colW; };
     std::vector<Column> cols ((size_t) (n * fileCh));
     if (spc >= Peaks::fineBin)
     {
@@ -128,8 +135,8 @@ bool draw (juce::Graphics& g, juce::Rectangle<int> area, WavePeaks& wp, const ju
     else
     {
         // closer than the stored levels go: straight from the file
-        const auto r0 = std::max ((juce::int64) 0, (juce::int64) std::floor (sampleAt (vis.getX())));
-        const auto r1 = std::min (total, (juce::int64) std::ceil (sampleAt (vis.getRight())) + 1);
+        const auto r0 = std::max ((juce::int64) 0, (juce::int64) std::floor (sampleAt (colX (0))));
+        const auto r1 = std::min (total, (juce::int64) std::ceil (sampleAt (colX (n))) + 1);
         juce::AudioBuffer<float> buf;
         if (r1 <= r0 || ! wp.readSamples (file, r0, (int) (r1 - r0), buf))
             return true;
@@ -152,7 +159,6 @@ bool draw (juce::Graphics& g, juce::Rectangle<int> area, WavePeaks& wp, const ju
     {
         // the outline drawn from overlapping windows: each column also sees its neighbours (about a pixel each side),
         // so the edge is smooth instead of jumping up and down from one column to the next; the body is averaged
-        const int radius = juce::jmax (1, (int) std::round (scale));
         std::vector<Column> smooth (cols.size());
         for (int i = 0; i < n; ++i)
             for (int c = 0; c < fileCh; ++c)
@@ -240,13 +246,12 @@ bool draw (juce::Graphics& g, juce::Rectangle<int> area, WavePeaks& wp, const ju
             }
         }
         closeRun();
-        // the peaks solid, the body of the sound (its average level) lighter on top, and a crisp edge
-        g.setColour (st.wave.withMultipliedAlpha (0.82f));
+        // the peaks solid (smoothed edges: crisp without an outline), the body of the sound (its average level)
+        // lighter on top
+        g.setColour (st.wave.withMultipliedAlpha (0.9f));
         g.fillPath (peaksPath);
         g.setColour (st.wave.brighter (0.35f));
         g.fillPath (bodyPath);
-        g.setColour (st.wave);
-        g.strokePath (peaksPath, juce::PathStrokeType (1.0f / scale));
         if (! clips.isEmpty())
         {
             g.setColour (juce::Colour (0xffe5484d));

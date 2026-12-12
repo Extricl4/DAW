@@ -74,6 +74,7 @@ private:
     std::array<juce::String, 128> drumNames;
     bool hasDrumNames = false, drumMode = false, pluginNames = false;   // hasDrumNames: the names column shows (drum mode)
     te::EditItemID drumsFor;                       // the instrument the names were read from (by ID: a pointer could be reused)
+    juce::String drumsTrackName;                   // and the track's name then
     bool drumCheckQueued = false;
     int namesW = 0;                                // the names column
     juce::Rectangle<int> titleArea;                // the track's name in the toolbar

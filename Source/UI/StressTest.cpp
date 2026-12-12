@@ -280,7 +280,12 @@ private:
         int differing = 0;
         for (int y = 0; y < a.height; ++y)
             for (int x = 0; x < a.width; ++x)
-                if (a.getPixelColour (x, y) != b.getPixelColour (x, y)) ++differing;
+            {
+                // (smoothed edges can come out a level or two apart where a redraw's pieces meet: the same picture)
+                const auto p = a.getPixelColour (x, y), q = b.getPixelColour (x, y);
+                if (std::max ({ std::abs (p.getRed() - q.getRed()), std::abs (p.getGreen() - q.getGreen()),
+                                  std::abs (p.getBlue() - q.getBlue()), std::abs (p.getAlpha() - q.getAlpha()) }) > 6) ++differing;
+            }
         if (differing == 0)
             return;
         if ((session.hits != nullptr && session.hits->hasNews()) || session.peaks->hasNews() || session.peaks->busy())

@@ -161,8 +161,10 @@ void PianoRoll::updateDrums (bool force)
     if (track != nullptr) inst = view.session.instrumentOf (*track);
     drumCheckQueued = false;
     const auto id = inst != nullptr ? inst->itemID : te::EditItemID();
-    if (! force && id == drumsFor) return;
+    const auto trackName = track != nullptr ? track->getName() : juce::String();
+    if (! force && id == drumsFor && trackName == drumsTrackName) return;
     drumsFor = id;
+    drumsTrackName = trackName;                                        // (renamed to "Drums": it's looked at again)
     for (auto& n : drumNames) n = {};
     pluginNames = false;
 
@@ -607,7 +609,8 @@ void PianoRoll::paint (juce::Graphics& g)
 {
     if (clip != nullptr && ! drumCheckQueued)
         if (auto* t = dynamic_cast<te::AudioTrack*> (clip->getTrack()))
-            if (auto* inst = view.session.instrumentOf (*t); (inst != nullptr ? inst->itemID : te::EditItemID()) != drumsFor)
+            if (auto* inst = view.session.instrumentOf (*t); (inst != nullptr ? inst->itemID : te::EditItemID()) != drumsFor
+                                                                              || t->getName() != drumsTrackName)
             {
                 drumCheckQueued = true;            // once: not a new message for every repaint until it's done
                 juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<PianoRoll> (this)] { if (safe != nullptr) safe->updateDrums(); });
@@ -1173,7 +1176,7 @@ bool PianoRoll::hasCopiedNotes()               { return ! noteClipboard.empty();
 
 bool PianoRoll::copyNotes (bool cut)
 {
-    if (clip == nullptr) return false;
+    if (clip == nullptr || clip->getTrack() == nullptr) return false;     // (a part just deleted: nothing to copy from)
     auto list = selectedNotes();
     if (list.isEmpty()) return true;                  // (nothing selected: nothing happens, not even a copy of parts)
     double first = 1e18;
@@ -1218,7 +1221,7 @@ namespace
 
 bool PianoRoll::pasteNotes()
 {
-    if (clip == nullptr || noteClipboard.empty()) return false;
+    if (clip == nullptr || clip->getTrack() == nullptr || noteClipboard.empty()) return false;
     double at;
     int shift = 0;
     const auto mouse = getMouseXYRelative();
@@ -1248,7 +1251,7 @@ bool PianoRoll::pasteNotes()
 
 bool PianoRoll::duplicateNotes()
 {
-    if (clip == nullptr) return false;
+    if (clip == nullptr || clip->getTrack() == nullptr) return false;
     auto list = selectedNotes();
     if (list.isEmpty()) return true;
     double first = 1e18, last = 0;
