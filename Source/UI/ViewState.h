@@ -62,7 +62,8 @@ struct ViewState : public juce::ChangeBroadcaster
 
     // Scrolling moves everything by whole pixels, so clips keep their exact width (and their cached pictures).
     double scrollPx() const             { return std::round (scrollBeats * pxPerBeat); }
-    double beatToX (double beat) const  { return beat * pxPerBeat - scrollPx(); }
+    // (a place that isn't a number, from a damaged project, lands far off to the left instead of breaking the drawing)
+    double beatToX (double beat) const  { const double x = beat * pxPerBeat - scrollPx(); return std::isfinite (x) ? x : -1.0e9; }
     double xToBeat (double x) const     { return (x + scrollPx()) / pxPerBeat; }
 
     double barLength (double beat) const

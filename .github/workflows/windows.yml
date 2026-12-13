@@ -143,6 +143,20 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "stress test failed (exit code $($p.ExitCode))" }
           "stress test passed"
 
+      - name: Damaged projects (random edits, opening many damaged copies of the project)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $exe = "build\ObsidianDAW_artefacts\Release\Obsidian DAW.exe"
+          $p = Start-Process -FilePath $exe -ArgumentList "--stress=600","--mouse","--damage","--seed=2" -PassThru
+          $ok = $p.WaitForExit(900000)
+          if (-not $ok) { Stop-Process -Id $p.Id -Force }
+          $crash = "$env:APPDATA\Obsidian DAW\CrashLog.txt"
+          if (Test-Path $crash) { Get-Content $crash }
+          if (-not $ok) { throw "damaged-project test timed out" }
+          if ($p.ExitCode -ne 0) { throw "damaged-project test failed (exit code $($p.ExitCode))" }
+          "damaged-project test passed"
+
       - name: Package
         shell: pwsh
         run: |

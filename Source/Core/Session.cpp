@@ -182,6 +182,93 @@ static bool looksLikeProject (const juce::File& f, juce::String& why)
     return true;
 }
 
+// A damaged or hand-edited file, put right before the engine builds a project from it. What's fixed is what would
+// make the engine hang or misbehave: an automation point years away (it works through every moment up to it),
+// tempos and time signatures that can't be (the app itself only makes 20-300 BPM and n/d with n 1-32, d a power
+// of two up to 32), and parts at impossible times. Nothing in a file the app wrote itself is touched.
+static void repairFileState (juce::ValueTree edit)
+{
+    const double maxT = te::Edit::maximumLength;
+    auto num = [] (const juce::ValueTree& v, const juce::Identifier& id) { return (double) v[id]; };
+    auto real = [] (double x) { return std::isfinite (x); };
+
+    // tempo, time signature and key changes: at real places (one at the start), one per place, values in range
+    auto marksOf = [&] (juce::ValueTree parent, const juce::Identifier& type)
+    {
+        juce::Array<juce::ValueTree> marks;
+        for (auto c : parent) if (c.hasType (type)) marks.add (c);
+        auto beat = [&] (const juce::ValueTree& m) { return num (m, te::IDs::startBeat); };
+        for (int i = marks.size(); --i >= 0;)
+            if (marks.size() > 1 && (! real (beat (marks[i])) || beat (marks[i]) < 0.0))
+                { parent.removeChild (marks[i], nullptr); marks.remove (i); }
+        std::sort (marks.begin(), marks.end(), [&] (const juce::ValueTree& x, const juce::ValueTree& y) { return beat (x) < beat (y); });
+        for (int i = marks.size(); --i > 0;)
+            if (beat (marks[i]) <= beat (marks[i - 1])) { parent.removeChild (marks[i], nullptr); marks.remove (i); }
+        if (! marks.isEmpty() && beat (marks[0]) != 0.0) marks.getReference (0).setProperty (te::IDs::startBeat, 0.0, nullptr);
+        return marks;
+    };
+    auto fixNumber = [&] (juce::ValueTree m, const juce::Identifier& id, double lo, double hi, double fallback)
+    {
+        const double x = num (m, id);
+        if (m.hasProperty (id) && (! real (x) || x < lo || x > hi)) m.setProperty (id, real (x) ? juce::jlimit (lo, hi, x) : fallback, nullptr);
+    };
+    auto tempos = edit.getChildWithName (te::IDs::TEMPOSEQUENCE);
+    for (auto m : marksOf (tempos, te::IDs::TEMPO))
+    {
+        fixNumber (m, te::IDs::bpm, te::TempoSetting::minBPM, te::TempoSetting::maxBPM, 120.0);
+        fixNumber (m, te::IDs::curve, -1.0, 1.0, 0.0);
+    }
+    for (auto m : marksOf (tempos, te::IDs::TIMESIG))
+    {
+        const int n = (int) m[te::IDs::numerator], d = (int) m[te::IDs::denominator];
+        if (m.hasProperty (te::IDs::numerator) && (n < 1 || n > 32)) m.setProperty (te::IDs::numerator, 4, nullptr);
+        if (m.hasProperty (te::IDs::denominator) && d != 1 && d != 2 && d != 4 && d != 8 && d != 16 && d != 32) m.setProperty (te::IDs::denominator, 4, nullptr);
+    }
+    for (auto m : marksOf (edit.getChildWithName (te::IDs::PITCHSEQUENCE), te::IDs::PITCH))
+        if (const double p = num (m, te::IDs::pitch); m.hasProperty (te::IDs::pitch) && (! real (p) || p < 0.0 || p > 127.0))
+            m.setProperty (te::IDs::pitch, 60, nullptr);     // a key that can't be: C
+
+    // automation points and parts at times that can't be
+    std::function<void (juce::ValueTree)> walk = [&] (juce::ValueTree v)
+    {
+        for (int i = v.getNumChildren(); --i >= 0;)
+        {
+            auto c = v.getChild (i);
+            if (c.hasType (te::IDs::POINT))
+            {
+                const double t = num (c, te::IDs::t);
+                if (! real (t) || t < 0.0 || t > maxT || ! real (num (c, te::IDs::v)))
+                    v.removeChild (i, nullptr);
+                continue;
+            }
+            if (te::Clip::isClipState (c))
+            {
+                const double start = num (c, te::IDs::start), length = num (c, te::IDs::length), offset = num (c, te::IDs::offset);
+                if (! real (start) || ! real (length) || ! real (offset) || start < 0.0 || length < 0.0 || start + length > maxT)
+                {
+                    v.removeChild (i, nullptr);
+                    continue;
+                }
+            }
+            walk (c);
+        }
+    };
+    walk (edit);
+}
+
+std::unique_ptr<te::Edit> Session::loadProject (const juce::File& f)
+{
+    auto state = te::loadEditFromFile (engine, f, te::ProjectItemID {});
+    if (! state.isValid())
+        return {};
+    repairFileState (state);
+    auto id = te::ProjectItemID::fromProperty (state, te::IDs::projectID);
+    if (! id.isValid())
+        id = te::ProjectItemID::createNewID (0);
+    return te::Edit::createEdit (te::Edit::Options { engine, state, id, te::Edit::forEditing, nullptr,
+                                                     te::Edit::getDefaultNumUndoLevels(), [f] { return f; }, {} });
+}
+
 bool Session::open (const juce::File& f)
 {
     lastError = {};
@@ -194,7 +281,7 @@ bool Session::open (const juce::File& f)
     if (! looksLikeProject (f, lastError))
         return false;
 
-    auto e = te::loadEditFromFile (engine, f);
+    auto e = loadProject (f);
     if (e == nullptr)
     {
         lastError = "It is damaged and couldn't be read.";
@@ -865,57 +952,61 @@ bool Session::isStereo (te::AudioTrack& t) const
 
 void Session::applyMonoPlugin (te::AudioTrack& t)
 {
-    // a mono audio or instrument track sums its sound to mono, just before its volume and pan
-    MonoPlugin* mono = nullptr;
-    for (auto* p : t.pluginList.getPlugins())
-        if (auto* m = dynamic_cast<MonoPlugin*> (p)) mono = m;
-    const bool want = ! isStereo (t) && kindOf (t) != TrackKind::fx && kindOf (t) != TrackKind::folder;
-    if (want && mono == nullptr)
-    {
-        // after the track's plugins, just before its volume and pan (and the faders' headroom stage): a mono
-        // track is mono all the way, like in Cubase, and its pan places that one channel
-        if (auto p = editPtr->getPluginCache().createNewPlugin (MonoPlugin::xmlTypeName, {}))
-        {
-            int at = t.pluginList.indexOf (t.getVolumePlugin());
-            for (auto* x : t.pluginList.getPlugins())
-                if (dynamic_cast<HeadroomPlugin*> (x) != nullptr) at = t.pluginList.indexOf (x);
-            t.pluginList.insertPlugin (p, at < 0 ? t.pluginList.size() : at, nullptr);
-        }
-    }
-    else if (! want && mono != nullptr)
-        mono->deleteFromParent();
+    // The track's hidden stages (none keeps settings of its own):
+    //  - mono: a mono audio or instrument track is summed to mono after its plugins, just before its volume and pan
+    //    (mono all the way, like in Cubase, and its pan places that one channel)
+    //  - centre "in": before an audio track's plugins (a single input of a stereo pair reaches them on both sides)
+    //  - centre "out": after a stereo track's plugins (a plugin set to mono, playing on the left only)
+    // Exactly one of each that's wanted, where it belongs, and none of the rest. A damaged file can hold two, or one
+    // in the wrong place: those go and a new one is made.
+    const auto kind = kindOf (t);
+    const bool stereo = isStereo (t);
+    const bool wantMono = ! stereo && kind != TrackKind::fx && kind != TrackKind::folder;
+    const bool wantIn = kind == TrackKind::audio;
+    const bool wantOut = (kind == TrackKind::audio || kind == TrackKind::instrument) && stereo;
 
-    // keeping one-sided sound in the middle: before an audio track's plugins (a single input of a stereo pair
-    // reaches them on both sides) and after a stereo track's plugins (a plugin set to mono, playing on the left only)
+    auto& list = t.pluginList;
+    int lastUser = -1;
+    for (auto* u : userPlugins (t)) lastUser = juce::jmax (lastUser, list.indexOf (u));
+    MonoPlugin* mono = nullptr;
     CentrePlugin* in = nullptr;
     CentrePlugin* out = nullptr;
-    for (auto* p : t.pluginList.getPlugins())
-        if (auto* c = dynamic_cast<CentrePlugin*> (p)) (c->isInput() ? in : out) = c;
-    const auto kind = kindOf (t);
-    const bool wantIn = kind == TrackKind::audio;
-    const bool wantOut = (kind == TrackKind::audio || kind == TrackKind::instrument) && isStereo (t);
-    auto make = [this] (const char* role)
+    te::Plugin::Array extra;
+    for (int i = 0; i < list.size(); ++i)
+    {
+        auto* p = list[i];
+        auto keep = [&extra, p] (auto*& slot, auto* it, bool ok) { if (ok && slot == nullptr) slot = it; else extra.add (p); };
+        if (auto* m = dynamic_cast<MonoPlugin*> (p))
+            keep (mono, m, wantMono && i > lastUser);
+        else if (auto* c = dynamic_cast<CentrePlugin*> (p))
+            c->isInput() ? keep (in, c, wantIn && i == 0) : keep (out, c, wantOut && i > lastUser);
+    }
+    for (auto& p : extra)
+        p->deleteFromParent();
+
+    auto beforeHeadroom = [&list, &t]
+    {
+        int at = list.indexOf (t.getVolumePlugin());
+        for (auto* x : list.getPlugins())
+            if (dynamic_cast<HeadroomPlugin*> (x) != nullptr) at = list.indexOf (x);
+        return at < 0 ? list.size() : at;
+    };
+    auto centre = [this] (const char* role)
     {
         juce::ValueTree v (te::IDs::PLUGIN);
         v.setProperty (te::IDs::type, CentrePlugin::xmlTypeName, nullptr);
         v.setProperty ("role", role, nullptr);
         return editPtr->getPluginCache().createNewPlugin (v);
     };
+    if (wantMono && mono == nullptr)
+        if (auto p = editPtr->getPluginCache().createNewPlugin (MonoPlugin::xmlTypeName, {}))
+            list.insertPlugin (p, beforeHeadroom(), nullptr);
     if (wantIn && in == nullptr)
-        if (auto p = make ("in"))
-            t.pluginList.insertPlugin (p, 0, nullptr);
-    if (! wantIn && in != nullptr)
-        in->deleteFromParent();
+        if (auto p = centre ("in"))
+            list.insertPlugin (p, 0, nullptr);
     if (wantOut && out == nullptr)
-        if (auto p = make ("out"))
-        {
-            int at = t.pluginList.indexOf (t.getVolumePlugin());
-            for (auto* x : t.pluginList.getPlugins())
-                if (dynamic_cast<HeadroomPlugin*> (x) != nullptr) at = t.pluginList.indexOf (x);
-            t.pluginList.insertPlugin (p, at < 0 ? t.pluginList.size() : at, nullptr);
-        }
-    if (! wantOut && out != nullptr)
-        out->deleteFromParent();
+        if (auto p = centre ("out"))
+            list.insertPlugin (p, beforeHeadroom(), nullptr);
 }
 
 void Session::setStereo (te::AudioTrack& t, bool stereo, bool ownUndoStep)
@@ -1128,9 +1219,14 @@ juce::String Session::valueText (te::AutomatableParameter& p, float v)
 void Session::ensureHeadroom (te::AudioTrack* t, bool olderProject)
 {
     auto& list = t != nullptr ? t->pluginList : editPtr->getMasterPluginList();
+    te::Plugin::Array found;
     for (auto* p : list.getPlugins())
         if (dynamic_cast<HeadroomPlugin*> (p) != nullptr)
-            return;
+            found.add (p);
+    for (int i = 1; i < found.size(); ++i)
+        found[i]->deleteFromParent();              // (two, from a damaged file, would make it 6 dB louder)
+    if (! found.isEmpty())
+        return;
     auto* vp = volumeOf (*editPtr, t);
     auto p = editPtr->getPluginCache().createNewPlugin (HeadroomPlugin::xmlTypeName, {});
     if (p == nullptr || vp == nullptr)
@@ -1645,7 +1741,7 @@ bool Session::openRecovered (const juce::File& projectFile)
 {
     auto backup = projectFile.withFileExtension ("autosave" + juce::String (te::editFileSuffix));
     if (! backup.existsAsFile() || ! looksLikeProject (backup, lastError)) return false;
-    auto e = te::loadEditFromFile (engine, backup);
+    auto e = loadProject (backup);
     if (e == nullptr) return false;
     // keep the last saved version next to it, then the recovered one becomes the project
     projectFile.copyFileTo (projectFile.withFileExtension ("before-recovery" + juce::String (te::editFileSuffix)));

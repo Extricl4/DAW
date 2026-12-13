@@ -78,7 +78,7 @@ Obsidian's own effects, in the browser with the other plugins (their square is t
 - **The window** always opens fully on the screen (a saved size bigger than the screen is made to fit).
 - **A plugin that won't load** (moved, uninstalled): a message says so, the rest of the project works.
 - **A plugin that sends out broken audio** (NaN or infinite numbers): that track is silenced instead of the bang or dead silence spreading to the master, and a message names the track.
-- **Damaged project file:** it is left untouched, you're told why, and a new project opens instead.
+- **Damaged project file:** if it can't be read at all, it is left untouched, you're told why, and a new project opens instead. If it can be read, what's broken in it is put right as it opens (impossible tempos, time signatures or keys, automation points or parts at impossible times, doubled hidden stages), so it can't hang or crash the app.
 - Saving writes to a temporary file first, so a save can never leave a half-written project.
 
 ## Building it yourself (optional, for developers)
@@ -96,7 +96,7 @@ The first command should print `ASIO: on`. If it says off, you were offline: run
 The app is `build\ObsidianDAW_artefacts\Release\Obsidian DAW.exe`.
 
 `--selftest` checks the engine side and prints PASS/FAIL lines. `--demo` opens a small project with audio, MIDI and an FX track.
-`--stress=3000` makes thousands of random edits with the whole app running, to find crashes (add `--seed=N` to repeat a run, and `--mouse` to also click, drag and scroll everywhere).
+`--stress=3000` makes thousands of random edits with the whole app running, to find crashes (add `--seed=N` to repeat a run, `--mouse` to also click, drag and scroll everywhere, and `--damage` to keep opening damaged copies of the project).
 `--uitest` drags, crops and splits clips in the real window and checks where they end up.
 `--crashtest` crashes on purpose after 2.5 seconds, to check the crash report and the backup.
 

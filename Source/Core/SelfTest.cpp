@@ -335,6 +335,104 @@ int runSelfTest (te::Engine& engine, juce::PropertiesFile& props)
     }
     check (std::abs (s.bpm() - 140.0) < 1e-9, "tempo survives save/open");
 
+    // ---- a damaged file: impossible tempos and time signatures are put back in range as it opens
+    {
+        const auto good = s.getFile();
+        auto xml = juce::parseXML (good);
+        auto bad = good.getSiblingFile ("Damaged tempo" + juce::String (te::editFileSuffix));
+        if (xml != nullptr)
+        {
+            auto tree = juce::ValueTree::fromXml (*xml);
+            auto seq = tree.getChildWithName (te::IDs::TEMPOSEQUENCE);
+            auto tempo = seq.getChildWithName (te::IDs::TEMPO), sig = seq.getChildWithName (te::IDs::TIMESIG);
+            tempo.setProperty (te::IDs::bpm, "nan", nullptr);
+            sig.setProperty (te::IDs::numerator, -999999999, nullptr);
+            sig.setProperty (te::IDs::denominator, 0, nullptr);
+            auto late = tempo.createCopy();
+            late.setProperty (te::IDs::startBeat, -40.0, nullptr);
+            seq.addChild (late, -1, nullptr);
+            // a key change that isn't anywhere, with a key that can't be
+            auto key = tree.getChildWithName (te::IDs::PITCHSEQUENCE).getChildWithName (te::IDs::PITCH);
+            key.setProperty (te::IDs::startBeat, "nan", nullptr);
+            key.setProperty (te::IDs::pitch, 999, nullptr);
+            // and the first track's hidden stages twice over (two headroom stages would be 6 dB too loud)
+            auto track = tree.getChildWithName (te::IDs::TRACK);
+            int twins = 0;
+            for (int i = track.getNumChildren(); --i >= 0;)
+                if (auto p = track.getChild (i); p.hasType (te::IDs::PLUGIN)
+                     && (p[te::IDs::type].toString() == CentrePlugin::xmlTypeName || p[te::IDs::type].toString() == HeadroomPlugin::xmlTypeName))
+                {
+                    auto twin = p.createCopy();
+                    twin.removeProperty (te::IDs::id, nullptr);
+                    track.addChild (twin, i + 1, nullptr);
+                    ++twins;
+                }
+            check (twins >= 2, "(the damaged copy has doubled stages)");
+            bad.replaceWithText (tree.toXmlString());
+        }
+        const bool opened = s.open (bad);
+        check (opened && std::abs (s.bpm() - 120.0) < 1e-9 && s.timeSig() == "4/4" && s.edit().tempoSequence.getNumTempos() == 1
+               && s.edit().tempoSequence.toTime (te::BeatPosition::fromBeats (64.0)).inSeconds() > 0.0,
+               "a damaged tempo and time signature are repaired on open");
+        auto* key = s.edit().pitchSequence.getPitch (0);
+        check (key != nullptr && key->getPitch() == 60 && key->getStartBeatNumber().inBeats() == 0.0, "a damaged key change is repaired on open");
+        if (auto* t = s.tracks().getFirst())
+        {
+            int ins = 0, headrooms = 0;
+            for (auto* p : t->pluginList.getPlugins())
+            {
+                if (auto* c = dynamic_cast<CentrePlugin*> (p); c != nullptr && c->isInput()) ++ins;
+                if (dynamic_cast<HeadroomPlugin*> (p) != nullptr) ++headrooms;
+            }
+            check (ins == 1 && headrooms == 1 && dynamic_cast<CentrePlugin*> (t->pluginList[0]) != nullptr,
+                   "doubled hidden stages from a damaged file are put back to one each");
+        }
+        bad.deleteFile();
+        check (s.open (good), "reopen after the damaged one");
+    }
+
+    // ---- a damaged file: an automation point years away (the engine would work through every moment up to it)
+    // and a part at an impossible time are left out, and it opens at once
+    {
+        auto* first = s.tracks().getFirst();
+        auto* vp = first != nullptr ? first->getVolumePlugin() : nullptr;
+        if (vp != nullptr) vp->volParam->getCurve().addPoint (te::TimePosition::fromSeconds (2.0), 0.5f, 0.0f);
+        const int clips = first != nullptr ? first->getClips().size() : 0;
+        s.save();
+        const auto good = s.getFile();
+        auto bad = good.getSiblingFile ("Damaged times" + juce::String (te::editFileSuffix));
+        int damaged = 0;
+        if (auto xml = juce::parseXML (good))
+        {
+            auto tree = juce::ValueTree::fromXml (*xml);
+            bool point = false, part = false;
+            std::function<void (juce::ValueTree)> walk = [&] (juce::ValueTree v)
+            {
+                for (auto c : v)
+                {
+                    if (! point && c.hasType (te::IDs::POINT)) { c.setProperty (te::IDs::t, 999999999.0, nullptr); point = true; ++damaged; }
+                    else if (! part && te::Clip::isClipState (c)) { c.setProperty (te::IDs::start, 1.0e12, nullptr); part = true; ++damaged; }
+                    else walk (c);
+                }
+            };
+            walk (tree.getChildWithName (te::IDs::TRACK));
+            bad.replaceWithText (tree.toXmlString());
+        }
+        const auto t0 = juce::Time::getMillisecondCounterHiRes();
+        const bool opened = s.open (bad);
+        const auto ms = juce::Time::getMillisecondCounterHiRes() - t0;
+        auto* again = s.tracks().getFirst();
+        auto* vp2 = again != nullptr ? again->getVolumePlugin() : nullptr;
+        check (damaged == 2 && opened && ms < 5000.0 && again != nullptr && again->getClips().size() == clips - 1
+               && vp2 != nullptr && vp2->volParam->getCurve().getNumPoints() == 0,
+               "a damaged file with an automation point years away and a part at an impossible time opens at once ("
+                   + juce::String ((int) ms) + " ms)");
+        bad.deleteFile();
+        if (s.open (good))
+            if (auto* t = s.tracks().getFirst())
+                if (auto* v = t->getVolumePlugin()) { v->volParam->getCurve().clear(); s.save(); }
+    }
+
     // ---- FX track and send
     {
         auto* fx = s.addTrack (TrackKind::fx);

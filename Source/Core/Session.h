@@ -217,6 +217,7 @@ private:
 
     void adopt (std::unique_ptr<te::Edit>, const juce::File&);
     te::Plugin::Ptr insert (te::AudioTrack&, te::Plugin::Ptr, int index);
+    std::unique_ptr<te::Edit> loadProject (const juce::File&);     // a damaged file is put right first
     te::InputDeviceInstance* instanceOn (te::AudioTrack&) const;
     bool applyingInputs = false;
     void applyMonoPlugin (te::AudioTrack&);

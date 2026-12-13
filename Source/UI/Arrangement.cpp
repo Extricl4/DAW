@@ -192,7 +192,8 @@ void Ruler::paint (juce::Graphics& g)
     const int w = getWidth(), h = getHeight();
 
     const double songEnd = view.endBeat();
-    const int endX = (int) std::floor (view.beatToX (songEnd));
+    const double endPx = view.beatToX (songEnd);
+    const int endX = endPx >= w ? w : (int) std::floor (juce::jmax (-2.0, endPx));     // (kept to the screen: whole numbers)
     if (endX < w)
     {
         g.setColour (juce::Colour (0xff1b1c1f));                // after the last bar: nothing

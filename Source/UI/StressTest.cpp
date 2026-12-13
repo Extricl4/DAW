@@ -114,6 +114,42 @@ private:
     Session& session;
     int steps, done = 0;
     juce::Random rng;
+
+    // A damaged copy of the saved project (parts missing, odd values, cut off mid-write): it opens or is refused,
+    // and whatever opens must work like any other project.
+    juce::File damagedCopy()
+    {
+        auto xml = saved.existsAsFile() ? juce::parseXML (saved) : nullptr;
+        if (xml == nullptr) return {};
+        auto tree = juce::ValueTree::fromXml (*xml);
+        juce::Array<juce::ValueTree> all;
+        std::function<void (juce::ValueTree)> walk = [&] (juce::ValueTree v) { all.add (v); for (auto c : v) walk (c); };
+        walk (tree);
+        static const char* junk[] = { "", "-1", "0", "nan", "inf", "1e30", "abc", "999999999", "-999999999" };
+        for (int n = 1 + rng.nextInt (3); --n >= 0;)
+        {
+            auto v = all[rng.nextInt (all.size())];
+            const int props = v.getNumProperties();
+            switch (rng.nextInt (3))
+            {
+                case 0:  if (v.getParent().isValid()) v.getParent().removeChild (v, nullptr); break;
+                case 1:  if (props > 0) v.setProperty (v.getPropertyName (rng.nextInt (props)), junk[rng.nextInt ((int) std::size (junk))], nullptr); break;
+                default: if (props > 0) v.removeProperty (v.getPropertyName (rng.nextInt (props)), nullptr); break;
+            }
+        }
+        auto text = tree.toXmlString();
+        if (rng.nextInt (6) == 0) text = text.substring (0, rng.nextInt (text.length()));
+        auto f = saved.getSiblingFile ("Damaged" + juce::String (te::editFileSuffix));
+        f.replaceWithText (text);
+        if (keepDamaged)          // OBSIDIAN_KEEP_DAMAGED: each one kept (with the project it came from) to look at later
+        {
+            auto keep = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("ObsidianDAW-damaged");
+            keep.createDirectory();
+            f.copyFileTo (keep.getChildFile ("step " + juce::String (done) + juce::String (te::editFileSuffix)));
+            saved.copyFileTo (keep.getChildFile ("step " + juce::String (done) + " from" + juce::String (te::editFileSuffix)));
+        }
+        return f;
+    }
     juce::File dir, wav, plucks, saved;
     std::unique_ptr<FakeAudioThread> audio;
     std::map<juce::String, int> counts;
@@ -237,7 +273,19 @@ private:
         }
         modalTicks = 0;
         for (int i = 0; i < 3 && done < steps; ++i, ++done)
+        {
+            // a step that holds the app up for seconds is a freeze in the making: say which
+            const auto t0 = juce::Time::getMillisecondCounterHiRes();
             step();
+            if (const auto ms = juce::Time::getMillisecondCounterHiRes() - t0; ms > 2000.0)
+            {
+                std::cout << "SLOW STEP " << done << " (" << lastWhat << "): " << (int) ms << " ms" << std::endl;
+                auto keep = juce::File::getSpecialLocation (juce::File::tempDirectory);
+                saved.copyFileTo (keep.getChildFile ("ObsidianDAW-slow-saved" + juce::String (te::editFileSuffix)));
+                saved.getSiblingFile ("Damaged" + juce::String (te::editFileSuffix))
+                     .copyFileTo (keep.getChildFile ("ObsidianDAW-slow-damaged" + juce::String (te::editFileSuffix)));
+            }
+        }
         checkMono();
         checkSongEnd();
         checkFolders();
@@ -417,6 +465,7 @@ private:
         auto& v = view();
         int pick = rng.nextInt (mouseWeight > 0 ? 100 + mouseWeight : 100);
         if (focusNew && rng.nextInt (4) == 0) pick = 98;          // --focus-new: much more of the newest things
+        if (damage && rng.nextInt (6) == 0) pick = 95;            // --damage: save / reopen, mostly damaged copies
         juce::String what;
         if (verbose) std::cout << "step " << done << " pick " << pick << std::endl;
 
@@ -689,11 +738,12 @@ private:
         else if (pick >= 94 && pick < 97)
         {
             what = "save / reopen";
-            switch (rng.nextInt (4))
+            switch (damage && rng.nextBool() ? 3 : rng.nextInt (5))
             {
                 case 0: s.saveAs (saved); break;
                 case 1: if (saved.existsAsFile()) s.open (saved); break;
                 case 2: s.newProject(); break;
+                case 3: if (auto f = damagedCopy(); f.existsAsFile()) { what = "open a damaged project"; s.open (f); } break;
                 default: if (saved.existsAsFile()) { s.open (saved); Session::emergencySave(); s.openRecovered (saved); } break;
             }
         }
@@ -820,6 +870,7 @@ private:
         }
         counts[what]++;
         if (verbose) std::cout << "   done: " << what << std::endl;
+        lastWhat = what;
     }
     // ---- the mouse: real down / drag / up sequences (and double-clicks, wheel, right-clicks) sent straight
     // into the editors, with every tool and modifier, the way a hand on a mouse would
@@ -937,7 +988,9 @@ private:
     }
 
 public:
-    bool verbose = false, stay = false, focusNew = false;
+    juce::String lastWhat;
+    const bool keepDamaged = juce::SystemStats::getEnvironmentVariable ("OBSIDIAN_KEEP_DAMAGED", {}).isNotEmpty();
+    bool verbose = false, stay = false, focusNew = false, damage = false;   // --damage: many damaged projects
     int mouseWeight = 0;                       // --mouse: how much of the run is mouse work (out of 100 + this)
 };
 
@@ -951,6 +1004,7 @@ void startStressTest (MainComponent& m, Session& s, const juce::String& commandL
     auto* t = new StressTest (m, s, steps, seed);      // deletes itself when done
     t->verbose = commandLine.contains ("--verbose");
     t->focusNew = commandLine.contains ("--focus-new");
+    t->damage = commandLine.contains ("--damage");
     t->stay = commandLine.contains ("--stay");
     t->mouseWeight = commandLine.contains ("--mouse") ? 100 : 0;
 }
