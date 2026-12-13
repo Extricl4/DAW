@@ -1329,10 +1329,17 @@ te::Plugin* Session::instrumentOf (te::AudioTrack& t) const
     return nullptr;
 }
 
+// A VST3 that didn't start (missing, damaged, or plugins are off this session). The engine makes it straight away.
+bool Session::didNotStart (const te::Plugin* p)
+{
+    auto* ext = dynamic_cast<const te::ExternalPlugin*> (p);
+    return ext != nullptr && ext->getAudioPluginInstance() == nullptr && ! ext->isInitialisingAsync();
+}
+
 te::Plugin::Ptr Session::insert (te::AudioTrack& t, te::Plugin::Ptr p, int index)
 {
-    if (p == nullptr)
-        return {};
+    if (p == nullptr || didNotStart (p.get()))
+        return p;                                  // left out: nothing changes (an instrument it would replace stays)
 
     if (p->isSynth())
     {
@@ -1372,7 +1379,7 @@ te::Plugin::Ptr Session::addPlugin (te::AudioTrack& t, const juce::PluginDescrip
 te::Plugin::Ptr Session::addMasterPlugin (const juce::PluginDescription& d, int index)
 {
     auto p = editPtr->getPluginCache().createNewPlugin (te::ExternalPlugin::xmlTypeName, d);
-    if (p == nullptr) return {};
+    if (p == nullptr || didNotStart (p.get())) return p;     // left out (see insert)
     auto& list = editPtr->getMasterPluginList();
     juce::Array<te::Plugin*> mine;
     int end = list.size();

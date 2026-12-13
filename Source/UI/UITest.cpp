@@ -507,6 +507,40 @@ private:
                 check (Session::userPlugins (*f).isEmpty() && session.tracks().size() == before + 1 && added != nullptr
                        && session.folderOf (*added) == f && Session::kindOf (*added) == TrackKind::instrument,
                        "an instrument on a folder gets a new instrument track in it");
+
+                // a plugin that won't start (its file is gone): nothing changes, no empty track is left
+                {
+                    auto& known = session.engine.getPluginManager().knownPluginList;
+                    auto fake = [&known] (const juce::String& name, bool inst, int uid)
+                    {
+                        juce::PluginDescription d;
+                        d.name = d.descriptiveName = name;
+                        d.pluginFormatName = "VST3";
+                        d.fileOrIdentifier = "/nowhere/" + name + ".vst3";
+                        d.isInstrument = inst;
+                        d.uniqueId = d.deprecatedUid = uid;
+                        known.addType (d);
+                        return d;
+                    };
+                    auto synth = fake ("Gone Synth", true, 0x51a7e1), fx = fake ("Gone Delay", false, 0x51a7e2);
+                    auto* inst = added;
+                    auto* had = inst != nullptr ? session.instrumentOf (*inst) : nullptr;
+                    const auto name = inst != nullptr ? inst->getName() : juce::String();
+                    const int count = session.tracks().size();
+                    mc.addPluginByKey ("ext:" + synth.createIdentifierString(), inst);
+                    check (inst != nullptr && had != nullptr && session.instrumentOf (*inst) == had && inst->getName() == name
+                           && session.tracks().size() == count, "an instrument that won't start leaves the old one in place");
+                    mc.addPluginByKey ("ext:" + synth.createIdentifierString(), nullptr);
+                    check (session.tracks().size() == count, "an instrument that won't start leaves no empty track behind");
+                    const int fxBefore = inst != nullptr ? Session::userPlugins (*inst).size() : -1;
+                    mc.addPluginByKey ("ext:" + fx.createIdentifierString(), inst);
+                    check (inst != nullptr && Session::userPlugins (*inst).size() == fxBefore, "an effect that won't start isn't added");
+                    const int masterBefore = session.edit().getMasterPluginList().size();
+                    mc.addPluginByKey ("ext:" + fx.createIdentifierString(), nullptr, -1, true);
+                    check (session.edit().getMasterPluginList().size() == masterBefore, "an effect that won't start isn't added to the master");
+                    known.removeType (synth);
+                    known.removeType (fx);
+                }
                 finish();
                 break;
             }

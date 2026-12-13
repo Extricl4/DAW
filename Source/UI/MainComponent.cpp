@@ -936,86 +936,76 @@ void MainComponent::addPluginByKey (const juce::String& key, te::AudioTrack* tar
         Theme::notify ("Couldn't load it", "It's no longer in the plugin list. Settings > Plugins > Scan now updates the list.", this);
         return;
     }
+    toMaster = toMaster && ! instrument && ! builtIn;
+
+    // a folder holds tracks, not plugins: an instrument gets a new track in the folder; an effect goes nowhere
+    if (! toMaster && target != nullptr && Session::kindOf (*target) == TrackKind::folder && ! instrument)
+        return;
 
     session.mark (instrument ? "Instrument" : "Add effect");
-    if (toMaster && ! instrument && ! builtIn)
+    te::AudioTrack* made = nullptr;                          // a track made for this plugin (taken away again if it fails)
+    if (! toMaster)
     {
-        // the master's chain
-        te::Plugin::Ptr pl;
+        const auto newName = instrument ? (builtIn ? juce::String ("Synth") : desc.name) : juce::String();
+        if (target != nullptr && Session::kindOf (*target) == TrackKind::folder)
         {
-            CrashReport::Doing doing ("Loading " + desc.name + " (" + desc.manufacturerName + ") on the master");
-            PluginGuard::Loading guard (desc);
-            pl = session.addMasterPlugin (desc, index);
+            auto* folder = target;
+            target = made = session.addTrack (TrackKind::instrument, session.tracks().indexOf (folder) + session.tracksIn (*folder).size() + 1, newName);
+            if (target != nullptr) session.putInFolder (*target, *folder, false);
         }
-        CrashReport::reinstall();           // (a plugin can swap the crash handler for its own as it loads)
-        if (auto* ext = dynamic_cast<te::ExternalPlugin*> (pl.get()); ext != nullptr && ext->getAudioPluginInstance() == nullptr)
-        {
-            ext->deleteFromParent();
-            Theme::notify ("Couldn't load " + desc.name, "The plugin didn't start. It may have been moved, uninstalled or be damaged.", this);
-        }
-        showBottom = true;
-        setBottomTab (1);
-        return;
-    }
-    if (target != nullptr && Session::kindOf (*target) == TrackKind::folder)
-    {
-        // a folder holds tracks, not plugins: an instrument gets a new track in the folder; an effect goes nowhere
-        if (! instrument)
-            return;
-        auto* folder = target;
-        target = session.addTrack (TrackKind::instrument, session.tracks().indexOf (folder) + session.tracksIn (*folder).size() + 1,
-                                   builtIn ? juce::String ("Synth") : desc.name);
-        if (target != nullptr) session.putInFolder (*target, *folder, false);
-    }
-    // an instrument goes on the selected instrument track (replacing what's there) or on a new one named after it
-    if (target == nullptr || (instrument && Session::kindOf (*target) != TrackKind::instrument))
-        target = session.addTrack (instrument ? TrackKind::instrument : TrackKind::audio, -1, instrument ? (builtIn ? juce::String ("Synth") : desc.name) : juce::String());
-    if (target == nullptr) return;
-
-    if (instrument && ! builtIn)
-    {
-        // a track still called "Instrument 2" (or after its old instrument) takes the new instrument's name
-        auto* old = session.instrumentOf (*target);
-        auto name = target->getName();
-        if ((name.startsWith ("Instrument ") && name.length() > 11 && name.substring (11).containsOnly ("0123456789")) || (old != nullptr && old->getName() == name))
-            target->setName (desc.name);
+        // an instrument goes on the selected instrument track (replacing what's there) or on a new one named after it
+        if (target == nullptr || (instrument && Session::kindOf (*target) != TrackKind::instrument))
+            target = made = session.addTrack (instrument ? TrackKind::instrument : TrackKind::audio, -1, newName);
+        if (target == nullptr) return;
+        if (index >= 0 && ! instrument && session.instrumentOf (*target) != nullptr)
+            ++index;                                         // the chain counts only effects; the track's list starts with its instrument
     }
 
-    // the chain counts only effects; the track's list starts with its instrument
-    if (index >= 0 && ! instrument && session.instrumentOf (*target) != nullptr)
-        ++index;
+    juce::String oldName;                                    // the instrument it replaces
+    if (instrument && target != nullptr)
+        if (auto* old = session.instrumentOf (*target)) oldName = old->getName();
+
+    // loaded with the crash report and the freeze guard watching (and the crash handler put back afterwards:
+    // a plugin can swap it for its own as it loads)
     te::Plugin::Ptr pl;
     {
-        CrashReport::Doing doing ("Loading " + (builtIn ? id : desc.name + " (" + desc.manufacturerName + ", " + desc.pluginFormatName + ")"));
-        std::unique_ptr<PluginGuard::Loading> guard;
-        if (! builtIn) guard = std::make_unique<PluginGuard::Loading> (desc);
-        pl = builtIn ? session.addBuiltIn (*target, id, instrument ? -1 : index) : session.addPlugin (*target, desc, instrument ? -1 : index);
+        CrashReport::Doing doing ("Loading " + (builtIn ? id : desc.name + " (" + desc.manufacturerName + ", " + desc.pluginFormatName + ")")
+                                  + (toMaster ? " on the master" : ""));
+        std::optional<PluginGuard::Loading> guard;
+        if (! builtIn) guard.emplace (desc);
+        pl = toMaster ? session.addMasterPlugin (desc, index)
+           : builtIn  ? session.addBuiltIn (*target, id, instrument ? -1 : index)
+                      : session.addPlugin (*target, desc, instrument ? -1 : index);
     }
-    CrashReport::reinstall();               // (a plugin can swap the crash handler for its own as it loads)
-    view.selectTrack (target);
+    CrashReport::reinstall();
 
-    // a VST3 that won't load (missing, broken, or plugins are off): say so instead of showing nothing
-    auto* ext = dynamic_cast<te::ExternalPlugin*> (pl.get());
-    if (! builtIn && (ext == nullptr || ext->getAudioPluginInstance() == nullptr))
+    // a VST3 that won't load (missing, broken, or plugins are off): it isn't added, and that's said instead of nothing
+    if (pl == nullptr || Session::didNotStart (pl.get()))
     {
-        if (ext == nullptr)
-        {
-            Theme::notify ("Couldn't load " + desc.name, "The plugin didn't start.", this);
-            return;
-        }
-        auto name = desc.name;
-        ext->deleteFromParent();
-        Theme::notify ("Couldn't load " + name,
-            session.pluginsOff ? juce::String ("Plugins are switched off for this session (safe start). Restart ") + APP_NAME + " to load them."
-                               : juce::String ("The plugin didn't start. It may have been moved, uninstalled or be damaged.\n"
-                                               "Settings > Plugins > Scan now updates the list."), this);
+        if (made != nullptr) session.deleteTrack (*made);    // no empty track left behind
+        if (! builtIn)
+            Theme::notify ("Couldn't load " + desc.name,
+                session.pluginsOff ? juce::String ("Plugins are switched off for this session (safe start). Restart ") + APP_NAME + " to load them."
+                                   : juce::String ("The plugin didn't start. It may have been moved, uninstalled or be damaged.\n"
+                                                   "Settings > Plugins > Scan now updates the list."), this);
         return;
+    }
+
+    if (! toMaster && target != nullptr)
+    {
+        // a track still called "Instrument 2" (or after its old instrument) takes the new instrument's name
+        auto name = target->getName();
+        if (instrument && ! builtIn && made == nullptr
+            && ((name.startsWith ("Instrument ") && name.length() > 11 && name.substring (11).containsOnly ("0123456789")) || (oldName.isNotEmpty() && oldName == name)))
+            target->setName (desc.name);
+        view.selectTrack (target);
     }
     // the design: it shows up in the chain; a new instrument also opens (to pick its sound: a Kontakt library, a kit)
     showBottom = true;
     setBottomTab (1);
-    if (instrument && ext != nullptr)
-        ext->showWindowExplicitly();
+    if (instrument)
+        if (auto* ext = dynamic_cast<te::ExternalPlugin*> (pl.get()))
+            ext->showWindowExplicitly();
 }
 
 void MainComponent::deleteSelectedClips()

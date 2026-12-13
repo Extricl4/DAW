@@ -63,8 +63,10 @@ public:
 
     // ---- undo: call mark() before each user action so it becomes one undo step
     void mark (const juce::String& what)            { editPtr->getUndoManager().beginNewTransaction (what); }
-    void undo()                                     { editPtr->getUndoManager().undo(); }
-    void redo()                                     { editPtr->getUndoManager().redo(); }
+    // (not while recording: an undo could take away the track or part being recorded into)
+    void undo()                                     { if (canUndoNow()) editPtr->getUndoManager().undo(); }
+    void redo()                                     { if (canUndoNow()) editPtr->getUndoManager().redo(); }
+    bool canUndoNow()                               { return editPtr != nullptr && ! transport().isRecording(); }
 
     // ---- tracks
     juce::Array<te::AudioTrack*> tracks() const     { return te::getAudioTracks (*editPtr); }
@@ -133,6 +135,8 @@ public:
 
     // ---- plugins (the track's own volume and meter plugins are hidden)
     static juce::Array<te::Plugin*> userPlugins (te::AudioTrack&);
+    // These return the plugin made; one that didn't start (didNotStart) is returned but not put in the chain.
+    static bool didNotStart (const te::Plugin*);
     te::Plugin::Ptr addPlugin (te::AudioTrack&, const juce::PluginDescription&, int index = -1);
     te::Plugin::Ptr addBuiltIn (te::AudioTrack&, const juce::String& xmlType, int index = -1);
     te::Plugin::Ptr addMasterPlugin (const juce::PluginDescription&, int index = -1);   // index among the master's plugins

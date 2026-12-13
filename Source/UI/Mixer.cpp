@@ -605,7 +605,7 @@ struct ChainCard : public juce::Component, public juce::SettableTooltipClient
         for (auto* b : { &power, &remove, &open }) addAndMakeVisible (b);
         power.setPressed (p.isEnabled());
         power.onClick = [this] { if (onToggle) onToggle(); };
-        remove.onClick = [this] { if (onRemove) onRemove(); };
+        remove.onClick = [this] { if (auto f = onRemove) f(); };     // (a copy: removing the plugin deletes this card)
         open.onClick = [this] { plugin->showWindowExplicitly(); };
         if (auto* ext = dynamic_cast<te::ExternalPlugin*> (&p))
         {

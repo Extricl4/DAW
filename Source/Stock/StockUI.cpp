@@ -1,48 +1,18 @@
 #include "StockUI.h"
-#include <BinaryData.h>
+
+// the app's own fonts and gem (Theme.cpp): loaded once for the whole app
+namespace Theme
+{
+    juce::Font font (float px, int weight);
+    juce::Font mono (float px, int weight);
+    void drawGem (juce::Graphics&, juce::Rectangle<float>);
+}
 
 namespace Stock::UI
 {
-namespace
-{
-    struct Faces
-    {
-        juce::Typeface::Ptr inter[4], mono[3];
-        Faces()
-        {
-            auto load = [] (const char* d, int s) { return juce::Typeface::createSystemTypefaceFor (d, (size_t) s); };
-            inter[0] = load (BinaryData::inter400_ttf, BinaryData::inter400_ttfSize);
-            inter[1] = load (BinaryData::inter500_ttf, BinaryData::inter500_ttfSize);
-            inter[2] = load (BinaryData::inter600_ttf, BinaryData::inter600_ttfSize);
-            inter[3] = load (BinaryData::inter700_ttf, BinaryData::inter700_ttfSize);
-            mono[0] = load (BinaryData::robotomono400_ttf, BinaryData::robotomono400_ttfSize);
-            mono[1] = load (BinaryData::robotomono500_ttf, BinaryData::robotomono500_ttfSize);
-            mono[2] = load (BinaryData::robotomono600_ttf, BinaryData::robotomono600_ttfSize);
-        }
-    };
-    Faces& faces()                 { static Faces f; return f; }
-    int pick (int weight, int n)   { return juce::jlimit (0, n - 1, (weight - 350) / 100); }
-}
-
-juce::Font inter (float px, int weight) { return juce::Font (juce::FontOptions().withTypeface (faces().inter[pick (weight, 4)]).withPointHeight (px)); }
-juce::Font mono (float px, int weight)  { return juce::Font (juce::FontOptions().withTypeface (faces().mono[pick (weight, 3)]).withPointHeight (px)); }
-
-void drawGem (juce::Graphics& g, juce::Rectangle<float> r)
-{
-    const float s = juce::jmin (r.getWidth() / 30.0f, r.getHeight() / 32.0f);
-    auto t = juce::AffineTransform::scale (s).translated (r.getCentreX() - 15.0f * s, r.getCentreY() - 16.0f * s);
-    auto facet = [&] (float x1, float y1, float x2, float y2, float x3, float y3, juce::Colour c)
-    {
-        juce::Path p;
-        p.addTriangle (x1, y1, x2, y2, x3, y3);
-        g.setColour (c);
-        g.fillPath (p, t);
-    };
-    facet (15, 0, 0, 16, 15, 16, juce::Colour (190, 184, 170));
-    facet (15, 0, 30, 16, 15, 16, juce::Colour (243, 234, 216));
-    facet (0, 16, 15, 32, 15, 16, juce::Colour (70, 68, 64));
-    facet (30, 16, 15, 32, 15, 16, juce::Colour (120, 116, 108));
-}
+juce::Font inter (float px, int weight)                       { return Theme::font (px, weight); }
+juce::Font mono (float px, int weight)                        { return Theme::mono (px, weight); }
+void drawGem (juce::Graphics& g, juce::Rectangle<float> r)    { Theme::drawGem (g, r); }
 
 void readout (juce::Graphics& g, juce::Rectangle<float> area, const juce::String& big, const juce::String& label, bool right, juce::Colour c)
 {
