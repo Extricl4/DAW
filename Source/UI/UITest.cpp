@@ -2,6 +2,7 @@
 // Prints PASS/FAIL lines (also written to ObsidianDAW-uitest.txt in the temp folder) and quits with 0 when all pass.
 #include "MainComponent.h"
 #include "Core/HitFinder.h"
+#include "Core/HumTestSignal.h"
 #include "PluginWindows.h"
 
 namespace ForeignWindow                 // (ForeignWindow.cpp) on Windows, a window in the app that isn't the app's own
@@ -521,6 +522,135 @@ private:
                         }
                         mc.setRollClip (nullptr);
                     }
+                }
+
+                // Hum to MIDI: the roll's Hum button opens the panel (first bar: the part's, grid: the roll's); a hummed
+                // take shows on the grid as it's heard, is snapped to the grid chosen in the panel, and Keep puts it in
+                // the part as one undo step; Escape, or another part, drops a take that wasn't kept
+                if (auto* ht = session.addTrack (TrackKind::instrument, -1, "Hum"))
+                {
+                    session.addBuiltIn (*ht, "4osc");
+                    auto& ts = session.edit().tempoSequence;
+                    if (auto* part = session.createMidiClip (*ht, { ts.toTime (te::BeatPosition::fromBeats (4.0)), ts.toTime (te::BeatPosition::fromBeats (12.0)) }))
+                    {
+                        session.settings.removeValue ("humGrid");
+                        mc.setBottomTab (2);
+                        mc.setRollClip (part);
+                        auto& r = mc.roll;
+                        r.gridBox.setSelectedItemIndex (2, juce::sendNotificationSync);       // the roll on 1/16
+                        r.openHum();
+                        auto* hp = r.hum.get();
+                        const bool opened = hp != nullptr && hp->isVisible() && r.humBtn.on && r.getLocalBounds().contains (hp->getBounds())
+                                            && hp->startBar == 2 && std::abs (hp->grid - 0.25) < 1e-9;
+                        check (opened, "hum to MIDI: the Hum button opens the panel inside the roll, on the part's first bar and the roll's grid");
+                        if (hp != nullptr)
+                        {
+                            const double sr = 48000.0, bpm = ts.getBpmAt (ts.toTime (te::BeatPosition::fromBeats (4.0)));
+                            const double q = 60.0 / bpm;            // a beat in seconds
+                            // E3 G3 A3 G3: two quarters, an eighth and a long note, each let go a little early
+                            using hum::test::Want;
+                            const std::vector<Want> sung { { 0.40, q * 0.96, 64 }, { 0.40 + q, q * 0.96, 67 }, { 0.40 + 2 * q, q * 0.46, 69 },
+                                                           { 0.40 + 2.5 * q, q * 2.21, 67 } };
+                            const auto x = hum::test::humming (sung, sr, 0.40 + 5 * q + 0.5, 11);
+                            bool sawLive = false;
+                            juce::Image mid;
+                            for (size_t i = 0; i < x.size(); i += 480)
+                            {
+                                hp->testFeed (x.data() + i, (int) std::min ((size_t) 480, x.size() - i), sr);
+                                if (! sawLive && i > (size_t) ((0.40 + 1.5 * q) * sr) && ! hp->take.empty() && ! hp->trace.empty() && hp->headBeat > 4.0)
+                                {
+                                    sawLive = true;
+                                    mid = r.createComponentSnapshot (r.getLocalBounds(), true, 1.0f);        // the take drawn while recording
+                                }
+                            }
+                            check (sawLive && mid.isValid() && hp->isRecording(), "hum to MIDI: notes and the pitch line show on the grid while you hum");
+                            hp->testStop();
+                            auto say = [&]
+                            {
+                                juce::StringArray a;
+                                for (auto& n : hp->take) a.add (juce::String (n.midi) + "@" + juce::String (n.beat, 2) + "+" + juce::String (n.length, 2));
+                                return a.joinIntoString (" ");
+                            };
+                            // on 1/16: the notes on the bar, the short eighth still an eighth, the long half still a half
+                            check (! hp->isRecording() && hp->hasTake() && say() == "64@4.00+1.00 67@5.00+1.00 69@6.00+0.50 67@6.50+2.25"
+                                       && hp->mainBtn.text == "Keep 4 notes" && hp->againBtn.isVisible(),
+                                   "hum to MIDI: the take snapped to 1/16 from bar 2 (" + say() + ")");
+                            // the panel's grid: the take follows it; every start and end on the nearest line of it
+                            auto onGrid = [&] (double g)
+                            {
+                                const auto want = hum::place (hp->analyzer.notes, 4.0, bpm, g);
+                                bool ok = want.size() == hp->take.size() && ! want.empty() && std::abs (hp->take.front().beat - 4.0) < 1e-9;
+                                for (size_t i = 0; ok && i < want.size(); ++i)
+                                {
+                                    const auto& n = hp->take[i];
+                                    ok = std::abs (n.beat - want[i].beat) < 1e-9 && std::abs (n.length - want[i].length) < 1e-9 && n.midi == want[i].midi
+                                         && std::abs (n.beat / g - std::round (n.beat / g)) < 1e-6 && n.length >= g - 1e-9
+                                         && std::abs (n.length / g - std::round (n.length / g)) < 1e-6
+                                         && (i == 0 || n.beat >= hp->take[i - 1].beat + hp->take[i - 1].length - 1e-9);
+                                }
+                                return ok;
+                            };
+                            hp->gridBox.setSelectedItemIndex (1, juce::sendNotificationSync);
+                            const bool eighths = onGrid (0.5) && std::abs (hp->grid - 0.5) < 1e-9;
+                            hp->gridBox.setSelectedItemIndex (0, juce::sendNotificationSync);
+                            const bool quarters = onGrid (1.0);
+                            hp->gridBox.setSelectedItemIndex (4, juce::sendNotificationSync);
+                            const bool triplets = onGrid (1.0 / 3.0);
+                            hp->gridBox.setSelectedItemIndex (2, juce::sendNotificationSync);
+                            check (eighths && quarters && triplets && say() == "64@4.00+1.00 67@5.00+1.00 69@6.00+0.50 67@6.50+2.25",
+                                   "hum to MIDI: the panel's grid (1/8, 1/4, 1/8 T, back to 1/16) re-snaps the take to its nearest lines");
+                            hp->barUp.onClick();
+                            const bool moved = hp->startBar == 3 && ! hp->take.empty() && std::abs (hp->take.front().beat - 8.0) < 1e-9;
+                            hp->barDown.onClick();
+                            hp->barDown.onClick();                  // (never before the part)
+                            check (moved && hp->startBar == 2, "hum to MIDI: the start bar moves the take, never before the part");
+                            const auto done = hp->createComponentSnapshot (hp->getLocalBounds(), true, 1.0f);
+                            auto& seq = part->getSequence();
+                            const int before = seq.getNumNotes();
+                            r.keyPressed (juce::KeyPress (juce::KeyPress::returnKey));      // Enter keeps it
+                            const double cs = part->getContentStartBeat().inBeats();
+                            juce::StringArray kept;
+                            for (auto* n : seq.getNotes())
+                                kept.add (juce::String (n->getNoteNumber()) + "@" + juce::String (cs + n->getStartBeat().inBeats(), 2) + "+" + juce::String (n->getLengthBeats().inBeats(), 2));
+                            check (done.isValid() && before == 0 && kept.joinIntoString (" ") == "64@4.00+1.00 67@5.00+1.00 69@6.00+0.50 67@6.50+2.25"
+                                       && r.selected.size() == 4 && ! hp->isVisible() && ! r.humBtn.on,
+                                   "hum to MIDI: Keep puts the notes in the part, selected, and closes the panel (" + kept.joinIntoString (" ") + ")");
+                            session.undo();
+                            check (seq.getNumNotes() == 0, "hum to MIDI: one undo takes the whole take back out");
+                            session.redo();
+                            check (seq.getNumNotes() == 4, "hum to MIDI: and redo puts it back");
+
+                            // a take past the part's end makes it longer
+                            r.openHum();
+                            for (int k = 0; k < 2; ++k) hp->barUp.onClick();          // bar 4: the part ends at bar 4
+                            for (size_t i = 0; i < x.size(); i += 480) hp->testFeed (x.data() + i, (int) std::min ((size_t) 480, x.size() - i), sr);
+                            hp->testStop();
+                            const double endBefore = part->getEndBeat().inBeats();
+                            hp->keepTake();
+                            check (part->getEndBeat().inBeats() > endBefore + 1.0 && seq.getNumNotes() == 8,
+                                   "hum to MIDI: a take past the end of the part makes the part longer");
+
+                            // Escape drops a take; so does going to another part
+                            r.openHum();
+                            for (size_t i = 0; i < x.size() / 2; i += 480) hp->testFeed (x.data() + i, 480, sr);
+                            r.keyPressed (juce::KeyPress (juce::KeyPress::escapeKey));
+                            const bool escaped = ! hp->isVisible() && ! hp->hasTake() && seq.getNumNotes() == 8;
+                            r.openHum();
+                            for (size_t i = 0; i < x.size() / 2; i += 480) hp->testFeed (x.data() + i, 480, sr);
+                            auto* other = session.createMidiClip (*ht, { ts.toTime (te::BeatPosition::fromBeats (40.0)), ts.toTime (te::BeatPosition::fromBeats (48.0)) });
+                            if (other != nullptr) mc.setRollClip (other);
+                            check (escaped && ! hp->isVisible() && ! hp->hasTake() && seq.getNumNotes() == 8 && (other == nullptr || other->getSequence().getNumNotes() == 0),
+                                   "hum to MIDI: Escape, or another part, drops a take that wasn't kept");
+                            // no interface: Record does nothing (no crash), the panel still closes
+                            r.openHum();
+                            if (hp->channel.load() < 0) hp->mainBtn.onClick();
+                            const bool safe = hp->channel.load() >= 0 || ! hp->isRecording();
+                            r.closeHum();
+                            check (safe && ! hp->isVisible(), "hum to MIDI: with no input, Record waits and the panel closes cleanly");
+                        }
+                        mc.setRollClip (nullptr);
+                    }
+                    session.deleteTrack (*ht);
                 }
 
                 // the piano roll after a track is deleted and the delete undone: its part comes back, in the bottom roll and

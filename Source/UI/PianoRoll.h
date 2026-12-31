@@ -1,6 +1,7 @@
 #pragma once
 #include "ViewState.h"
 #include "Widgets.h"
+#include "HumPanel.h"
 #include <unordered_map>
 #include <unordered_set>
 
@@ -80,6 +81,16 @@ private:
     int namesW = 0;                                // the names column
     juce::Rectangle<int> titleArea;                // the track's name in the toolbar
     DButton drumBtn { DButton::Kind::ib, {}, "M12 3.5l8 8.5-8 8.5-8-8.5z" };
+    // Hum to MIDI: the button opens a panel over the top-right of the grid; while recording, the take is drawn
+    // on the grid (notes as they're found, the pitch line, where it's at)
+    HumButton humBtn;
+    std::unique_ptr<HumPanel> hum;
+    void openHum();
+    void closeHum();
+    void keepHum (const std::vector<hum::Placed>&);
+    void layoutHum();
+    void followHum();                               // the take stays in view while it's recorded
+    void paintHumTake (juce::Graphics&, juce::Rectangle<int> grid, double contentStart);
     void updateDrums (bool force = false);         // the part or its instrument changed
     void setDrumMode (bool on, bool remember);
     void layoutKeys();

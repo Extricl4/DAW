@@ -10,6 +10,8 @@
 #include "../Stock/StockPlugins.h"
 #include "HitFinder.h"
 #include "WavePeaks.h"
+#include "HumToMidi.h"
+#include "HumTestSignal.h"
 
 namespace
 {
@@ -1398,6 +1400,68 @@ int runSelfTest (te::Engine& engine, juce::PropertiesFile& props)
                     if (auto* ext = dynamic_cast<te::ExternalPlugin*> (pl.get()); ext != nullptr && ext->getAudioPluginInstance() != nullptr) ++loaded;
             check (loaded == 14, "the engine loads every stock plugin on a track (" + juce::String (loaded) + " of 14)");
             s.deleteTrack (*t);
+        }
+    }
+
+    // ---- Hum to MIDI: notes found in a hummed melody and a guitar riff, the singer's tuning taken off, and every
+    // note's start and end snapped to the nearest line of the chosen grid
+    {
+        using hum::test::Want;
+        auto find = [] (const std::vector<float>& x, double sr)
+        {
+            hum::Analyzer a;
+            a.prepare (sr);
+            for (size_t i = 0; i < x.size(); i += 512) a.push (x.data() + i, (int) std::min ((size_t) 512, x.size() - i));
+            a.finish();
+            return a.notes;
+        };
+        auto pitches = [] (const std::vector<hum::Note>& n)
+        {
+            const float tune = hum::tuningOf (n);
+            juce::StringArray s;
+            for (auto& x : n) s.add (juce::String ((int) std::lround (x.pitch - tune)));
+            return s.joinIntoString (" ");
+        };
+        const std::vector<Want> tune { { 0.30, 0.40, 64 }, { 0.80, 0.40, 67 }, { 1.30, 0.40, 69 }, { 1.80, 0.90, 67 },
+                                       { 2.90, 0.30, 64 }, { 3.30, 0.30, 62 }, { 3.70, 0.80, 60 }, { 4.70, 0.25, 64.4 } };
+        for (double sr : { 44100.0, 48000.0, 96000.0 })
+        {
+            auto got = find (hum::test::humming (tune, sr, 5.4, 7), sr);
+            double worst = 0;
+            if (got.size() == tune.size()) for (size_t i = 0; i < got.size(); ++i) worst = std::max (worst, std::abs (got[i].start - tune[i].start));
+            check (pitches (got) == "64 67 69 67 64 62 60 64" && worst < 0.05,
+                   "hum to MIDI: a hummed melody at " + juce::String ((int) sr) + " Hz (" + pitches (got) + ", starts within "
+                   + juce::String (juce::roundToInt (worst * 1000)) + " ms)");
+        }
+        {
+            auto got = find (hum::test::guitar ({ { 0.2, 0.3, 40 }, { 0.5, 0.3, 43 }, { 0.8, 0.3, 45 }, { 1.1, 0.3, 45 }, { 1.4, 0.6, 52 } }, 48000.0, 2.4, 3), 48000.0);
+            check (pitches (got) == "40 43 45 45 52", "hum to MIDI: a guitar riff, the same note picked twice (" + pitches (got) + ")");
+        }
+        {
+            auto quiet = find (hum::test::humming ({}, 48000.0, 2.0, 5), 48000.0);
+            check (quiet.empty(), "hum to MIDI: no notes from a quiet room with mains hum");
+        }
+        // the grid: at 120 BPM an eighth is 0.25 s. A note a bit short reaches the next line, a bit long ends on the
+        // line before; starts go to the nearest line; nothing is shorter than one step; the first note is on the bar
+        {
+            std::vector<hum::Note> n { { 1.00, 1.22, 60, 60.0f },     // 0.22 s: just short of an eighth -> one eighth
+                                       { 1.27, 1.80, 62, 62.0f },     // starts 0.02 s late -> on the line; 0.53 s -> two
+                                       { 1.98, 2.10, 64, 64.0f },     // starts 0.02 s early; 0.12 s -> one (the shortest)
+                                       { 2.25, 2.90, 65, 65.0f } };   // 0.65 s: nearer three eighths than two
+            auto p = hum::place (n, 8.0, 120.0, 0.5);
+            juce::StringArray at;
+            for (auto& x : p) at.add (juce::String (x.beat, 2) + "+" + juce::String (x.length, 2));
+            check (at.joinIntoString (" ") == "8.00+0.50 8.50+1.00 10.00+0.50 10.50+1.50",
+                   "hum to MIDI: starts and ends snap to the nearest grid line (" + at.joinIntoString (" ") + ")");
+            auto q = hum::place (n, 8.0, 120.0, 0.25);
+            bool on = true;
+            for (size_t i = 0; i < q.size(); ++i)
+            {
+                on = on && std::abs (q[i].beat / 0.25 - std::round (q[i].beat / 0.25)) < 1e-9 && q[i].length >= 0.25 - 1e-9
+                        && std::abs (q[i].length / 0.25 - std::round (q[i].length / 0.25)) < 1e-9;
+                if (i > 0) on = on && q[i].beat >= q[i - 1].beat + q[i - 1].length - 1e-9;
+            }
+            check (on && q.front().beat == 8.0, "hum to MIDI: on a 1/16 grid every note is on the grid, at least a step long, none overlapping");
         }
     }
 

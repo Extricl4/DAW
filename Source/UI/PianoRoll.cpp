@@ -32,6 +32,9 @@ PianoRoll::PianoRoll (ViewState& v) : view (v), vblank (this, [this]
         addAndMakeVisible (c);
     drumBtn.setTooltip ("Drum mode");
     drumBtn.onClick = [this] { setDrumMode (! drumMode, true); };
+    addAndMakeVisible (humBtn);
+    humBtn.setTooltip ("Hum to MIDI: hum or play a melody, get the notes");
+    humBtn.onClick = [this] { if (hum != nullptr && hum->isVisible()) closeHum(); else openHum(); };
 
     const char* tips[] = { "Select (1)", "Pencil (2)", "Eraser (3)" };
     for (int i = 0; i < 3; ++i)
@@ -251,6 +254,7 @@ void PianoRoll::layoutVelocity()
 
 PianoRoll::~PianoRoll()
 {
+    hum.reset();
     releaser.stopTimer();
     stopNotes();
     if (mode == Mode::scrub && view.session.hasEdit())
@@ -268,6 +272,7 @@ void PianoRoll::setClip (te::MidiClip* c)
         mode = Mode::none;
     }
     if (watched.isValid()) watched.removeListener (this);
+    if (c != clip.get() && hum != nullptr && hum->isVisible()) closeHum();     // the take was for the other part
     clip = c;
     selected.clear();
     watched = c != nullptr ? c->state : juce::ValueTree();
@@ -447,15 +452,141 @@ void PianoRoll::resized()
     quantizeBtn.setBounds (x, cy - 13, qw, 26);     x += qw + 8;
     const int nw = juce::GlyphArrangement::getStringWidthInt (Theme::font (12.0f), namesBtn.text) + 22;
     namesBtn.setBounds (x, cy - 13, nw, 26);  x += nw + 8;
-    drumBtn.setBounds (x, cy - 15, 30, 30);
+    drumBtn.setBounds (x, cy - 15, 30, 30);  x += 30 + 8;
+    humBtn.setBounds (x, cy - 13, HumButton::widthFor(), 26);
     popBtn.setBounds (r.getRight() - 28, cy - 13, 28, 26);
     if (big)
         velTab.setBounds (r.getRight() - 28 - 6 - 32, cy - 15, 32, 30);        // next to the window button
     // which track's part this is: between the drum button and the buttons on the right
     const int right = big ? velTab.getX() - 12 : popBtn.getX() - 12;
-    titleArea = juce::Rectangle<int> (drumBtn.getRight() + 14, cy - 11, juce::jmax (0, right - drumBtn.getRight() - 14), 22);
+    titleArea = juce::Rectangle<int> (humBtn.getRight() + 14, cy - 11, juce::jmax (0, right - humBtn.getRight() - 14), 22);
+    layoutHum();
     if (big && showVel && velH != juce::jmin (laneH, juce::jmax (40, getHeight() - barH - rulerH - tabsH - 120)))
         juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<PianoRoll> (this)] { if (safe != nullptr) safe->layoutVelocity(); });
+}
+
+//==============================================================================
+// Hum to MIDI
+void PianoRoll::openHum()
+{
+    if (clip == nullptr) return;
+    if (hum == nullptr)
+    {
+        hum = std::make_unique<HumPanel> (view);
+        addChildComponent (*hum);
+        hum->onChanged = [this] { followHum(); repaint(); };
+        hum->onClosed = [this] { humBtn.setOn (false); repaint(); };
+        hum->onKeep = [this] (const std::vector<hum::Placed>& notes) { keepHum (notes); };
+    }
+    hum->open (clip->getStartBeat().inBeats(), clip->getEndBeat().inBeats(), rollGrid);
+    humBtn.setOn (true);
+    layoutHum();
+    hum->toFront (false);
+    repaint();
+}
+
+void PianoRoll::closeHum()
+{
+    if (hum != nullptr) hum->close();
+    humBtn.setOn (false);
+    repaint();
+}
+
+void PianoRoll::followHum()
+{
+    // keep the take in sight while you hum: the rows of its notes, and where it's at (left of the panel)
+    if (hum == nullptr || ! hum->isVisible() || hum->take.empty()) return;
+    const auto g = gridArea();
+    const int rows = juce::jmax (1, g.getHeight() / rowH);
+    int lo = 127, hi = 0;
+    for (auto& n : hum->take) { lo = juce::jmin (lo, n.midi); hi = juce::jmax (hi, n.midi); }
+    const int newest = hum->isRecording() ? hum->take.back().midi : (lo + hi) / 2;
+    const bool allIn = hi <= topNote && lo >= topNote - rows + 1;
+    if (! allIn)
+    {
+        // all of it if it fits, else around the newest note
+        const int centre = hi - lo < rows - 1 ? (lo + hi + 1) / 2 : newest;
+        if (newest > topNote || newest < topNote - rows + 1 || hi - lo < rows - 1)
+            topNote = juce::jlimit (juce::jlimit (0, 127, rows - 1), 127, centre + rows / 2);
+    }
+    const double cs = contentStart();
+    const int limit = hum->getX() - 24;           // the panel covers the right of the grid
+    if (hum->isRecording() && hum->headBeat >= 0)
+    {
+        const int hx = beatToX (hum->headBeat - cs);
+        if (hx > limit && limit - g.getX() > 80)
+            scroll += (hx - (g.getX() + (limit - g.getX()) / 3)) / zoom;     // the head goes back to a third of the way
+    }
+    else if (const int sx = beatToX (hum->take.front().beat - cs); sx < g.getX() || sx > limit)
+        scroll = juce::jmax (-4.0, hum->take.front().beat - cs - 0.5);
+}
+
+void PianoRoll::layoutHum()
+{
+    if (hum == nullptr) return;
+    // over the top right of the grid, out of the way of the notes on the left where the take starts
+    const auto g = gridArea();
+    const int h = hum->preferredHeight(), w = HumPanel::panelW;
+    const int x = juce::jmax (keyW + 8, g.getRight() - w - 12);
+    const int y = juce::jlimit (barH + 4, juce::jmax (barH + 4, getHeight() - h - 8), g.getY() + 10);
+    hum->setBounds (x, y, w, h);
+}
+
+void PianoRoll::paintHumTake (juce::Graphics& g, juce::Rectangle<int> grid, double cs)
+{
+    const bool live = hum->isRecording();
+    // the notes: blue while they're still being heard, red like the part's notes once the take is done
+    for (auto& n : hum->take)
+    {
+        auto r = juce::Rectangle<float> ((float) beatToX (n.beat - cs), (float) noteToY (n.midi) + 1.0f,
+                                         (float) juce::jmax (4.0, n.length * zoom - 1.0), (float) rowH - 2.0f);
+        if (! r.intersects (grid.toFloat())) continue;
+        if (live)
+        {
+            g.setColour (juce::Colour (0x339fd0ff));
+            g.fillRoundedRectangle (r, 3.0f);
+            g.setColour (Theme::blue);
+            g.drawRoundedRectangle (r.reduced (0.5f), 3.0f, 1.0f);
+        }
+        else
+        {
+            g.setColour (juce::Colours::black.withAlpha (0.5f));
+            g.fillRoundedRectangle (r.translated (0.0f, 1.0f), 3.0f);
+            g.setGradientFill (juce::ColourGradient (juce::Colour (0xffea5257), 0, r.getY(), Theme::rec, 0, r.getBottom(), false));
+            g.fillRoundedRectangle (r, 3.0f);
+            g.setColour (juce::Colours::white);
+            g.drawRoundedRectangle (r.reduced (0.5f), 3.0f, 1.0f);
+        }
+        if (namesOnNotes && rowH >= 14 && r.getWidth() >= 26.0f)
+        {
+            g.setColour (live ? Theme::blue : juce::Colours::white.withAlpha (0.92f));
+            g.setFont (Theme::font (10.0f, 600));
+            g.drawText (noteName (n.midi), r.reduced (5.0f, 0.0f), juce::Justification::centredLeft, false);
+        }
+    }
+    if (! live) return;
+    // the pitch you're singing, as a line through the rows (a row's middle is the note in tune)
+    g.setColour (Theme::blue.withAlpha (0.9f));
+    for (auto& seg : hum->trace)
+    {
+        juce::Path p;
+        bool first = true;
+        for (auto& pt : seg)
+        {
+            const float x = (float) beatToX (pt.x - cs);
+            const float y = (float) noteToY (0) - (pt.y - 0.5f) * (float) rowH;
+            if (first) p.startNewSubPath (x, y); else p.lineTo (x, y);
+            first = false;
+        }
+        g.strokePath (p, juce::PathStrokeType (2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    }
+    // where the take is now
+    if (hum->headBeat >= 0)
+    {
+        const int hx = beatToX (hum->headBeat - cs);
+        g.setColour (Theme::rec);
+        g.fillRect (hx, grid.getY(), 1, grid.getHeight());
+    }
 }
 
 void PianoRoll::quantize()
@@ -739,6 +870,8 @@ void PianoRoll::paint (juce::Graphics& g)
             g.drawText (noteName (n->getNoteNumber() + (sel && mode == Mode::move ? dPitch : 0)), r.reduced (5.0f, 0.0f), juce::Justification::centredLeft, false);
         }
     }
+    if (hum != nullptr && hum->isVisible())
+        paintHumTake (g, grid, cs);
     if (mode == Mode::box || mode == Mode::erase)
     {
         // .band
@@ -1290,6 +1423,12 @@ void PianoRoll::transposeSelected (int semitones)
 
 bool PianoRoll::keyPressed (const juce::KeyPress& k)
 {
+    // Hum to MIDI open: Escape closes it (a take not kept is dropped), Enter keeps the take
+    if (hum != nullptr && hum->isVisible())
+    {
+        if (k == juce::KeyPress::escapeKey) { closeHum(); return true; }
+        if (k == juce::KeyPress::returnKey && hum->hasTake() && ! hum->isRecording()) { hum->keepTake(); return true; }
+    }
     // 1, 2, 3: the roll's own tools while the roll is the active area (4, the arrangement's split, does nothing here)
     const bool numberPad = k.getKeyCode() >= juce::KeyPress::numberPad0 && k.getKeyCode() <= juce::KeyPress::numberPad9;
     if (! k.getModifiers().isAnyModifierKeyDown() && ! numberPad)          // (the number pad jumps to markers)
@@ -1350,4 +1489,24 @@ bool PianoRoll::keyPressed (const juce::KeyPress& k)
         && getTopLevelComponent()->getName().startsWith ("Piano roll"))
         return onOtherKey && onOtherKey (k);          // popped out: pass the rest on (the main window can't see these keys)
     return false;
+}
+
+void PianoRoll::keepHum (const std::vector<hum::Placed>& notes)
+{
+    if (clip == nullptr || notes.empty()) return;
+    const double cs = contentStart();
+    std::vector<NoteCopy> copies;
+    const double at = notes.front().beat - cs;
+    for (auto& n : notes) copies.push_back ({ n.midi, n.beat - notes.front().beat, n.length, 100 });
+    if (at < 0) return;                        // (the bar is never before the part)
+    view.session.mark ("Hum to MIDI");
+    selected = putNotes (*clip, copies, at, 0, um(), view.endTime());
+    lastHeard = -1;
+    // bring the notes into view if they're off the top or bottom
+    int lo = 127, hi = 0;
+    for (auto& n : notes) { lo = juce::jmin (lo, n.midi); hi = juce::jmax (hi, n.midi); }
+    const int rows = juce::jmax (1, gridArea().getHeight() / rowH);
+    if (hi > topNote || lo < topNote - rows + 1)
+        topNote = juce::jlimit (juce::jlimit (0, 127, rows - 1), 127, (lo + hi) / 2 + rows / 2);
+    repaint();
 }

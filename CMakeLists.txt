@@ -109,6 +109,7 @@ target_sources(${APP_TARGET} PRIVATE
     Source/UI/Arrangement.cpp
     Source/UI/TrackHeaders.cpp
     Source/UI/PianoRoll.cpp
+    Source/UI/HumPanel.cpp
     Source/UI/AudioEditor.cpp
     Source/UI/Dialogs.cpp
     Source/UI/Mixer.cpp
