@@ -52,6 +52,19 @@ A map of where every track sits in the mix. Open it with the **Mix Map** button 
 - **S** shows only that folder or track (several at once: drums and guitars), the **eye** hides it. Click an orb or a track to select it (in the DAW too): its sound's shape is drawn around it, and the bar at the bottom shows its level, pan, volume, reverb, depth and frequency.
 - Play / stop and the position are in the map's top bar; Space works too.
 
+## Hum to MIDI
+
+Hum, sing or play a melody and get it as notes. The **Hum** button in the piano roll's bar opens it, for the part you have open.
+
+- **Input:** the interface channel to listen to (a mic, or a guitar or bass plugged straight in). It needs no track, no arming and no plugin.
+- **Listen for: Voice or Guitar.** They are heard differently, so pick the one it is (it is remembered):
+  - **Voice** (humming or singing): a voice slides into notes, wobbles and is rarely in tune with a piano. How flat or sharp you are is worked out and taken off first, a slide or vibrato is not a run of notes, and the same note sung again ("da da da") is told by the gap between the syllables.
+  - **Guitar** (guitar or bass, one note at a time): notes can be short and low (down to a low D on an eight-string or a five-string bass), a new pick on the same note is a new note, a hammer-on changes note without one, and a string still ringing under the next note isn't a note of its own.
+- **Start at bar** and **Snap to grid:** the first note lands on that bar, the rest where they came after it at the project's tempo, every start and end on the nearest line of that grid. Both can still be changed after Stop, and so can Voice / Guitar: the same take is heard again the other way.
+- **Record**, then hum or play. The notes show in the roll as you go, with a line for the pitch it hears, and the note name and how many cents off you are in the panel. **Stop**, then **Keep** (the notes go in the part as one undo step; Enter does it too) or **Again**. Escape, or opening another part, drops the take.
+- It listens to the whole take, not split seconds: a note has to last to count, a wobble in level or a breath isn't one, the room's hum isn't one, and much quieter sounds than the notes you played (a string buzzing along, a finger lifting off) are left out. So let a note sound for a moment, and play or sing one note at a time: chords and two strings held together on purpose are not for this.
+- Works best: a clean signal (the guitar's own, before any amp plugin), the level meter moving well clear of the left end and not into the red.
+
 ## Stock plugins
 
 Obsidian's own effects, in the browser with the other plugins (their square is the gem's colour) and in their usual groups. They load instantly, never need scanning, and their settings, automation and windows work like any plugin's.

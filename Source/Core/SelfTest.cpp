@@ -1404,42 +1404,154 @@ int runSelfTest (te::Engine& engine, juce::PropertiesFile& props)
     }
 
     // ---- Hum to MIDI: notes found in a hummed melody and a guitar riff, the singer's tuning taken off, and every
-    // note's start and end snapped to the nearest line of the chosen grid
+    // note's start and end snapped to the nearest line of the chosen grid. Then the takes that go wrong for real:
+    // strings ringing over each other, picks that click, low strings with a weak fundamental, one long note that
+    // wobbles, a voice that glides, has vibrato and is flat, "da da da", and nobody playing at all.
     {
         using hum::test::Want;
-        auto find = [] (const std::vector<float>& x, double sr)
+        const auto V = hum::Mode::voice, G = hum::Mode::guitar;
+        struct Heard { std::vector<hum::Note> notes; float tuning = 0; };
+        auto find = [] (const std::vector<float>& x, double sr, hum::Mode m)
         {
             hum::Analyzer a;
+            a.setMode (m);
             a.prepare (sr);
             for (size_t i = 0; i < x.size(); i += 512) a.push (x.data() + i, (int) std::min ((size_t) 512, x.size() - i));
             a.finish();
-            return a.notes;
+            return Heard { a.notes, a.tuning() };
         };
         auto pitches = [] (const std::vector<hum::Note>& n)
         {
-            const float tune = hum::tuningOf (n);
             juce::StringArray s;
-            for (auto& x : n) s.add (juce::String ((int) std::lround (x.pitch - tune)));
+            for (auto& x : n) s.add (juce::String (x.midi));
             return s.joinIntoString (" ");
+        };
+        auto wanted = [] (const std::vector<Want>& w)
+        {
+            juce::StringArray s;
+            for (auto& x : w) s.add (juce::String ((int) std::lround (x.midi)));
+            return s.joinIntoString (" ");
+        };
+        auto late = [] (const std::vector<hum::Note>& got, const std::vector<Want>& w)           // the worst start, in ms (9999: not the same notes)
+        {
+            double worst = 0;
+            if (got.size() != w.size()) return 9999;
+            for (size_t i = 0; i < got.size(); ++i) worst = std::max (worst, std::abs (got[i].start - w[i].start));
+            return juce::roundToInt (worst * 1000);
         };
         const std::vector<Want> tune { { 0.30, 0.40, 64 }, { 0.80, 0.40, 67 }, { 1.30, 0.40, 69 }, { 1.80, 0.90, 67 },
                                        { 2.90, 0.30, 64 }, { 3.30, 0.30, 62 }, { 3.70, 0.80, 60 }, { 4.70, 0.25, 64.4 } };
         for (double sr : { 44100.0, 48000.0, 96000.0 })
         {
-            auto got = find (hum::test::humming (tune, sr, 5.4, 7), sr);
-            double worst = 0;
-            if (got.size() == tune.size()) for (size_t i = 0; i < got.size(); ++i) worst = std::max (worst, std::abs (got[i].start - tune[i].start));
-            check (pitches (got) == "64 67 69 67 64 62 60 64" && worst < 0.05,
+            const auto got = find (hum::test::humming (tune, sr, 5.4, 7), sr, V).notes;
+            check (pitches (got) == "64 67 69 67 64 62 60 64" && late (got, tune) < 50,
                    "hum to MIDI: a hummed melody at " + juce::String ((int) sr) + " Hz (" + pitches (got) + ", starts within "
-                   + juce::String (juce::roundToInt (worst * 1000)) + " ms)");
+                   + juce::String (late (got, tune)) + " ms)");
         }
         {
-            auto got = find (hum::test::guitar ({ { 0.2, 0.3, 40 }, { 0.5, 0.3, 43 }, { 0.8, 0.3, 45 }, { 1.1, 0.3, 45 }, { 1.4, 0.6, 52 } }, 48000.0, 2.4, 3), 48000.0);
+            const auto x = hum::test::guitar ({ { 0.2, 0.3, 40 }, { 0.5, 0.3, 43 }, { 0.8, 0.3, 45 }, { 1.1, 0.3, 45 }, { 1.4, 0.6, 52 } }, 48000.0, 2.4, 3);
+            const auto got = find (x, 48000.0, G).notes, asVoice = find (x, 48000.0, V).notes;
             check (pitches (got) == "40 43 45 45 52", "hum to MIDI: a guitar riff, the same note picked twice (" + pitches (got) + ")");
+            // (a voice has no pick: the same pitch going on is one note unless the sound all but stops between)
+            check (pitches (asVoice) == "40 43 45 52", "hum to MIDI: Voice and Guitar listen differently: the riff heard as a voice (" + pitches (asVoice) + ")");
         }
         {
-            auto quiet = find (hum::test::humming ({}, 48000.0, 2.0, 5), 48000.0);
-            check (quiet.empty(), "hum to MIDI: no notes from a quiet room with mains hum");
+            bool quiet = true;
+            for (auto m : { V, G }) quiet = quiet && find (hum::test::humming ({}, 48000.0, 2.0, 5), 48000.0, m).notes.empty();
+            check (quiet, "hum to MIDI: no notes from a quiet room with mains hum");
+        }
+        // a riff across strings: each note rings on under the next for a tenth of a second (two notes at once), every
+        // pick clicks. Nothing between the frets, nothing far below, no note twice.
+        const std::vector<Want> riff { { 0.30, 0.25, 40 }, { 0.55, 0.25, 43 }, { 0.80, 0.25, 45 }, { 1.05, 0.25, 45 }, { 1.30, 0.5, 47 },
+                                       { 1.80, 0.25, 52 }, { 2.05, 0.25, 50 }, { 2.30, 0.25, 47 }, { 2.55, 0.9, 45 } };
+        for (double sr : { 44100.0, 48000.0, 96000.0 })
+        {
+            const auto got = find (hum::test::plucked (riff, sr, 3.9, 2, 0.10), sr, G).notes;
+            check (pitches (got) == wanted (riff) && late (got, riff) <= 40,
+                   "hum to MIDI: a riff with strings ringing over each other at " + juce::String ((int) sr) + " Hz (" + pitches (got) + ", starts within "
+                   + juce::String (late (got, riff)) + " ms)");
+        }
+        {
+            // bass and low tunings, the fundamental all but missing: the note, not an octave above it
+            const std::vector<Want> low { { 0.30, 0.5, 28 }, { 0.80, 0.5, 31 }, { 1.30, 0.5, 33 }, { 1.80, 0.25, 33 }, { 2.05, 0.25, 35 }, { 2.30, 0.9, 40 } };
+            const auto got = find (hum::test::plucked (low, 48000.0, 3.7, 3, 0.05, true), 48000.0, G).notes;
+            check (pitches (got) == wanted (low) && late (got, low) <= 40, "hum to MIDI: low strings with a weak fundamental (" + pitches (got) + ")");
+            // one note left to ring for three seconds, its level wobbling: one note
+            const std::vector<Want> held { { 0.40, 3.2, 52 } };
+            const auto one = find (hum::test::plucked (held, 48000.0, 4.2, 4), 48000.0, G).notes;
+            check (one.size() == 1 && one.front().midi == 52 && one.front().end - one.front().start > 2.5,
+                   "hum to MIDI: a note left ringing is one note (" + pitches (one) + ")");
+            const std::vector<Want> lead { { 0.30, 0.2, 64 }, { 0.50, 0.2, 67 }, { 0.70, 0.2, 69 }, { 0.90, 0.2, 71 }, { 1.10, 0.4, 72 }, { 1.50, 0.2, 76 },
+                                           { 1.70, 0.2, 74 }, { 1.90, 0.8, 72 } };
+            const auto fast = find (hum::test::plucked (lead, 44100.0, 3.2, 5, 0.03), 44100.0, G).notes;
+            check (pitches (fast) == wanted (lead) && late (fast, lead) <= 40, "hum to MIDI: a quick lead line (" + pitches (fast) + ")");
+        }
+        {
+            // through an overdrive before the interface: every note squashed to the same level, and the hum brought
+            // up with it; a low riff the same way; and a take recorded far too quiet, the room as loud as ever.
+            // (Each of these gave notes that were never played before: the hum as a low note, notes cut in pieces.)
+            auto driven = hum::test::plucked (riff, 48000.0, 3.9, 2, 0.04);
+            for (auto& v : driven) v = 0.5f * std::tanh (12.0f * v);
+            const auto a = find (driven, 48000.0, G).notes;
+            const std::vector<Want> chug { { 0.30, 0.25, 33 }, { 0.55, 0.25, 33 }, { 0.80, 0.25, 36 }, { 1.05, 0.25, 33 }, { 1.30, 0.5, 38 }, { 1.80, 0.25, 40 }, { 2.05, 0.9, 33 } };
+            auto heavy = hum::test::plucked (chug, 44100.0, 3.4, 3, 0.02, true);
+            for (auto& v : heavy) v = 0.5f * std::tanh (10.0f * v);
+            const auto b = find (heavy, 44100.0, G).notes;
+            const auto c = find (hum::test::plucked (riff, 96000.0, 3.9, 4, 0.04, false, 0.008f), 96000.0, G).notes;
+            check (pitches (a) == wanted (riff) && pitches (b) == wanted (chug) && pitches (c) == wanted (riff),
+                   "hum to MIDI: an overdriven riff, a low one, and a very quiet take: the notes played and no others (" + pitches (a) + "; " + pitches (b) + "; " + pitches (c) + ")");
+        }
+        {
+            // two phrases with a breath between, sliding up into each, gliding from note to note, vibrato on the held
+            // ones: seven notes, whether the singer is in tune, a third of a semitone flat or sharp - and how far off
+            // they are is found (so the notes aren't one too low)
+            const std::vector<Want> song { { 0.50, 0.45, 57 }, { 0.95, 0.45, 60 }, { 1.40, 0.90, 62 }, { 2.70, 0.45, 60 }, { 3.15, 0.45, 59 },
+                                           { 3.60, 0.45, 57 }, { 4.05, 1.10, 55 } };
+            bool ok = true;
+            juce::StringArray said;
+            for (double off : { 0.0, -0.35, 0.3 })
+            {
+                const auto h = find (hum::test::sung (song, 48000.0, 5.7, 6, off), 48000.0, V);
+                ok = ok && pitches (h.notes) == wanted (song) && late (h.notes, song) <= 80 && std::abs (h.tuning - off) < 0.15;
+                said.add (pitches (h.notes) + " at " + juce::String (h.tuning, 2));
+            }
+            check (ok, "hum to MIDI: a sung melody with slides, glides and vibrato, in tune, flat and sharp (" + said.joinIntoString ("; ") + ")");
+            // the same note sung again and again: told apart by the consonants
+            const std::vector<Want> dada { { 0.50, 0.40, 60 }, { 0.90, 0.40, 60 }, { 1.30, 0.40, 60 }, { 1.70, 0.40, 62 }, { 2.10, 0.40, 62 }, { 2.50, 0.90, 64 } };
+            const auto got = find (hum::test::sung (dada, 44100.0, 3.9, 7, 0.1, true), 44100.0, V).notes;
+            check (pitches (got) == wanted (dada) && late (got, dada) <= 80, "hum to MIDI: \"da da da\" on one note is three notes (" + pitches (got) + ")");
+        }
+        {
+            // nobody playing: hum, hiss, a hand thumping the strings, clicks
+            juce::StringArray heard;
+            for (double sr : { 44100.0, 96000.0 })
+                for (auto m : { V, G })
+                    if (auto n = find (hum::test::nobody (sr, 4.0, 8), sr, m).notes; ! n.empty()) heard.add (pitches (n));
+            check (heard.isEmpty(), "hum to MIDI: thumps, clicks and hum with nobody playing give no notes (" + heard.joinIntoString ("; ") + ")");
+        }
+        {
+            // what shows while recording is what Stop gives: worked out again and again as the sound comes in, the
+            // notes are the same as when it is all heard at once; and a take can be heard again the other way
+            const auto x = hum::test::plucked (riff, 48000.0, 3.9, 2, 0.10);
+            hum::Analyzer a;
+            a.setMode (G);
+            a.prepare (48000.0);
+            bool grew = false;
+            for (size_t i = 0; i < x.size(); i += 1600)
+            {
+                a.push (x.data() + i, (int) std::min ((size_t) 1600, x.size() - i));
+                a.decode();
+                grew = grew || (i < x.size() / 2 && a.notes.size() >= 3 && a.notes.size() < riff.size());
+            }
+            a.finish();
+            const auto live = pitches (a.notes);
+            a.setMode (V);
+            a.finish();
+            const auto other = a.notes.size();
+            a.setMode (G);
+            a.finish();
+            check (grew && live == wanted (riff) && pitches (a.notes) == live && other > 0 && other < riff.size(),
+                   "hum to MIDI: the notes build up while recording, end as the same take, and can be heard again as Voice or Guitar");
         }
         // the grid: at 120 BPM an eighth is 0.25 s. A note a bit short reaches the next line, a bit long ends on the
         // line before; starts go to the nearest line; nothing is shorter than one step; the first note is on the bar

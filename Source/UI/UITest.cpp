@@ -534,6 +534,7 @@ private:
                     if (auto* part = session.createMidiClip (*ht, { ts.toTime (te::BeatPosition::fromBeats (4.0)), ts.toTime (te::BeatPosition::fromBeats (12.0)) }))
                     {
                         session.settings.removeValue ("humGrid");
+                        session.settings.removeValue ("humMode");
                         mc.setBottomTab (2);
                         mc.setRollClip (part);
                         auto& r = mc.roll;
@@ -604,6 +605,22 @@ private:
                             hp->barDown.onClick();
                             hp->barDown.onClick();                  // (never before the part)
                             check (moved && hp->startBar == 2, "hum to MIDI: the start bar moves the take, never before the part");
+                            // Voice / Guitar: starts on Voice; the switch sits in the panel between the input and the bar,
+                            // clear of both; a finished take is heard again the other way (the same four notes here)
+                            const bool startsVoice = hp->voiceBtn.isPressed() && ! hp->guitarBtn.isPressed() && hp->analyzer.getMode() == hum::Mode::voice;
+                            const bool placed = hp->voiceBtn.isVisible() && hp->guitarBtn.isVisible()
+                                                && hp->getLocalBounds().contains (hp->voiceBtn.getBounds()) && hp->getLocalBounds().contains (hp->guitarBtn.getBounds())
+                                                && hp->voiceBtn.getRight() <= hp->guitarBtn.getX() && hp->voiceBtn.getWidth() >= 50 && hp->guitarBtn.getWidth() >= 50
+                                                && hp->voiceBtn.getY() >= hp->inputBox.getBottom() && hp->voiceBtn.getBottom() <= hp->barDown.getY();
+                            hp->guitarBtn.onClick();
+                            const bool asGuitar = hp->guitarBtn.isPressed() && ! hp->voiceBtn.isPressed() && hp->analyzer.getMode() == hum::Mode::guitar
+                                                  && session.settings.getValue ("humMode") == "guitar" && hp->hasTake() && ! hp->isRecording()
+                                                  && say() == "64@4.00+1.00 67@5.00+1.00 69@6.00+0.50 67@6.50+2.25" && hp->mainBtn.text == "Keep 4 notes";
+                            hp->voiceBtn.onClick();
+                            check (startsVoice && placed && asGuitar && hp->voiceBtn.isPressed() && hp->analyzer.getMode() == hum::Mode::voice
+                                       && session.settings.getValue ("humMode") == "voice" && say() == "64@4.00+1.00 67@5.00+1.00 69@6.00+0.50 67@6.50+2.25",
+                                   "hum to MIDI: Voice / Guitar in the panel: a finished take is heard again the other way (starts on Voice "
+                                   + juce::String ((int) startsVoice) + ", placed " + juce::String ((int) placed) + ", as guitar " + juce::String ((int) asGuitar) + ": " + say() + ")");
                             const auto done = hp->createComponentSnapshot (hp->getLocalBounds(), true, 1.0f);
                             auto& seq = part->getSequence();
                             const int before = seq.getNumNotes();
@@ -645,8 +662,24 @@ private:
                             r.openHum();
                             if (hp->channel.load() < 0) hp->mainBtn.onClick();
                             const bool safe = hp->channel.load() >= 0 || ! hp->isRecording();
+                            hp->guitarBtn.onClick();                // (with no take: only the choice changes)
                             r.closeHum();
                             check (safe && ! hp->isVisible(), "hum to MIDI: with no input, Record waits and the panel closes cleanly");
+                            // Voice / Guitar is remembered; and the same riff is five notes as a guitar (the same note
+                            // picked twice), four as a voice
+                            r.openHum();
+                            const bool remembered = hp->guitarBtn.isPressed() && ! hp->voiceBtn.isPressed() && hp->analyzer.getMode() == hum::Mode::guitar;
+                            const auto riff = hum::test::guitar ({ { 0.2, 0.3, 40 }, { 0.5, 0.3, 43 }, { 0.8, 0.3, 45 }, { 1.1, 0.3, 45 }, { 1.4, 0.6, 52 } }, sr, 2.4, 3);
+                            for (size_t i = 0; i < riff.size(); i += 480) hp->testFeed (riff.data() + i, (int) std::min ((size_t) 480, riff.size() - i), sr);
+                            hp->testStop();
+                            const auto picked = hp->take.size();
+                            hp->voiceBtn.onClick();
+                            const auto hummed = hp->take.size();
+                            r.closeHum();
+                            session.settings.removeValue ("humMode");
+                            check (remembered && picked == 5 && hummed == 4,
+                                   "hum to MIDI: the choice is remembered, and a riff with a note picked twice is " + juce::String ((int) picked)
+                                   + " notes as Guitar, " + juce::String ((int) hummed) + " as Voice");
                         }
                         mc.setRollClip (nullptr);
                     }

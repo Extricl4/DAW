@@ -30,8 +30,12 @@ void HumButton::paint (juce::Graphics& g)
 HumPanel::HumPanel (ViewState& v) : view (v), adm (v.session.engine.getDeviceManager().deviceManager)
 {
     setOpaque (false);
-    for (auto* c : std::initializer_list<juce::Component*> { &inputBox, &gridBox, &closeBtn, &barDown, &barUp, &mainBtn })
+    for (auto* c : std::initializer_list<juce::Component*> { &inputBox, &gridBox, &closeBtn, &barDown, &barUp, &mainBtn, &voiceBtn, &guitarBtn })
         addAndMakeVisible (c);
+    voiceBtn.setTooltip ("Humming or singing");
+    guitarBtn.setTooltip ("Guitar or bass, one note at a time");
+    voiceBtn.onClick = [this] { setMode (hum::Mode::voice); };
+    guitarBtn.onClick = [this] { setMode (hum::Mode::guitar); };
     addChildComponent (againBtn);
     Theme::setKind (inputBox, "ssel");
     Theme::setKind (gridBox, "fsel");
@@ -53,6 +57,7 @@ HumPanel::HumPanel (ViewState& v) : view (v), adm (v.session.engine.getDeviceMan
         grid = gridBeats[i];
         view.session.settings.setValue ("humGrid", i);
         update();
+        layoutButtons();                // (two notes on one grid line are one: "Keep 7 notes" follows)
         if (onChanged) onChanged();
     };
     closeBtn.setTooltip ("Close");
@@ -95,6 +100,9 @@ void HumPanel::open (double partStartBeat, double, double rollGrid)
     }
     gridBox.setSelectedItemIndex (gi, juce::dontSendNotification);
     grid = gridBeats[gi];
+    analyzer.setMode (view.session.settings.getValue ("humMode") == "guitar" ? hum::Mode::guitar : hum::Mode::voice);
+    voiceBtn.setPressed (analyzer.getMode() == hum::Mode::voice);
+    guitarBtn.setPressed (analyzer.getMode() == hum::Mode::guitar);
     refreshInputs();
     if (! listening) { adm.addAudioCallback (this); listening = true; }
     state = State::idle;
@@ -144,8 +152,23 @@ void HumPanel::refreshInputs()
         inputBox.setSelectedItemIndex (sel, juce::dontSendNotification);
         channel = inputs[(size_t) sel].index;
     }
-    mainBtn.setEnabled (! inputs.empty() || state != State::idle);
+    mainBtn.setEnabled (state == State::idle ? ! inputs.empty() : state == State::recording || ! take.empty());
     mainBtn.repaint();
+}
+
+void HumPanel::setMode (hum::Mode m)
+{
+    view.session.settings.setValue ("humMode", m == hum::Mode::guitar ? "guitar" : "voice");
+    voiceBtn.setPressed (m == hum::Mode::voice);
+    guitarBtn.setPressed (m == hum::Mode::guitar);
+    if (analyzer.getMode() == m) return;
+    analyzer.setMode (m);
+    if (state == State::idle) return;
+    // the take so far (or the finished one), heard again the other way
+    if (state == State::recording) decode (true); else analyzer.finish();
+    update();
+    layoutButtons();
+    if (onChanged) onChanged();
 }
 
 double HumPanel::firstBeat() const
@@ -169,6 +192,7 @@ void HumPanel::startRecording()
     }
     analyzer.prepare (rate);
     recordedSec = 0;
+    nextDecodeMs = 0;
     take.clear(); trace.clear(); headBeat = -1;
     state = State::recording;
     capturing = true;
@@ -184,13 +208,24 @@ void HumPanel::stopRecording()
     analyzer.finish();
     state = State::done;
     update();
-    if (take.empty()) state = State::idle;     // nothing heard: back to Record
+    // nothing heard, either way of listening: back to Record. (Nothing this way only: the take stays, for the other.)
+    if (take.empty())
+    {
+        const auto was = analyzer.getMode();
+        analyzer.setMode (was == hum::Mode::voice ? hum::Mode::guitar : hum::Mode::voice);
+        analyzer.finish();
+        const bool other = ! analyzer.notes.empty();
+        analyzer.setMode (was);
+        analyzer.finish();
+        if (! other) state = State::idle;
+    }
     layoutButtons();
     if (onChanged) onChanged();
 }
 
 void HumPanel::keep()
 {
+    if (take.empty()) return;
     auto notes = take;
     close();
     if (onKeep && ! notes.empty()) onKeep (notes);
@@ -211,17 +246,27 @@ void HumPanel::testFeed (const float* x, int n, double sampleRate)
     }
     analyzer.push (x, n);
     recordedSec += n / sampleRate;
+    decode (true);
     update();
     if (onChanged) onChanged();
+}
+
+// The notes are worked out again from everything heard so far (so what shows while recording is what Stop gives).
+// That takes longer the longer the take is (a few thousandths of a second per minute of it), so it is done as often
+// as leaves it a tenth of the time: every tick at first, a few times a second ten minutes in.
+void HumPanel::decode (bool now)
+{
+    const double t = juce::Time::getMillisecondCounterHiRes();
+    if (! now && t < nextDecodeMs) return;
+    analyzer.decode();
+    nextDecodeMs = t + 10.0 * (juce::Time::getMillisecondCounterHiRes() - t);
 }
 
 void HumPanel::update()
 {
     take.clear(); trace.clear(); headBeat = -1;
     if (state == State::idle) return;
-    auto notes = analyzer.notes;
-    if (analyzer.sounding())
-        if (auto c = analyzer.current(); c.midi >= 0 && c.end - c.start >= 0.06) notes.push_back (c);
+    const auto& notes = analyzer.notes;             // (the one still sounding is the last of them)
     if (notes.empty()) return;
     const double first = firstBeat();
     const double bpm = juce::jmax (1.0, view.tempo().getBpmAt (view.toTime (first)));
@@ -229,13 +274,12 @@ void HumPanel::update()
     if (state != State::recording) return;
     // the pitch line: from just before the first note, in step with the notes (and the singer's own tuning taken off)
     const double t0 = notes.front().start, perSec = bpm / 60.0;
-    const float tune = hum::tuningOf (notes);
     std::vector<juce::Point<float>> seg;
     for (auto& f : analyzer.frames)
     {
         if (f.t < t0 - 0.15) continue;
         if (f.midi < 0) { if (seg.size() > 1) trace.push_back (std::move (seg)); seg.clear(); continue; }
-        seg.push_back ({ (float) (first + (f.t - t0) * perSec), f.midi - tune });
+        seg.push_back ({ (float) (first + (f.t - t0) * perSec), f.midi - f.tune });
     }
     if (seg.size() > 1) trace.push_back (std::move (seg));
     headBeat = first + (analyzer.nowSec() - t0) * perSec;
@@ -265,6 +309,7 @@ void HumPanel::timerCallback()
         if (deviceLost.exchange (false) || ! isShowing()) { stopRecording(); return; }   // the interface went away, or the roll did
         drain();
         if (recordedSec > 600) { stopRecording(); return; }      // ten minutes is a take
+        decode (false);
         update();
         mainBtn.sub = juce::String ((int) recordedSec / 60) + ":" + juce::String ((int) recordedSec % 60).paddedLeft ('0', 2);
         mainBtn.repaint();
@@ -309,7 +354,7 @@ void HumPanel::audioDeviceStopped()
 //==============================================================================
 int HumPanel::preferredHeight() const
 {
-    return 14 + 26 + 12 + 14 + 6 + 32 + 6 + 4 + 12 + 62 + 12 + 38 + 14;
+    return 14 + 26 + 12 + 14 + 6 + 32 + 6 + 4 + 12 + 26 + 10 + 62 + 12 + 38 + 14;
 }
 
 void HumPanel::layoutButtons()
@@ -318,7 +363,7 @@ void HumPanel::layoutButtons()
     mainBtn.text = state == State::idle ? "Record" : state == State::recording ? "Stop" : "Keep " + juce::String ((int) take.size()) + (take.size() == 1 ? " note" : " notes");
     mainBtn.sub = state == State::recording ? "0:00" : "";
     mainBtn.setTooltip (state == State::idle ? "Start listening: hum or play" : state == State::recording ? "Stop" : "Put these notes in the part");
-    mainBtn.setEnabled (state != State::idle || ! inputs.empty());
+    mainBtn.setEnabled (state == State::idle ? ! inputs.empty() : state == State::recording || ! take.empty());
     againBtn.setVisible (state == State::done);
     inputBox.setEnabled (state != State::recording && ! inputs.empty());
     // while recording, the note being sung takes the place of the bar and the grid
@@ -340,6 +385,14 @@ void HumPanel::resized()
     r.removeFromTop (6);
     meterArea = r.removeFromTop (4);
     r.removeFromTop (12);
+    modeRow = r.removeFromTop (26);
+    {
+        // Voice | Guitar: two halves of one box at the right, as wide as the bar and grid boxes below it
+        auto box = modeRow.withLeft (modeRow.getRight() - 132).reduced (2);
+        voiceBtn.setBounds (box.removeFromLeft (box.getWidth() / 2));
+        guitarBtn.setBounds (box);
+    }
+    r.removeFromTop (10);
     auto mid = r.removeFromTop (62);
     liveArea = state == State::recording ? mid : juce::Rectangle<int>();
     barRow = mid.removeFromTop (26);
@@ -381,6 +434,15 @@ void HumPanel::paint (juce::Graphics& g)
     g.setColour (Theme::dim);
     g.setFont (Theme::font (11.5f, 600));
     g.drawText ("Input", inputLabel, juce::Justification::centredLeft, false);
+    g.drawText ("Listen for", modeRow, juce::Justification::centredLeft, false);
+    {
+        auto box = modeRow.withLeft (modeRow.getRight() - 132).toFloat();
+        g.setColour (Theme::field);
+        g.fillRoundedRectangle (box, 6.0f);
+        g.setColour (Theme::line);
+        g.drawRoundedRectangle (box.reduced (0.5f), 6.0f, 1.0f);
+        g.setColour (Theme::dim);
+    }
     if (state != State::recording)
     {
         g.drawText ("Start at bar", barRow, juce::Justification::centredLeft, false);
@@ -429,7 +491,7 @@ void HumPanel::paint (juce::Graphics& g)
             if (c.midi >= 0)
             {
                 note = nameOf (c.midi);
-                const int ct = juce::roundToInt ((c.pitch - hum::tuningOf (analyzer.notes) - c.midi) * 100.0f);
+                const int ct = juce::jlimit (-50, 50, juce::roundToInt ((c.pitch - analyzer.tuning() - c.midi) * 100.0f));
                 cents = (ct >= 0 ? "+" : juce::String::fromUTF8 ("\xe2\x88\x92")) + juce::String (std::abs (ct)) + " ct";
             }
         }

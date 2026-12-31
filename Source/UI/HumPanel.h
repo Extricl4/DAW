@@ -15,9 +15,11 @@ struct HumButton : juce::Component, juce::SettableTooltipClient
     static int widthFor();
 };
 
-// Hum to MIDI, the panel the piano roll's Hum button opens: choose the input (a mic, or a guitar), the bar the
-// notes start on and the grid they snap to, then Record and hum (or play). The notes appear in the roll as you go,
-// with a line showing the pitch you're singing; Stop, then Keep (they go in the part, one undo step) or Again.
+// Hum to MIDI, the panel the piano roll's Hum button opens: choose the input (a mic, or a guitar), what it is
+// (Voice or Guitar: they are listened to differently, see HumToMidi.h), the bar the notes start on and the grid
+// they snap to, then Record and hum (or play). The notes appear in the roll as you go, with a line showing the
+// pitch you're singing; Stop, then Keep (they go in the part, one undo step) or Again. Voice / Guitar can still be
+// changed after Stop: the same take is heard again the other way.
 // It listens to the audio interface directly, so it needs no track, no arming and no plugin.
 class HumPanel : public juce::Component,
                  private juce::Timer,
@@ -75,8 +77,10 @@ private:
     hum::Analyzer analyzer;
     int startBar = 1, firstBar = 1;
     double grid = 0.25, recordedSec = 0;
+    double nextDecodeMs = 0;                        // (a long take is worked out less often: see decode())
 
     juce::ComboBox inputBox, gridBox;
+    DButton voiceBtn { DButton::Kind::seg, "Voice" }, guitarBtn { DButton::Kind::seg, "Guitar" };
     DButton closeBtn { DButton::Kind::cbtn, {}, Theme::Icons::x };
     DButton barDown { DButton::Kind::ib, {}, "M6 12h12" }, barUp { DButton::Kind::ib, {}, Theme::Icons::plus };
     struct Action : juce::Component, juce::SettableTooltipClient
@@ -90,13 +94,15 @@ private:
         void mouseExit (const juce::MouseEvent&) override  { repaint(); }
     };
     Action mainBtn, againBtn;
-    juce::Rectangle<int> inputLabel, meterArea, barRow, gridRow, liveArea, header;
+    juce::Rectangle<int> inputLabel, meterArea, modeRow, barRow, gridRow, liveArea, header;
 
     void refreshInputs();
     void startRecording();
     void stopRecording();
     void keep();
-    void update();                                  // the take, from what's been heard so far
+    void setMode (hum::Mode);                       // Voice or Guitar (remembered); a take is heard again that way
+    void decode (bool now);                         // the notes, from everything heard so far
+    void update();                                  // the take: those notes, put on the bar and the grid
     void drain();                                   // what the interface sent, into the analyser
     double firstBeat() const;
     void layoutButtons();
