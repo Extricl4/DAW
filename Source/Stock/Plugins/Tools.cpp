@@ -130,73 +130,67 @@ public:
         noteName = midi >= 0 ? juce::String::fromUTF8 (names[midi % 12]) : juce::String ("-");
         octave = midi >= 0 ? juce::String (midi / 12 - 1) : juce::String();
     }
+    // simple on purpose: the note, one straight bar with a needle, and Hz / cents (the needle and cents turn blue in tune)
     void paintStage (juce::Graphics& g) override
     {
         const bool live = midi >= 0, inTune = live && std::abs (shown) < 3.0f;
-        const auto ink = inTune ? C::blue : C::white;
         const float W = (float) getWidth(), cx = W * 0.5f;
-        const int mode = tn.getChoice ("mode");
-        // the note
-        const auto big = inter (96.0f, 600);
-        g.setColour (live ? ink : C::grey4);
+        // the note and its octave
+        const auto big = inter (76.0f, 600), small = inter (22.0f, 600);
+        const juce::String name = live ? noteName : juce::String::fromUTF8 ("\xe2\x80\x93");
+        const int nw = juce::GlyphArrangement::getStringWidthInt (big, name);
+        const float left = cx - (nw + 4.0f + 18.0f) * 0.5f;
+        g.setColour (live ? C::white : C::grey4);
         g.setFont (big);
-        const int nw = juce::GlyphArrangement::getStringWidthInt (big, noteName);
-        g.drawText (noteName, juce::Rectangle<float> (cx - nw * 0.5f - 10, 28, (float) nw + 20, 104), juce::Justification::centred);
-        g.setColour (live ? C::dim : C::grey4); g.setFont (inter (22.0f, 600));
-        g.drawText (octave, juce::Rectangle<float> (cx + nw * 0.5f + 4, 84, 40, 30), juce::Justification::left);
-        // the cents scale: one dot, blue in tune
-        const float x0 = 44, x1 = W - 44, cy = mode == 0 ? 196 : 180;
-        auto X = [&] (float c) { return x0 + (c + 50) / 100.0f * (x1 - x0); };
-        g.setColour (C::line2);
-        g.fillRoundedRectangle (juce::Rectangle<float> (x0, cy - 1.0f, x1 - x0, 2.0f), 1.0f);
-        for (int k = -50; k <= 50; k += 25)
-        {
-            const float hh = k == 0 ? 14.0f : 7.0f;
-            g.setColour (k == 0 ? (inTune ? C::blue : C::mute) : C::grey4);
-            g.fillRoundedRectangle (juce::Rectangle<float> (X ((float) k) - 1.0f, cy - hh, 2.0f, hh * 2.0f), 1.0f);
-        }
-        g.setColour (C::faint); g.setFont (inter (14.0f));
-        g.drawText (juce::String::fromUTF8 ("\xe2\x99\xad"), juce::Rectangle<float> (x0 - 30, cy - 10, 20, 20), juce::Justification::centred);
-        g.drawText (juce::String::fromUTF8 ("\xe2\x99\xaf"), juce::Rectangle<float> (x1 + 10, cy - 10, 20, 20), juce::Justification::centred);
+        g.drawText (name, juce::Rectangle<float> (left, 22, (float) nw + 4, 80), juce::Justification::centredLeft, false);
         if (live)
         {
-            const float x = X (shown);
-            g.setColour ((inTune ? C::blue : C::soft).withAlpha (0.35f));
-            g.fillRoundedRectangle (juce::Rectangle<float> (juce::jmin (x, X (0)), cy - 2.0f, std::abs (x - X (0)), 4.0f), 2.0f);
-            if (inTune) { g.setColour (C::blue.withAlpha (0.18f)); g.fillEllipse (x - 16, cy - 16, 32, 32); }
-            g.setColour (ink);
-            g.fillEllipse (x - 8, cy - 8, 16, 16);
+            g.setColour (C::mute); g.setFont (small);
+            g.drawText (octave, juce::Rectangle<float> (left + nw + 4, 62, 30, 30), juce::Justification::centredLeft, false);
         }
-        // Hz and cents
-        g.setFont (mono (12.0f));
-        g.setColour (live ? C::dim : C::faint);
-        const juce::String line = live ? juce::String (hz, 2) + " Hz   " + (shown >= 0 ? "+" : juce::String::fromUTF8 ("\xe2\x88\x92")) + juce::String (std::abs (shown), 1) + " ct"
-                                       : juce::String ("play a note");
-        g.drawText (line, juce::Rectangle<float> (0, cy + 22, W, 16), juce::Justification::centred);
-        // the strings (guitar / bass)
-        if (mode > 0)
+        // the bar: -50 to +50 cents
+        const float x0 = 44, x1 = W - 44, cy = 142;
+        auto X = [&] (float c) { return x0 + (juce::jlimit (-50.0f, 50.0f, c) + 50.0f) / 100.0f * (x1 - x0); };
+        g.setColour (C::line);
+        g.fillRoundedRectangle (juce::Rectangle<float> (x0, cy - 1.5f, x1 - x0, 3.0f), 1.5f);
+        g.setColour (C::grey4);
+        for (int k : { -50, -25, 25, 50 })
         {
-            static const char* gs[] = { "E", "A", "D", "G", "B", "E" };
-            static const char* bs[] = { "E", "A", "D", "G" };
-            const int count = mode == 1 ? 6 : 4;
-            const float gap = 46.0f, y = 292.0f, startX = cx - gap * (count - 1) * 0.5f;
-            for (int i = 0; i < count; ++i)
-            {
-                const bool on = live && tr.stringIndex == i;
-                const juce::Point<float> c (startX + gap * i, y);
-                g.setColour (on ? (inTune ? C::blue : C::white) : C::grey3);
-                g.drawEllipse (c.x - 15, c.y - 15, 30, 30, on ? 2.0f : 1.2f);
-                g.setColour (on ? (inTune ? C::blue : C::white) : C::faint);
-                g.setFont (inter (13.0f, 600));
-                g.drawText (mode == 1 ? gs[i] : bs[i], juce::Rectangle<float> (c.x - 15, c.y - 15, 30, 30), juce::Justification::centred);
-            }
+            const float hh = std::abs (k) == 50 ? 6.0f : 4.0f;
+            g.fillRect (juce::Rectangle<float> (X ((float) k) - 0.75f, cy - hh, 1.5f, hh * 2.0f));
         }
+        g.setColour (C::grey5);
+        g.fillRect (juce::Rectangle<float> (X (0) - 1.0f, cy - 12.0f, 2.0f, 24.0f));
+        g.setColour (C::faint); g.setFont (inter (13.0f));
+        g.drawText (juce::String::fromUTF8 ("\xe2\x99\xad"), juce::Rectangle<float> (x0 - 32, cy - 10, 20, 20), juce::Justification::centred);
+        g.drawText (juce::String::fromUTF8 ("\xe2\x99\xaf"), juce::Rectangle<float> (x1 + 12, cy - 10, 20, 20), juce::Justification::centred);
+        const auto ink = ! live ? C::grey4 : inTune ? C::blue : C::white;
+        const float x = live ? X (shown) : X (0);
+        if (live)
+        {
+            g.setColour (ink.withAlpha (0.45f));
+            g.fillRoundedRectangle (juce::Rectangle<float> (juce::jmin (x, X (0)), cy - 1.5f, std::abs (x - X (0)), 3.0f), 1.5f);
+        }
+        g.setColour (ink);
+        g.fillRoundedRectangle (juce::Rectangle<float> (x - 2.0f, cy - 13.0f, 4.0f, 26.0f), 2.0f);
+        // Hz and cents
+        const auto f = mono (12.0f, 500);
+        const juce::String hzText = live ? juce::String (hz, 2) + " Hz" : juce::String::fromUTF8 ("\xe2\x80\x93 Hz");
+        const juce::String ctText = live ? (shown >= 0 ? "+" : juce::String::fromUTF8 ("\xe2\x88\x92")) + juce::String (std::abs (shown), 1) + " ct"
+                                         : juce::String::fromUTF8 ("\xe2\x80\x93 ct");
+        const float w1 = (float) juce::GlyphArrangement::getStringWidthInt (f, hzText), w2 = (float) juce::GlyphArrangement::getStringWidthInt (f, ctText);
+        const float tx = cx - (w1 + 22.0f + w2) * 0.5f;
+        g.setFont (f);
+        g.setColour (C::dim);
+        g.drawText (hzText, juce::Rectangle<float> (tx, 166, w1 + 2, 16), juce::Justification::centredLeft, false);
+        g.setColour (inTune ? C::blue : C::soft);
+        g.drawText (ctText, juce::Rectangle<float> (tx + w1 + 22.0f, 166, w2 + 2, 16), juce::Justification::centredLeft, false);
     }
 };
 
 juce::AudioProcessorEditor* Tuner::makeEditor()
 {
-    auto* ed = new Editor (*this, std::make_unique<TunerStage> (*this), 450, 514, 344);
+    auto* ed = new Editor (*this, std::make_unique<TunerStage> (*this), 450, 366, 196);
     ed->seg ("mode");
     ed->dial ("a4", "A4", false, 0, true);
     ed->pill ("mute", "Mute", true);
