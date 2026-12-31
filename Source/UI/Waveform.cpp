@@ -26,6 +26,8 @@ bool draw (juce::Graphics& g, juce::Rectangle<int> area, WavePeaks& wp, const ju
     const double spp = length * sr / area.getWidth();          // file samples in one pixel
     const double s0 = start * sr;                              // file sample at area's left edge
     const juce::int64 total = peaks->length;
+    if (total <= 0)
+        return true;                                           // a file that couldn't be read: nothing to draw
     auto sampleAt = [&] (double x) { return s0 + (x - area.getX()) * spp; };
     auto fadeAt = [&] (double x) { return st.gainAt ? (float) st.gainAt (sampleAt (x) / sr) : 1.0f; };
 

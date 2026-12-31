@@ -17,6 +17,7 @@ static std::atomic<Session*> currentSession { nullptr };
 // from, and whether it monitors. The interface's channels are paired only where a stereo track needs them.
 static const juce::Identifier folderProp ("obsFolder"), foldedProp ("obsFolded");
 static const juce::Identifier stereoProp ("obsStereo"), inputProp ("obsInput"), monitorProp ("obsMonitor");
+static const juce::Identifier liveOffProp ("liveOff");       // (read by the engine: see applyInputs)
 
 static int firstChannelOf (te::InputDeviceInstance* inst)
 {
@@ -40,25 +41,40 @@ Session::~Session()
     engine.getDeviceManager().removeChangeListener (this);
     cancelPendingUpdate();
     stopTimer();
+    inputsRetry.stopTimer();
     if (currentSession == this) currentSession = nullptr;
-    closeEdit();
+    swapEdit ({}, {});
 }
 
-void Session::closeEdit()
+// The project in use is let go, and the next one (if there is one) takes its place in the same breath: the session
+// never points at nothing while the old project is being taken apart. (A plugin may run the app's timers and repaints
+// while it closes. They must find a whole project, not none.)
+void Session::swapEdit (std::unique_ptr<te::Edit> next, const juce::File& nextFile)
 {
-    if (editPtr == nullptr)
+    std::unique_ptr<te::Edit> old;
+    juce::File temp;
+    const auto dir = file.getParentDirectory();
+    const bool wasFresh = fresh;
+    if (editPtr != nullptr)
+    {
+        if (onEditAboutToChange) onEditAboutToChange();       // the UI lets go of clips, tracks and plugins first
+        editPtr->state.removeListener (this);
+        cancelPendingUpdate();
+        inputsRetry.stopTimer();
+        transport().stop (false, true);
+        temp = editPtr->getTempDirectory (false);         // the engine's scratch files for this project
+        old = std::move (editPtr);
+    }
+    editPtr = std::move (next);
+    file = nextFile;
+    fresh = false;
+    if (old == nullptr)
         return;
-    if (onEditAboutToChange) onEditAboutToChange();       // the UI lets go of clips, tracks and plugins first
-    editPtr->state.removeListener (this);
-    cancelPendingUpdate();
-    transport().stop (false, true);
-    auto temp = editPtr->getTempDirectory (false);         // the engine's scratch files for this project
-    editPtr.reset();                                       // plugin windows of the old project close with it
+    old.reset();                                           // plugin windows of the old project close with it
 
     // A new project that was never saved and has nothing recorded or imported in it: don't leave an empty
     // "Untitled" folder behind every time.
-    auto dir = file.getParentDirectory();
-    if (fresh && dir.getParentDirectory() == projectsFolder() && dir.getFileName().startsWith ("Untitled"))
+    if (wasFresh && dir.getParentDirectory() == projectsFolder() && dir.getFileName().startsWith ("Untitled"))
     {
         bool onlyProjectFiles = true;
         for (auto& f : dir.findChildFiles (juce::File::findFiles, true))
@@ -70,7 +86,6 @@ void Session::closeEdit()
                 temp.deleteRecursively();                  // its waveform caches go too
         }
     }
-    fresh = false;
 }
 
 void Session::emergencySave() noexcept
@@ -97,9 +112,7 @@ juce::File Session::lastProject() const
 
 void Session::adopt (std::unique_ptr<te::Edit> newEdit, const juce::File& f)
 {
-    closeEdit();
-    editPtr = std::move (newEdit);
-    file = f;
+    swapEdit (std::move (newEdit), f);
     editPtr->playInStopEnabled = true;        // meters and live input keep running while stopped
     editPtr->setCountInMode ((te::Edit::CountIn) settings.getIntValue ("countIn", 0));
     editPtr->getAutomationRecordManager().setReadingAutomation (true);
@@ -120,6 +133,31 @@ void Session::adopt (std::unique_ptr<te::Edit> newEdit, const juce::File& f)
         ensureHeadroom (t, true);
         if (kindOf (*t) == TrackKind::fx)
             t->setSoloIsolate (true);                     // solo never mutes the effects a soloed track sends to
+    }
+    // an FX track without the stage that takes its bus's sound (a damaged file): it gets one, on a bus of its own
+    for (auto* t : fxTracks())
+        if (busOf (*t) < 0)
+            if (auto ret = editPtr->getPluginCache().createNewPlugin (te::AuxReturnPlugin::xmlTypeName, {}))
+            {
+                if (auto* ar = dynamic_cast<te::AuxReturnPlugin*> (ret.get()))
+                    ar->busNumber = freeBus (t);
+                t->pluginList.insertPlugin (ret, 0, nullptr);
+                editPtr->setAuxBusName (busOf (*t), t->getName());
+            }
+    // two FX tracks on one bus (a copy made before copies got their own): each gets its own, the first keeps it
+    {
+        std::set<int> taken;
+        for (auto* t : fxTracks())
+            for (auto* p : t->pluginList.getPlugins())
+                if (auto* ar = dynamic_cast<te::AuxReturnPlugin*> (p))
+                {
+                    if (taken.count (ar->busNumber.get()) > 0)
+                    {
+                        ar->busNumber = freeBus (t);
+                        editPtr->setAuxBusName (ar->busNumber, t->getName());
+                    }
+                    taken.insert (ar->busNumber.get());
+                }
     }
     for (auto* t : tracks())
     {
@@ -192,6 +230,49 @@ static void repairFileState (juce::ValueTree edit)
     auto num = [] (const juce::ValueTree& v, const juce::Identifier& id) { return (double) v[id]; };
     auto real = [] (double x) { return std::isfinite (x); };
 
+    // IDs. Everything is told apart by its ID, and the engine counts on from the highest one for each new thing.
+    //  - Two things with the same ID (a part and a plugin, two plugins on two tracks...): something meant for one
+    //    (an automation lane, an edit) could land on the other. The later one gets a new ID of its own.
+    //  - An ID that can't be (negative, or far beyond anything the app counts to): counting on from it wraps round
+    //    to the start, and the things made after that get IDs that are already taken. It gets a new ID too, and what
+    //    points at it (its input, the tracks in its folder) follows.
+    // (The app never writes either.)
+    {
+        constexpr juce::uint64 sane = 1000000000000000ull;
+        auto rawOf = [] (const juce::var& v) { return (juce::uint64) te::EditItemID::fromVar (v).getRawID(); };
+        juce::uint64 highest = 1000;
+        for (auto id : te::EditItemID::findAllIDs (edit))
+            if ((juce::uint64) id.getRawID() < sane) highest = juce::jmax (highest, (juce::uint64) id.getRawID());
+        std::set<juce::uint64> seen;
+        std::map<juce::uint64, juce::var> moved;         // an ID that couldn't be -> the one its owner has now
+        std::function<void (juce::ValueTree)> each = [&] (juce::ValueTree v)
+        {
+            if (v.hasProperty (te::IDs::id))
+                if (const auto id = rawOf (v[te::IDs::id]); id != 0 && (id >= sane || ! seen.insert (id).second))
+                {
+                    const auto fresh = te::EditItemID::fromRawID (++highest);
+                    if (id >= sane) moved.emplace (id, fresh.toVar());
+                    fresh.writeID (v, nullptr);
+                }
+            if (v.hasProperty (te::IDs::groupID) && rawOf (v[te::IDs::groupID]) >= sane)
+                v.removeProperty (te::IDs::groupID, nullptr);          // (the app makes no groups)
+            for (auto c : v) each (c);
+        };
+        each (edit);
+        // what pointed at one of those (the properties the engine keeps IDs in, and a track's folder)
+        std::function<void (juce::ValueTree)> point = [&] (juce::ValueTree v)
+        {
+            for (auto& name : { te::IDs::targetID, te::IDs::sourceTrack, te::IDs::currentAutoParamPluginID, te::IDs::pluginID,
+                                te::IDs::src, te::IDs::dst, folderProp })
+                if (v.hasProperty (name))
+                    if (auto it = moved.find (rawOf (v[name])); it != moved.end())
+                        v.setProperty (name, it->second, nullptr);
+            for (auto c : v) point (c);
+        };
+        if (! moved.empty())
+            point (edit);
+    }
+
     // tempo, time signature and key changes: at real places (one at the start), one per place, values in range
     auto marksOf = [&] (juce::ValueTree parent, const juce::Identifier& type)
     {
@@ -256,7 +337,9 @@ static void repairFileState (juce::ValueTree edit)
     walk (edit);
 }
 
-std::unique_ptr<te::Edit> Session::loadProject (const juce::File& f)
+// (as: the file the project is from now on, when that isn't the one read: a backup recovered as the project.
+// Saving, and finding the audio, go by it.)
+std::unique_ptr<te::Edit> Session::loadProject (const juce::File& f, const juce::File& as)
 {
     auto state = te::loadEditFromFile (engine, f, te::ProjectItemID {});
     if (! state.isValid())
@@ -265,8 +348,9 @@ std::unique_ptr<te::Edit> Session::loadProject (const juce::File& f)
     auto id = te::ProjectItemID::fromProperty (state, te::IDs::projectID);
     if (! id.isValid())
         id = te::ProjectItemID::createNewID (0);
+    const auto is = as != juce::File() ? as : f;
     return te::Edit::createEdit (te::Edit::Options { engine, state, id, te::Edit::forEditing, nullptr,
-                                                     te::Edit::getDefaultNumUndoLevels(), [f] { return f; }, {} });
+                                                     te::Edit::getDefaultNumUndoLevels(), [is] { return is; }, {} });
 }
 
 bool Session::open (const juce::File& f)
@@ -318,10 +402,81 @@ bool Session::save()
     return true;
 }
 
+// From here on the project is the new file: saving goes there, and so do new recordings. The project finds its
+// audio from where its file is, so when it's saved to another folder the audio in its own folder is copied along
+// (to the same place under the new folder; nothing already there is overwritten) and audio kept elsewhere is
+// pointed at by its full path. The new project stands on its own; the old one stays as it was.
 bool Session::saveAs (const juce::File& newFile)
 {
-    if (editPtr == nullptr || ! te::EditFileOperations (*editPtr).saveAs (newFile, true))
+    lastError = {};
+    if (editPtr == nullptr)
         return false;
+    if (newFile == file)
+        return save();
+    const auto oldDir = file.getParentDirectory(), newDir = newFile.getParentDirectory();
+    std::vector<std::pair<juce::ValueTree, juce::String>> rewrites;        // references that change, and what to
+
+    if (newDir != oldDir)
+    {
+        if (! newDir.createDirectory())
+        {
+            lastError = "The folder couldn't be made:\n" + newDir.getFullPathName();
+            return false;
+        }
+        std::map<juce::String, juce::File> copied;                             // each file once, however many parts use it
+        bool ok = true;
+        std::function<void (juce::ValueTree)> walk = [&] (juce::ValueTree v)
+        {
+            const auto src = v[te::IDs::source].toString();
+            if (src.isNotEmpty() && ! juce::File::isAbsolutePath (src))
+                if (auto f = te::SourceFileReference::findFileFromString (*editPtr, src); f.existsAsFile())
+                {
+                    if (! f.isAChildOf (oldDir))
+                        rewrites.push_back ({ v, f.getFullPathName() });
+                    else
+                    {
+                        auto& dest = copied[f.getFullPathName()];
+                        if (dest == juce::File())
+                        {
+                            dest = newDir.getChildFile (f.getRelativePathFrom (oldDir));
+                            if (! (dest.existsAsFile() && dest.getSize() == f.getSize() && dest.hasIdenticalContentTo (f)))
+                            {
+                                if (dest.exists()) dest = dest.getNonexistentSibling();
+                                dest.getParentDirectory().createDirectory();
+                                if (! f.copyFileTo (dest)) ok = false;
+                            }
+                        }
+                        if (dest.getRelativePathFrom (newDir) != f.getRelativePathFrom (oldDir))
+                            rewrites.push_back ({ v, dest.getRelativePathFrom (newDir) });
+                    }
+                }
+            for (auto c : v) walk (c);
+        };
+        walk (editPtr->state);
+        if (! ok)
+        {
+            lastError = "The project's audio couldn't be copied to the new folder (is the drive full?):\n" + newDir.getFullPathName();
+            return false;
+        }
+    }
+
+    auto oldRetriever = editPtr->editFileRetriever;
+    editPtr->editFileRetriever = [newFile] { return newFile; };
+    std::vector<juce::String> before;
+    for (auto& [v, to] : rewrites)
+    {
+        before.push_back (v[te::IDs::source].toString());
+        v.setProperty (te::IDs::source, to, nullptr);
+    }
+    if (! te::EditFileOperations (*editPtr).save (false, true, false))
+    {
+        for (size_t i = 0; i < rewrites.size(); ++i)                           // not saved: everything as it was
+            rewrites[i].first.setProperty (te::IDs::source, before[i], nullptr);
+        editPtr->editFileRetriever = oldRetriever;
+        lastError = "The file couldn't be written:\n" + newFile.getFullPathName();
+        return false;
+    }
+    editPtr->sendSourceFileUpdate();          // the parts look for their audio from the new place
     fresh = false;
 
     file = newFile;
@@ -390,10 +545,7 @@ te::AudioTrack* Session::addTrack (TrackKind kind, int insertIndex, juce::String
     {
         t->setSoloIsolate (true);                         // solo never mutes the effects a soloed track sends to
         // an FX track takes its sound from its own bus; tracks send to it
-        std::set<int> used;
-        for (auto* f : fxTracks()) if (f != t.get()) used.insert (busOf (*f));
-        int bus = 0;
-        while (used.count (bus) && bus < 31) ++bus;
+        const int bus = freeBus (t.get());
         if (auto ret = editPtr->getPluginCache().createNewPlugin (te::AuxReturnPlugin::xmlTypeName, {}))
         {
             if (auto* ar = dynamic_cast<te::AuxReturnPlugin*> (ret.get()))
@@ -560,6 +712,15 @@ int Session::nameTakes (const std::set<te::EditItemID>& before)
             t->state.setProperty (takesProp, number, nullptr);       // (not undone: a number is never given twice)
             c->state.setProperty (takeProp, number, nullptr);
             c->setName (name + ": " + juce::String (number));          // (part of the take's undo step)
+            // a mono track that shares a stereo pair of inputs recorded both: its take plays only its own input
+            if (kindOf (*t) == TrackKind::audio && ! isStereo (*t))
+                if (auto* inst = instanceOn (*t))
+                    if (auto* wd = dynamic_cast<te::WaveInputDevice*> (&inst->getInputDevice()); wd != nullptr && wd->isStereoPair())
+                    {
+                        const bool right = (inputChannelOf (*t) & 1) != 0;
+                        w->setLeftChannelActive (! right);
+                        w->setRightChannelActive (right);
+                    }
             ++named;
         }
     }
@@ -596,6 +757,13 @@ void Session::deleteTrack (te::AudioTrack& t)
             takeOutOfFolder (*c, false);          // a folder goes; the tracks in it stay
     else if (folderOf (t) != nullptr)
         t.getOutput().setOutputToDefaultDevice (false);
+    // an FX track goes with the sends to it (left behind, they'd reach the next FX track given its bus)
+    if (kindOf (t) == TrackKind::fx)
+        if (const int bus = busOf (t); bus >= 0)
+            for (auto* other : tracks())
+                if (other != &t)
+                    if (auto* send = sendTo (*other, bus))
+                        send->deleteFromParent();
     for (auto* inst : editPtr->getAllInputDevices())
         if (te::isOnTargetTrack (*inst, t, 0))
             [[maybe_unused]] auto r = inst->removeTarget (t.itemID, &editPtr->getUndoManager());
@@ -765,15 +933,40 @@ te::AudioTrack* Session::newFolderWith (juce::Array<te::AudioTrack*> list)
     return folder;
 }
 
+// A bus no FX track (but this one) takes its sound from: each FX track has its own, so a send reaches only it.
+// (The engine has 32; past that, the last is shared.)
+int Session::freeBus (te::AudioTrack* except) const
+{
+    std::set<int> used;
+    for (auto* f : fxTracks()) if (f != except) used.insert (busOf (*f));
+    for (auto* t : tracks())                          // (a send left over from an FX track that's gone: not its bus either)
+        for (auto* p : t->pluginList.getPlugins())
+            if (auto* as = dynamic_cast<te::AuxSendPlugin*> (p); as != nullptr && t != except)
+                used.insert (as->getBusNumber());
+    int bus = 0;
+    while (used.count (bus) && bus < 31) ++bus;
+    return bus;
+}
+
 te::AudioTrack* Session::duplicateTrack (te::AudioTrack& t)
 {
     auto copy = editPtr->copyTrack (&t, te::TrackInsertPoint (nullptr, &t));
-    if (auto* at = dynamic_cast<te::AudioTrack*> (copy.get()))
-    {
-        at->setName (t.getName() + " copy");
-        return at;
-    }
-    return nullptr;
+    auto* at = dynamic_cast<te::AudioTrack*> (copy.get());
+    if (at == nullptr)
+        return nullptr;
+    at->setName (t.getName() + " copy");
+    // the copy is a track of its own: it doesn't monitor the input along with the original (the guitar would be
+    // heard through both), and a copied FX track gets its own bus (or the original's sends would reach both)
+    if (kindOf (*at) == TrackKind::audio) at->state.setProperty (monitorProp, false, nullptr);
+    else at->state.removeProperty (monitorProp, nullptr);          // (an instrument copy plays the keyboard when selected)
+    if (kindOf (*at) == TrackKind::fx)
+        for (auto* p : at->pluginList.getPlugins())
+            if (auto* ar = dynamic_cast<te::AuxReturnPlugin*> (p))
+            {
+                ar->busNumber = freeBus (at);
+                editPtr->setAuxBusName (ar->busNumber, at->getName());
+            }
+    return at;
 }
 
 //==============================================================================
@@ -792,7 +985,9 @@ static juce::File copyIntoProject (const juce::File& src, const juce::File& proj
         return src;
     dir.createDirectory();
     auto dest = dir.getChildFile (src.getFileName());
-    if (dest.existsAsFile() && dest.getSize() == src.getSize())
+    // already there (imported before): used again. Only when it really is the same file: a new version of a bounce
+    // has the same name and often the same length, and must not be mistaken for the old one.
+    if (dest.existsAsFile() && dest.getSize() == src.getSize() && dest.hasIdenticalContentTo (src))
         return dest;
     dest = dest.getNonexistentSibling();
     return src.copyFileTo (dest) ? dest : src;
@@ -800,6 +995,9 @@ static juce::File copyIntoProject (const juce::File& src, const juce::File& proj
 
 te::Clip* Session::importFile (const juce::File& f, te::AudioTrack& track, te::TimePosition at)
 {
+    const auto end = songEnd();
+    if (at >= end)
+        return nullptr;
     if (f.hasFileExtension ("mid;midi"))
     {
         juce::FileInputStream in (f);
@@ -830,7 +1028,7 @@ te::Clip* Session::importFile (const juce::File& f, te::AudioTrack& track, te::T
         auto startBeat = ts.toBeats (at);
         auto beatsPerBar = (double) ts.getTimeSigAt (at).numerator * 4.0 / (double) ts.getTimeSigAt (at).denominator;
         auto lenBeats = juce::jmax (beatsPerBar, std::ceil (endBeat / beatsPerBar) * beatsPerBar);
-        auto clip = createMidiClip (track, { at, ts.toTime (startBeat + te::BeatDuration::fromBeats (lenBeats)) });
+        auto clip = createMidiClip (track, { at, juce::jmin (end, ts.toTime (startBeat + te::BeatDuration::fromBeats (lenBeats))) });
         if (clip == nullptr)
             return nullptr;
 
@@ -847,7 +1045,7 @@ te::Clip* Session::importFile (const juce::File& f, te::AudioTrack& track, te::T
         return nullptr;
 
     auto len = te::TimeDuration::fromSeconds (af.getLength());
-    auto clip = track.insertWaveClip (f.getFileNameWithoutExtension(), src, { { at, at + len }, {} }, false);
+    auto clip = track.insertWaveClip (f.getFileNameWithoutExtension(), src, { { at, juce::jmin (end, at + len) }, {} }, false);
     // a stereo file on a mono track would be squashed to mono: the track becomes stereo
     if (clip != nullptr && af.getNumChannels() > 1 && kindOf (track) == TrackKind::audio && ! isStereo (track))
         setStereo (track, true, false);         // part of the import's undo step
@@ -1003,7 +1201,10 @@ void Session::applyMonoPlugin (te::AudioTrack& t)
             list.insertPlugin (p, beforeHeadroom(), nullptr);
     if (wantIn && in == nullptr)
         if (auto p = centre ("in"))
+        {
             list.insertPlugin (p, 0, nullptr);
+            triggerAsyncUpdate();                    // (applyInputs tells a new one which input is the track's own)
+        }
     if (wantOut && out == nullptr)
         if (auto p = centre ("out"))
             list.insertPlugin (p, beforeHeadroom(), nullptr);
@@ -1089,6 +1290,14 @@ void Session::applyInputs()
 {
     if (applyingInputs || editPtr == nullptr)
         return;
+    // While the engine renders (an export, a freeze) it takes the inputs away, and brings them back as they were.
+    // Until then there's nothing to put the tracks on: everything is left as it is, and done when they're back.
+    // (Going on would find no input for any track, and tell each one it has none.)
+    if (editPtr->getCurrentPlaybackContext() == nullptr)
+    {
+        inputsRetry.startTimerHz (4);
+        return;
+    }
     const juce::ScopedValueSetter<bool> guard (applyingInputs, true);
     auto& dm = engine.getDeviceManager();
 
@@ -1128,6 +1337,7 @@ void Session::applyInputs()
     // each track on its input, armed as it was; a device monitors when a track on it asks for it
     auto list = instances (TrackKind::audio);
     std::map<te::InputDevice*, bool> monitor;
+    bool refused = false;
     for (auto& w : wants)
     {
         auto* t = dynamic_cast<te::AudioTrack*> (te::findTrackForID (*editPtr, w.id));
@@ -1142,20 +1352,37 @@ void Session::applyInputs()
                                  : (ch.size() == 1 && (int) ch[0].indexInDevice == w.chan))
                         target = inst;
                     else if (! w.stereo && ch.size() == 2 && (int) ch[0].indexInDevice == (w.chan & ~1))
-                        shared = inst;        // a stereo track has paired this channel: a mono track records the pair (and sums it)
+                        shared = inst;        // a stereo track has paired this channel: a mono track is put on the pair
                 }
         if (target == nullptr) target = shared;
+
+        // off every other input, then onto its own. The engine refuses while an input is still writing a take: the
+        // track then stays where it is (never on two inputs, never half moved) and this is done again after the take
+        bool moved = true;
         for (auto* inst : list)
             if (inst != target && te::isOnTargetTrack (*inst, *t, 0))
-                [[maybe_unused]] auto r = inst->removeTarget (t->itemID, nullptr);
-        if (target != nullptr)
+                moved = inst->removeTarget (t->itemID, nullptr).wasOk() && moved;
+        if (moved && target != nullptr && ! te::isOnTargetTrack (*target, *t, 0))
+            moved = target->setTarget (t->itemID, false, nullptr, 0).has_value();
+        refused = refused || ! moved;
+
+        // everything else follows where the track really is
+        auto* on = moved ? target : instanceOn (*t);
+        if (on != nullptr)
         {
-            if (! te::isOnTargetTrack (*target, *t, 0))
-                [[maybe_unused]] auto r = target->setTarget (t->itemID, false, nullptr, 0);
-            target->setRecordingEnabled (t->itemID, w.armed);
-            monitor[&target->getInputDevice()] |= w.monitor;
+            on->setRecordingEnabled (t->itemID, w.armed);
+            monitor[&on->getInputDevice()] |= w.monitor;
         }
+        // on a pair a stereo track made, only its own channel is its sound: the other one belongs to another track
+        // (CentrePlugin.h)
+        auto* wave = on != nullptr ? dynamic_cast<te::WaveInputDevice*> (&on->getInputDevice()) : nullptr;
+        const int side = ! w.stereo && wave != nullptr && wave->getChannels().size() == 2 ? (w.chan & 1) : -1;
+        for (auto* p : t->pluginList.getPlugins())
+            if (auto* c = dynamic_cast<CentrePlugin*> (p); c != nullptr && c->isInput())
+                c->setPick (side);
     }
+    if (refused) inputsRetry.startTimerHz (4);
+    else         inputsRetry.stopTimer();
     for (auto* inst : list)
     {
         auto& d = inst->getInputDevice();
@@ -1163,6 +1390,11 @@ void Session::applyInputs()
         if (d.getMonitorMode() != mode)
             d.setMonitorMode (mode);
     }
+
+    // The engine monitors per input, so a track that doesn't monitor is told not to play it live even when another
+    // track on the same input does (or the guitar would be heard through both tracks' plugins). The flag is read by
+    // the engine (cmake/JucePatches.cmake).
+    applyLiveFlags();
 }
 
 //==============================================================================
@@ -1264,14 +1496,16 @@ void Session::valueTreePropertyChanged (juce::ValueTree& v, const juce::Identifi
         folderSync.triggerAsyncUpdate();
 }
 
+// a track added or taken away (undo / redo too): it plays where it belongs, and every input is put right (a track
+// brought back by undo goes back on its input; an input a deleted track monitored stops monitoring)
 void Session::valueTreeChildAdded (juce::ValueTree& parent, juce::ValueTree& child)
 {
-    if (editPtr != nullptr && parent == editPtr->state && child.hasType (te::IDs::TRACK)) folderSync.triggerAsyncUpdate();
+    if (editPtr != nullptr && parent == editPtr->state && child.hasType (te::IDs::TRACK)) { folderSync.triggerAsyncUpdate(); triggerAsyncUpdate(); }
 }
 
 void Session::valueTreeChildRemoved (juce::ValueTree& parent, juce::ValueTree& child, int)
 {
-    if (editPtr != nullptr && parent == editPtr->state && child.hasType (te::IDs::TRACK)) folderSync.triggerAsyncUpdate();
+    if (editPtr != nullptr && parent == editPtr->state && child.hasType (te::IDs::TRACK)) { folderSync.triggerAsyncUpdate(); triggerAsyncUpdate(); }
 }
 
 void Session::valueTreeChildOrderChanged (juce::ValueTree& parent, int, int)
@@ -1340,7 +1574,7 @@ void Session::setArmed (te::AudioTrack& t, bool arm)
             applyInputs();
         }
         else
-            setInput (t, 0);
+            setInput (t, juce::jmax (0, instances (TrackKind::instrument).indexOf (defaultMidiInput())));   // (every keyboard)
         inst = instanceOn (t);
     }
     if (inst != nullptr)
@@ -1348,13 +1582,39 @@ void Session::setArmed (te::AudioTrack& t, bool arm)
     sendChangeMessage();
 }
 
+// Monitoring is each track's own (an audio track's is off until switched on; an instrument track's is on, so the
+// keyboard plays the selected one). The engine monitors per input, so applyLiveFlags tells each track whether to
+// play its input live.
+bool Session::wantsMonitoring (const te::AudioTrack& t)
+{
+    return (bool) t.state.getProperty (monitorProp, kindOf (t) == TrackKind::instrument);
+}
+
 bool Session::isMonitoring (te::AudioTrack& t) const
 {
     if (kindOf (t) == TrackKind::audio)
-        return (bool) t.state.getProperty (monitorProp, false);
+        return wantsMonitoring (t);
     if (auto* inst = instanceOn (t))
-        return inst->getInputDevice().getMonitorMode() == te::InputDevice::MonitorMode::on;
+        return inst->isLivePlayEnabled (t);          // (a MIDI input on "automatic" plays an armed track live too)
     return false;
+}
+
+void Session::applyLiveFlags()
+{
+    if (editPtr == nullptr) return;
+    bool changed = false;
+    for (auto* t : tracks())
+    {
+        const auto kind = kindOf (*t);
+        const bool off = (kind == TrackKind::audio || kind == TrackKind::instrument) && ! wantsMonitoring (*t);
+        if ((bool) t->state.getProperty (liveOffProp, false) != off)
+        {
+            t->state.setProperty (liveOffProp, off, nullptr);
+            changed = true;
+        }
+    }
+    if (changed)
+        editPtr->restartPlayback();                  // the live inputs are part of the sound's set-up
 }
 
 void Session::setMonitoring (te::AudioTrack& t, bool on)
@@ -1368,14 +1628,23 @@ void Session::setMonitoring (te::AudioTrack& t, bool on)
         sendChangeMessage();
         return;
     }
+    // an instrument track: on its own too. A MIDI input that wasn't monitoring starts for this track only (the
+    // others on it keep not monitoring); switching off leaves the input alone for the tracks that still monitor.
     auto* inst = instanceOn (t);
     if (inst == nullptr && on)
     {
-        setInput (t, 0);
+        setInput (t, juce::jmax (0, instances (TrackKind::instrument).indexOf (defaultMidiInput())));   // (every keyboard)
         inst = instanceOn (t);
     }
-    if (inst != nullptr)
-        inst->getInputDevice().setMonitorMode (on ? te::InputDevice::MonitorMode::on : te::InputDevice::MonitorMode::off);
+    if (inst != nullptr && on && inst->getInputDevice().getMonitorMode() != te::InputDevice::MonitorMode::on)
+    {
+        for (auto id : inst->getTargets())
+            if (auto* other = te::findTrackForID (*editPtr, id); other != nullptr && id != t.itemID)
+                other->state.setProperty (monitorProp, inst->isLivePlayEnabled (*other), nullptr);    // as it was
+        inst->getInputDevice().setMonitorMode (te::InputDevice::MonitorMode::on);
+    }
+    t.state.setProperty (monitorProp, on, nullptr);
+    applyLiveFlags();
     sendChangeMessage();
 }
 
@@ -1384,13 +1653,24 @@ void Session::refreshLiveMidi()
     routeLiveMidiTo (dynamic_cast<te::AudioTrack*> (te::findTrackForID (*editPtr, liveMidiTrack)));
 }
 
+// The MIDI input a track gets when it has none of its own: every keyboard at once (the engine's "All MIDI Ins"),
+// else the first one there is.
+te::InputDeviceInstance* Session::defaultMidiInput() const
+{
+    auto list = instances (TrackKind::instrument);
+    for (auto* inst : list)
+        if (auto* v = dynamic_cast<te::VirtualMidiInputDevice*> (&inst->getInputDevice()); v != nullptr && v->useAllInputs)
+            return inst;
+    return list.getFirst();
+}
+
 void Session::routeLiveMidiTo (te::AudioTrack* target)
 {
     liveMidiTrack = target != nullptr ? target->itemID : te::EditItemID();
     if (! settings.getBoolValue ("midiThru", true))
         target = nullptr;                            // only armed tracks hear the keyboard
-    for (auto* inst : instances (TrackKind::instrument))
-    {
+    auto list = instances (TrackKind::instrument);
+    for (auto* inst : list)
         for (auto id : inst->getTargets())
             if (target == nullptr || id != target->itemID)
             {
@@ -1399,9 +1679,28 @@ void Session::routeLiveMidiTo (te::AudioTrack* target)
                     [[maybe_unused]] auto r = inst->removeTarget (id, nullptr);
             }
 
-        if (target != nullptr && kindOf (*target) == TrackKind::instrument && ! te::isOnTargetTrack (*inst, *target, 0))
+    // One MIDI input per track. On two (a keyboard's own input and "All MIDI Ins", which carries that keyboard
+    // too), every note would reach the instrument twice. A track on several keeps the one it records from, else
+    // the one every keyboard comes through.
+    for (auto* t : tracks())
+        if (kindOf (*t) == TrackKind::instrument)
+        {
+            juce::Array<te::InputDeviceInstance*> on;
+            for (auto* inst : list)
+                if (te::isOnTargetTrack (*inst, *t, 0)) on.add (inst);
+            if (on.size() < 2) continue;
+            auto* keep = on.getFirst();
+            for (auto* inst : on) if (inst == defaultMidiInput()) keep = inst;
+            for (auto* inst : on) if (inst->isRecordingEnabled (t->itemID)) { keep = inst; break; }
+            for (auto* inst : on)
+                if (inst != keep && ! inst->isRecording())
+                    [[maybe_unused]] auto r = inst->removeTarget (t->itemID, nullptr);
+        }
+
+    // the selected instrument track plays the keyboard: put on an input if it's on none
+    if (target != nullptr && kindOf (*target) == TrackKind::instrument && instanceOn (*target) == nullptr)
+        if (auto* inst = defaultMidiInput())
             [[maybe_unused]] auto r = inst->setTarget (target->itemID, false, nullptr, 0);
-    }
 }
 
 //==============================================================================
@@ -1657,30 +1956,60 @@ void Session::setTempoMark (double beat, double bpm, int num, int den)
 void Session::removeTempoMark (double beat)
 {
     auto& ts = editPtr->tempoSequence;
-    auto* um = &editPtr->getUndoManager();
     for (int i = ts.getNumTempos(); --i > 0;)
         if (std::abs (ts.getTempo (i)->getStartBeat().inBeats() - beat) < 1e-6) ts.removeTempo (i, false);
     for (int i = ts.getNumTimeSigs(); --i > 0;)
         if (std::abs (ts.getTimeSig (i)->getStartBeat().inBeats() - beat) < 1e-6) ts.removeTimeSig (i);
-    juce::ignoreUnused (um);
+}
+
+// A tempo change moved to the start of another bar (counted from 1). Where that bar starts is worked out with the
+// change taken away first: its own time signature must not count for the bars before its new place.
+double Session::moveTempoMark (double beat, int bar)
+{
+    auto& ts = editPtr->tempoSequence;
+    const auto at = te::BeatPosition::fromBeats (beat);
+    const double bpm = ts.getTempoAt (at).getBpm();
+    const int num = ts.getTimeSigAt (at).numerator.get(), den = ts.getTimeSigAt (at).denominator.get();
+    removeTempoMark (beat);
+    te::tempo::BarsAndBeats to;
+    to.bars = juce::jlimit (1, maxBars - 1, bar - 1);
+    const double newBeat = ts.toBeats (to).inBeats();
+    setTempoMark (newBeat, bpm, num, den);
+    return newBeat;
 }
 
 //==============================================================================
 static const char* exportExtension (const juce::String& format)   { return format == "FLAC" ? "flac" : format == "OGG" ? "ogg" : "wav"; }
+
+// One file per track (not FX tracks, folders or tracks with nothing on them), named after it. Two tracks with the
+// same name get " 2", " 3"..., so each track's file is its own (one would overwrite the other).
+std::vector<std::pair<te::AudioTrack*, juce::File>> Session::stemFiles (const juce::File& base) const
+{
+    std::vector<std::pair<te::AudioTrack*, juce::File>> list;
+    std::set<juce::String> used;
+    for (auto* t : tracks())
+    {
+        if (kindOf (*t) == TrackKind::fx || kindOf (*t) == TrackKind::folder || t->getClips().isEmpty()) continue;
+        auto name = juce::File::createLegalFileName (t->getName()).trim();
+        if (name.isEmpty()) name = "Track " + juce::String (tracks().indexOf (t) + 1);
+        auto unique = name;
+        for (int n = 2; used.count (unique.toLowerCase()) > 0; ++n)
+            unique = name + " " + juce::String (n);
+        used.insert (unique.toLowerCase());
+        list.push_back ({ t, base.getSiblingFile (base.getFileNameWithoutExtension() + " - " + unique).withFileExtension (base.getFileExtension()) });
+    }
+    return list;
+}
 
 juce::Array<juce::File> Session::exportTargets (const ExportOptions& o) const
 {
     juce::Array<juce::File> list;
     auto base = o.file.withFileExtension (exportExtension (o.format));
     if (! o.perTrack)
-    {
         list.add (base);
-        return list;
-    }
-    for (auto* t : tracks())
-        if (kindOf (*t) != TrackKind::fx && ! t->getClips().isEmpty())
-            list.add (base.getSiblingFile (base.getFileNameWithoutExtension() + " - " + juce::File::createLegalFileName (t->getName()))
-                          .withFileExtension (base.getFileExtension()));
+    else
+        for (auto& [t, f] : stemFiles (base))
+            list.add (f);
     return list;
 }
 
@@ -1722,10 +2051,8 @@ juce::StringArray Session::exportAudio (const ExportOptions& o)
         return written;
     }
 
-    for (auto* t : tracks())
+    for (auto& [t, f] : stemFiles (base))
     {
-        if (kindOf (*t) == TrackKind::fx || kindOf (*t) == TrackKind::folder || t->getClips().isEmpty()) continue;
-        auto f = base.getSiblingFile (base.getFileNameWithoutExtension() + " - " + juce::File::createLegalFileName (t->getName())).withFileExtension (ext);
         p.destFile = f;
         p.tracksToDo.clear();
         p.tracksToDo.setBit (all.indexOf (t));
@@ -1741,12 +2068,12 @@ bool Session::openRecovered (const juce::File& projectFile)
 {
     auto backup = projectFile.withFileExtension ("autosave" + juce::String (te::editFileSuffix));
     if (! backup.existsAsFile() || ! looksLikeProject (backup, lastError)) return false;
-    auto e = loadProject (backup);
+    auto e = loadProject (backup, projectFile);
     if (e == nullptr) return false;
     // keep the last saved version next to it, then the recovered one becomes the project
     projectFile.copyFileTo (projectFile.withFileExtension ("before-recovery" + juce::String (te::editFileSuffix)));
     adopt (std::move (e), projectFile);
-    te::EditFileOperations (*editPtr).saveAs (projectFile, true);
+    te::EditFileOperations (*editPtr).save (true, true, false);
     return true;
 }
 

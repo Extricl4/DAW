@@ -1273,7 +1273,9 @@ namespace
                 s.removeFromTop (10);
                 g.setColour (Theme::soft);
                 g.setFont (Theme::font (12.0f, 600));
-                g.drawText (ok ? "Saved " + (written.size() == 1 ? juce::File (written[0]).getFileName() : juce::String (written.size()) + " files")
+                // (some of the files missing: said, so a track left out isn't found out later)
+                g.drawText (ok ? "Saved " + (expected > written.size() ? juce::String (written.size()) + " of " + juce::String (expected) + " files"
+                                             : written.size() == 1 ? juce::File (written[0]).getFileName() : juce::String (written.size()) + " files")
                                : juce::String ("Nothing was exported: is there audio in that range?"), s.removeFromTop (18), juce::Justification::centred, true);
                 s.removeFromTop (10);
                 hint (g, s.removeFromTop (16), folder.getFullPathName(), juce::Justification::centred);
@@ -1291,6 +1293,7 @@ namespace
         juce::File folder;
         juce::String summary;
         juce::StringArray written;
+        int expected = 0;                 // how many files the export was meant to write
         int phase = 0;
         double progress = 0;
         std::atomic<float> renderProgress { 0.0f };
@@ -1335,9 +1338,7 @@ namespace
             int n = 1;
             if (o.perTrack)
             {
-                n = 0;
-                for (auto* t : session.tracks()) if (Session::kindOf (*t) != TrackKind::fx && ! t->getClips().isEmpty()) ++n;
-                n = juce::jmax (1, n);
+                n = juce::jmax (1, session.exportTargets (o).size());
             }
             auto& ts = e.tempoSequence;
             const int b0 = ts.toBarsAndBeats (range.getStart()).bars + 1, b1 = ts.toBarsAndBeats (range.getEnd() - te::TimeDuration::fromSeconds (0.001)).bars + 1;
@@ -1402,10 +1403,12 @@ namespace
                     last = p;
                     if (safe != nullptr) { safe->progress = juce::jlimit (0.0, 1.0, (fileNo + p) / files); safe->repaint(); }
                 };
+                const int wanted = safe->session.exportTargets (o).size();
                 auto result = safe->session.exportAudio (o);
                 AppUIBehaviour::progressSink = nullptr;
                 if (safe == nullptr) return;
                 safe->written = result;
+                safe->expected = wanted;
                 safe->progress = 1.0;
                 safe->phase = 2;
                 safe->resized();
@@ -1519,15 +1522,10 @@ namespace
                 // move the change to the start of another bar
                 const int want = bar.getText().getIntValue();
                 const int now = ts.toBarsAndBeats (ts.toTime (te::BeatPosition::fromBeats (beat))).bars + 1;
-                if (want >= 2 && want <= 9999 && want != now)
+                if (want >= 2 && want <= Session::maxBars && want != now)
                 {
-                    te::tempo::BarsAndBeats bb;
-                    bb.bars = want - 1;
-                    auto newBeat = ts.toBeats (bb).inBeats();
                     session.mark ("Move tempo change");
-                    session.removeTempoMark (beat);
-                    session.setTempoMark (newBeat, b, n, d);
-                    beat = newBeat;
+                    beat = session.moveTempoMark (beat, want);
                     if (onDone) onDone();
                 }
                 load();

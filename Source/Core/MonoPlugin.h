@@ -1,12 +1,14 @@
 #pragma once
 #include <JuceHeader.h>
+#include "OneSided.h"
 
 namespace te = tracktion;
 
 // A track's "mono" switch, the way Cubase does it: a mono track is mono all the way. Whatever its plugins do
 // (a doubler, a stereo delay), it plays one channel, which the track's pan then places. Stereo keeps it all.
 // It sits after the track's plugins, just before its volume and pan. Hidden: it never shows in the chain.
-//  - one side silent (a single input, or a mono plugin's output on the left only): that side is used as it is
+//  - one side missing (a single input, or a mono plugin's output on the left only): that side is the sound, as
+//    loud as it is (see OneSided.h)
 //  - both sides: left and right folded together (half of each)
 class MonoPlugin : public te::Plugin
 {
@@ -24,7 +26,7 @@ public:
     bool canBeAddedToRack() override                        { return false; }
     bool canBeDisabled() override                           { return false; }
     bool needsConstantBufferSize() override                 { return false; }
-    void initialise (const te::PluginInitialisationInfo&) override {}
+    void initialise (const te::PluginInitialisationInfo& info) override   { oneSided.prepare (info.sampleRate); }
     void deinitialise() override                            {}
 
     void applyToBuffer (const te::PluginRenderContext& fc) override
@@ -32,18 +34,18 @@ public:
         if (fc.destBuffer == nullptr || fc.destBuffer->getNumChannels() < 2)
             return;                                          // already one channel
         const int n = fc.bufferNumSamples;
+        if (n <= 0) return;
         auto* l = fc.destBuffer->getWritePointer (0, fc.bufferStartSample);
         auto* r = fc.destBuffer->getWritePointer (1, fc.bufferStartSample);
-        const bool leftSilent = juce::FloatVectorOperations::findMinAndMax (l, n).isEmpty() && l[0] == 0.0f;
-        const bool rightSilent = juce::FloatVectorOperations::findMinAndMax (r, n).isEmpty() && r[0] == 0.0f;
-        if (rightSilent)       juce::FloatVectorOperations::copy (r, l, n);
-        else if (leftSilent)   juce::FloatVectorOperations::copy (l, r, n);
-        else
-            for (int i = 0; i < n; ++i)
-            {
-                const float m = 0.5f * (l[i] + r[i]);
-                l[i] = m;
-                r[i] = m;
-            }
+        oneSided.process (l, r, n);                          // a missing side is filled in first, so the fold keeps its level
+        for (int i = 0; i < n; ++i)
+        {
+            const float m = 0.5f * (l[i] + r[i]);
+            l[i] = m;
+            r[i] = m;
+        }
     }
+
+private:
+    OneSided oneSided;
 };

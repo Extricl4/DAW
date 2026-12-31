@@ -416,25 +416,9 @@ void MainComponent::timerCallback()
     // dropouts during a take: say so when it ends (the take may have clicks in it)
     const bool rec = session.transport().isRecording();
     if (rec && ! wasRecording)
-    {
-        clipsBeforeTake.clear();
-        for (auto* t : session.tracks()) for (auto* c : t->getClips()) clipsBeforeTake.insert (c->itemID);
-    }
-    if (! rec && wasRecording && ! settings.getBoolValue ("keepTakes", true))
-    {
-        // Settings > Recording: only the last loop take is kept
-        for (auto* t : session.tracks())
-            for (auto* c : t->getClips())
-                if (auto* w = dynamic_cast<te::WaveAudioClip*> (c); w != nullptr && clipsBeforeTake.count (c->itemID) == 0 && w->hasAnyTakes())
-                {
-                    w->setCurrentTake (w->getNumTakes (false) - 1);
-                    w->deleteAllUnusedTakes (false);
-                }
-    }
+        takeStarted();
     if (session.audio != nullptr)
     {
-        if (rec && ! wasRecording)
-            dropoutsAtRecordStart = session.audio->dropouts();
         if (! rec && wasRecording && dropoutsAtRecordStart >= 0)
             if (auto n = session.audio->dropouts() - dropoutsAtRecordStart; n > 0)
                 Theme::notify ("Dropouts while recording", juce::String (n) + (n == 1 ? " dropout" : " dropouts")
@@ -447,6 +431,16 @@ void MainComponent::timerCallback()
     if (nameTakesUntil != 0)
     {
         session.nameTakes (clipsBeforeTake);
+        // Settings > Recording: only the last loop take is kept (after the naming, which counts the passes; in this
+        // same moment after the stop, because that's when the new recordings arrive)
+        if (! settings.getBoolValue ("keepTakes", true))
+            for (auto* t : session.tracks())
+                for (auto* c : t->getClips())
+                    if (auto* w = dynamic_cast<te::WaveAudioClip*> (c); w != nullptr && clipsBeforeTake.count (c->itemID) == 0 && w->hasAnyTakes())
+                    {
+                        w->setCurrentTake (w->getNumTakes (false) - 1);
+                        w->deleteAllUnusedTakes (false);
+                    }
         if (juce::Time::getMillisecondCounter() > nameTakesUntil) nameTakesUntil = 0;
     }
     wasRecording = rec;
@@ -728,6 +722,16 @@ void MainComponent::showNoSound()
     });
 }
 
+// A take begins: what was there before it is noted (the new recordings are told apart by it when the take ends), and
+// how many dropouts there had been. Noted the moment Record is pressed, so even a very short take is seen.
+void MainComponent::takeStarted()
+{
+    clipsBeforeTake.clear();
+    for (auto* t : session.tracks()) for (auto* c : t->getClips()) clipsBeforeTake.insert (c->itemID);
+    dropoutsAtRecordStart = session.audio != nullptr ? session.audio->dropouts() : -1;
+    wasRecording = true;
+}
+
 void MainComponent::toggleRecord()
 {
     auto& tc = session.transport();
@@ -759,6 +763,8 @@ void MainComponent::toggleRecord()
     }
     playFrom = tc.getPosition();
     tc.record (false);
+    if (tc.isRecording() && ! wasRecording)
+        takeStarted();
     bottom.refresh();
 }
 
@@ -1101,11 +1107,16 @@ void MainComponent::nudge (int direction, bool byBar)
         session.setPlayhead (view.clampedTime (target));
         return;
     }
-    double first = 1e18;
-    for (auto* c : list) first = juce::jmin (first, c->getStartBeat().inBeats());
+    double first = 1e18, last = 0.0;
+    for (auto* c : list)
+    {
+        first = juce::jmin (first, c->getStartBeat().inBeats());
+        last = juce::jmax (last, c->getEndBeat().inBeats());
+    }
     auto stepLen = byBar ? view.barLength (first) : (view.grid > 0 ? view.grid : view.barLength (first));
     auto delta = direction * stepLen;
     if (first + delta < 0) delta = -first;                       // never before the start of the song
+    if (delta > 0.0) delta = juce::jmax (0.0, juce::jmin (delta, view.endBeat() - last));    // ... nor past its end
     if (delta == 0.0) return;
     session.mark ("Nudge clips");
     for (auto* c : list)
@@ -1191,7 +1202,7 @@ bool MainComponent::keyPressed (const juce::KeyPress& k)
         if (code == 'Z') { session.undo(); return true; }
         if (code == 'Y') { session.redo(); return true; }
         if (code == 'S' && mods.isShiftDown()) { saveProjectAs(); return true; }
-        if (code == 'S') { session.save(); return true; }
+        if (code == 'S') { saveProject(); return true; }
         if (code == 'O') { openProject(); return true; }
         if (code == 'N') { whenSafeToDiscard ([this] { session.newProject(); }); return true; }
         // with the mouse over the piano roll, copy and paste are about its notes (pasted where the mouse is)
@@ -1418,16 +1429,46 @@ void MainComponent::clipMenu (te::Clip& c)
     });
 }
 
+// Opens a project, wherever it was picked (the question about unsaved changes has been asked by then). A backup
+// newer than the file means the app closed badly in it and the backup was never taken up: it's offered first
+// (closing the project properly afterwards throws the backup away).
+void MainComponent::openFile (const juce::File& f)
+{
+    juce::Component::SafePointer<MainComponent> safe (this);
+    auto open = [safe, f] (bool recover)
+    {
+        if (safe == nullptr) return;
+        if (! (recover && safe->session.openRecovered (f)) && ! safe->session.open (f))
+            Theme::notify ("Couldn't open \"" + f.getFileNameWithoutExtension() + "\"", safe->session.lastError + "\n\n" + f.getFullPathName(), safe.getComponent());
+    };
+    const auto backup = f.withFileExtension ("autosave" + juce::String (te::editFileSuffix));
+    if (f.existsAsFile() && backup.existsAsFile() && backup.getLastModificationTime() > f.getLastModificationTime())
+    {
+        auto opts = juce::MessageBoxOptions().withIconType (juce::MessageBoxIconType::QuestionIcon)
+                        .withTitle ("Recover unsaved changes?")
+                        .withMessage ("\"" + f.getFileNameWithoutExtension() + "\" was not closed properly. Open the copy with the latest changes?\n\n"
+                                      "(The last saved version is kept next to it as \"before-recovery\".)")
+                        .withButton ("Recover").withButton ("Open last saved").withAssociatedComponent (this);
+        juce::AlertWindow::showAsync (opts, [open] (int r) { open (r == 1); });
+        return;
+    }
+    open (false);
+}
+
 void MainComponent::openFromOutside (const juce::File& f)
 {
+    juce::Component::SafePointer<MainComponent> self (this);
+    if (AppUIBehaviour::rendering)
+    {
+        // an export or a freeze is running, in the middle of the engine's own work: the project can't be replaced
+        // under it. Opened as soon as that's done.
+        juce::Timer::callAfterDelay (300, [self, f] { if (self != nullptr) self->openFromOutside (f); });
+        return;
+    }
     if (startWindow != nullptr)
         startWindow->closeButtonPressed();                   // (it reveals the main window as it goes)
     juce::Component::SafePointer<MainComponent> safe (this);
-    whenSafeToDiscard ([safe, f]
-    {
-        if (safe != nullptr && ! safe->session.open (f))
-            Theme::notify ("Couldn't open \"" + f.getFileNameWithoutExtension() + "\"", safe->session.lastError + "\n\n" + f.getFullPathName(), safe.getComponent());
-    });
+    whenSafeToDiscard ([safe, f] { if (safe != nullptr) safe->openFile (f); });
 }
 
 void MainComponent::showStartWindow()
@@ -1443,11 +1484,7 @@ void MainComponent::showStartWindow()
     w->onOpen = [safe] (const juce::File& f)
     {
         if (safe == nullptr) return;
-        safe->whenSafeToDiscard ([safe, f]
-        {
-            if (safe != nullptr && ! safe->session.open (f))
-                Theme::notify ("Couldn't open \"" + f.getFileNameWithoutExtension() + "\"", safe->session.lastError + "\n\n" + f.getFullPathName(), safe.getComponent());
-        });
+        safe->whenSafeToDiscard ([safe, f] { if (safe != nullptr) safe->openFile (f); });
     };
     w->onOpenOther = [safe] { if (safe != nullptr) safe->openProject(); };
     w->onDone = [safe]
@@ -1486,7 +1523,7 @@ void MainComponent::fileMenu()
         {
             case 1: safe->whenSafeToDiscard ([safe] { if (safe != nullptr) safe->session.newProject(); }); break;
             case 2: safe->openProject(); break;
-            case 3: safe->session.save(); break;
+            case 3: safe->saveProject(); break;
             case 4: safe->saveProjectAs(); break;
             case 5: Dialogs::showExport (safe->session, safe.getComponent()); break;
             case 6: safe->showStartWindow(); break;
@@ -1496,8 +1533,23 @@ void MainComponent::fileMenu()
 }
 
 
+// Save. If the file couldn't be written (the drive is full or gone, the folder is protected), that's said: never silent.
+void MainComponent::saveProject()
+{
+    if (! session.save())
+        Theme::notify ("Couldn't save", "The project couldn't be written to\n" + session.getFile().getFullPathName()
+                                        + "\n\nCheck that the drive is there and has room, or save it somewhere else with File > Save as.", this);
+}
+
 void MainComponent::whenSafeToDiscard (std::function<void()> then)
 {
+    // in the middle of a take: it's stopped and kept first, so it's part of what's asked about (a new or another
+    // project never quietly takes a recording with it)
+    if (session.transport().isRecording())
+    {
+        session.transport().stop (false, false);
+        bottom.refresh();
+    }
     if (! session.hasUnsavedChanges()) { then(); return; }
     if (askingToDiscard) return;                  // already asking
     askingToDiscard = true;
@@ -1527,22 +1579,23 @@ void MainComponent::openProject()
 void MainComponent::chooseProjectToOpen()
 {
     auto fc = std::make_shared<juce::FileChooser> ("Open a project", Session::projectsFolder(), "*" + juce::String (te::editFileSuffix));
-    fc->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles, [this, fc] (const juce::FileChooser&)
+    fc->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                     [safe = juce::Component::SafePointer<MainComponent> (this), fc] (const juce::FileChooser&)
     {
-        auto f = fc->getResult();
-        if (f.existsAsFile() && ! session.open (f))
-            Theme::notify ("Couldn't open \"" + f.getFileNameWithoutExtension() + "\"", session.lastError + "\n\n" + f.getFullPathName(), this);
+        if (auto f = fc->getResult(); safe != nullptr && f.existsAsFile())
+            safe->openFile (f);
     });
 }
 
 void MainComponent::saveProjectAs()
 {
     auto fc = std::make_shared<juce::FileChooser> ("Save the project as", session.getFile(), "*" + juce::String (te::editFileSuffix));
-    fc->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting, [this, fc] (const juce::FileChooser&)
+    fc->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting,
+                     [safe = juce::Component::SafePointer<MainComponent> (this), fc] (const juce::FileChooser&)
     {
         auto f = fc->getResult();
-        if (f != juce::File())
-            session.saveAs (f.withFileExtension (te::editFileSuffix));
+        if (safe != nullptr && f != juce::File() && ! safe->session.saveAs (f.withFileExtension (te::editFileSuffix)))
+            Theme::notify ("Couldn't save the project there", safe->session.lastError + "\n\nThe project is still where it was.", safe.getComponent());
     });
 }
 

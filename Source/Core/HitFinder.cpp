@@ -130,8 +130,15 @@ struct HitFinder::Job : public juce::ThreadPoolJob
         juce::AudioFormatManager formats;
         formats.registerBasicFormats();
         auto hits = std::make_shared<Hits>();
-        if (std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (file)); reader != nullptr)
-            *hits = findHits (*reader, [this] { return shouldExit(); });
+        try
+        {
+            if (std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (file)); reader != nullptr)
+                *hits = findHits (*reader, [this] { return shouldExit(); });
+        }
+        catch (const std::exception&)          // a file that claims an impossible length: no hits, nothing stops
+        {
+            hits->clear();
+        }
         if (! shouldExit())
             owner.finished (key, std::move (hits));
         return jobHasFinished;
@@ -147,8 +154,8 @@ HitFinder::HitFinder (te::Engine& e) : engine (e) {}
 HitFinder::~HitFinder()
 {
     stopTimer();
-    cancelPendingUpdate();
     pool.removeAllJobs (true, 4000);
+    cancelPendingUpdate();                     // (after the jobs: one may have finished while it was being stopped)
 }
 
 juce::String HitFinder::keyFor (const juce::File& f)
@@ -158,24 +165,32 @@ juce::String HitFinder::keyFor (const juce::File& f)
 
 std::shared_ptr<const HitFinder::Hits> HitFinder::hitsFor (const juce::File& f)
 {
-    if (! f.existsAsFile())
+    // what the disk said about the file lately: drawing asks many times a second, the disk is asked once a second
+    const auto now = juce::Time::getMillisecondCounter();
+    auto& c = checked[f.getFullPathName()];
+    if (c.at == 0 || now - c.at > 1000)
+    {
+        c.at = now;
+        c.key = f.existsAsFile() ? keyFor (f) : juce::String();
+    }
+    if (c.key.isEmpty())
         return {};
-    auto key = keyFor (f);
     {
         const std::scoped_lock sl (lock);
-        if (auto it = found.find (key); it != found.end())
+        if (auto it = found.find (c.key); it != found.end())
             return it->second;
         if (pending.count (f.getFullPathName()) > 0)
             return {};
         // still being written (a recording in progress): look again once it's settled
         if (juce::Time::getCurrentTime() - f.getLastModificationTime() < juce::RelativeTime::seconds (2.0))
         {
+            c.at = 0;
             if (! isTimerRunning()) startTimer (2500);
             return {};
         }
         pending.insert (f.getFullPathName());
     }
-    pool.addJob (new Job (*this, f, key), true);
+    pool.addJob (new Job (*this, f, c.key), true);
     return {};
 }
 

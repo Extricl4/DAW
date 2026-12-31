@@ -136,8 +136,15 @@ int runSelfTest (te::Engine& engine, juce::PropertiesFile& props)
                 };
                 run (1.0f, 0.0f);
                 check (std::abs (b.getSample (0, 10) - 1.0f) < 1e-6f && std::abs (b.getSample (1, 10) - 1.0f) < 1e-6f, "mono: a single input stays at full level");
+                // (a new one: after one-sided sound it changes over 20 ms, so there's no click)
+                p = s.edit().getPluginCache().createNewPlugin (MonoPlugin::xmlTypeName, {});
                 run (1.0f, 0.5f);
                 check (std::abs (b.getSample (0, 10) - 0.75f) < 1e-6f && std::abs (b.getSample (1, 10) - 0.75f) < 1e-6f, "mono: a stereo plugin's left and right become one channel");
+                // one side with only a trace of noise on the other (not exactly silent) still counts as one-sided:
+                // full level, not half
+                p = s.edit().getPluginCache().createNewPlugin (MonoPlugin::xmlTypeName, {});
+                run (1.0f, 0.0001f);
+                check (std::abs (b.getSample (0, 10) - 1.0f) < 1e-3f && std::abs (b.getSample (1, 10) - 1.0f) < 1e-3f, "mono: one side with a trace of noise on the other stays at full level");
             }
             else
                 check (false, "the mono plugin type is registered");
@@ -433,6 +440,217 @@ int runSelfTest (te::Engine& engine, juce::PropertiesFile& props)
                 if (auto* v = t->getVolumePlugin()) { v->volParam->getCurve().clear(); s.save(); }
     }
 
+    // ---- a damaged file where two things have the same ID (a plugin on each of two tracks, and a part): each gets
+    // an ID of its own as it opens, so nothing that goes by ID can mix the two tracks up
+    {
+        s.save();
+        const auto back = s.getFile();
+        s.newProject();
+        auto* one = s.addTrack (TrackKind::audio, -1, "One");
+        s.addTrack (TrackKind::audio, -1, "Two");
+        if (one != nullptr) s.importFile (writeTestWav (tmp.getChildFile ("same-ids.wav"), 0.5, 0.2f), *one, {});
+        s.save();
+        const auto healthy = s.getFile();
+        auto bad = healthy.getSiblingFile ("Same IDs" + juce::String (te::editFileSuffix));
+        int made = 0;
+        if (auto xml = juce::parseXML (healthy))
+        {
+            auto tree = juce::ValueTree::fromXml (*xml);
+            juce::Array<juce::ValueTree> trackNodes;
+            for (auto c : tree) if (c.hasType (te::IDs::TRACK)) trackNodes.add (c);
+            if (trackNodes.size() == 2)
+            {
+                const auto id = trackNodes[0].getChildWithName (te::IDs::PLUGIN)[te::IDs::id];
+                if (auto p = trackNodes[1].getChildWithName (te::IDs::PLUGIN); p.isValid() && ! id.isVoid())
+                {
+                    p.setProperty (te::IDs::id, id, nullptr);
+                    ++made;
+                }
+                for (auto c : trackNodes[0])
+                    if (te::Clip::isClipState (c) && ! id.isVoid()) { c.setProperty (te::IDs::id, id, nullptr); ++made; break; }
+            }
+            bad.replaceWithText (tree.toXmlString());
+        }
+        const bool opened = s.open (bad);
+        std::set<juce::uint64> ids;
+        bool unique = true;
+        auto note = [&] (te::EditItemID id) { if (! ids.insert ((juce::uint64) id.getRawID()).second) unique = false; };
+        if (opened)
+        {
+            for (auto* t : s.tracks())
+            {
+                note (t->itemID);
+                for (auto* p : t->pluginList.getPlugins()) note (p->itemID);
+                for (auto* c : t->getClips()) note (c->itemID);
+            }
+            for (auto* p : s.edit().getMasterPluginList().getPlugins()) note (p->itemID);
+        }
+        bool separate = opened && s.tracks().size() == 2 && s.tracks()[0]->getClips().size() == 1;
+        if (separate)
+            for (auto* p : s.tracks()[0]->pluginList.getPlugins())
+                for (auto* q : s.tracks()[1]->pluginList.getPlugins())
+                    if (p == q) separate = false;
+        check (made == 2 && opened && unique && separate,
+               "a damaged file where a plugin on each of two tracks and a part have the same ID: each gets its own, the tracks share nothing");
+        bad.deleteFile();
+        check (s.open (back), "(back to the test project)");
+    }
+
+    // ---- a damaged file where things have an ID that can't be (-1, -999999999). The engine counts on from the highest
+    // ID for each new thing, and from -1 that wraps round to the start: the things made afterwards got IDs that were
+    // already taken (two tracks' plugins the same one, a part with a plugin's ID). Each gets a real ID as the file
+    // opens, a folder keeps its tracks, and everything made after that has an ID of its own, also after saving and
+    // opening again
+    {
+        s.save();
+        const auto back = s.getFile();
+        s.newProject();
+        auto* inFolder = s.addTrack (TrackKind::audio, -1, "In folder");
+        auto* folder = inFolder != nullptr ? s.newFolderWith ({ inFolder }) : nullptr;
+        s.save();
+        const auto healthy = s.getFile();
+        auto bad = healthy.getSiblingFile ("Wild IDs" + juce::String (te::editFileSuffix));
+        constexpr juce::uint64 sane = 1000000000000000ull;
+        int made = 0;
+        bool wraps = false;
+        if (auto xml = juce::parseXML (healthy); xml != nullptr && folder != nullptr)
+        {
+            auto tree = juce::ValueTree::fromXml (*xml);
+            const auto folderID = folder->itemID.toString();
+            bool plugDone = false;
+            std::function<void (juce::ValueTree)> each = [&] (juce::ValueTree v)
+            {
+                if (v.hasType (te::IDs::TRACK) && v[te::IDs::id].toString() == folderID)
+                    { v.setProperty (te::IDs::id, "-999999999", nullptr); ++made; }
+                if (v["obsFolder"].toString() == folderID)
+                    { v.setProperty ("obsFolder", "-999999999", nullptr); ++made; }
+                if (! plugDone && v.hasType (te::IDs::PLUGIN) && v[te::IDs::type].toString() == "volume")
+                    { v.setProperty (te::IDs::id, "-1", nullptr); ++made; plugDone = true; }
+                for (auto c : v) each (c);
+            };
+            each (tree);
+            juce::uint64 top = 0;
+            for (auto id : te::EditItemID::findAllIDs (tree)) top = juce::jmax (top, (juce::uint64) id.getRawID());
+            wraps = top + 1 == 0;                         // (what the engine would count on from)
+            bad.replaceWithText (tree.toXmlString());
+        }
+        const bool opened = s.open (bad);
+        std::set<juce::uint64> ids;
+        bool unique = true, inRange = true;
+        auto all = [&]
+        {
+            ids.clear();
+            auto note = [&] (te::EditItemID id)
+            {
+                if (! ids.insert ((juce::uint64) id.getRawID()).second) unique = false;
+                if (! id.isValid() || (juce::uint64) id.getRawID() >= sane) inRange = false;
+            };
+            for (auto* t : s.tracks())
+            {
+                note (t->itemID);
+                for (auto* p : t->pluginList.getPlugins()) note (p->itemID);
+                for (auto* c : t->getClips()) note (c->itemID);
+            }
+            for (auto* p : s.edit().getMasterPluginList().getPlugins()) note (p->itemID);
+            if (auto v = s.edit().getMasterVolumePlugin()) note (v->itemID);
+        };
+        bool keptFolder = false;
+        auto more = [&] (const juce::String& name)
+        {
+            auto* t = s.addTrack (TrackKind::audio, -1, name);
+            if (t != nullptr) s.importFile (writeTestWav (tmp.getChildFile ("wild-ids.wav"), 0.5, 0.2f), *t, {});
+            if (t != nullptr) s.duplicateTrack (*t);
+            s.addTrack (TrackKind::instrument, -1, name + " keys");
+        };
+        if (opened)
+        {
+            for (auto* t : s.tracks())
+                if (t->getName() == "In folder")
+                    if (auto* f = s.folderOf (*t)) keptFolder = Session::isFolder (*f);
+            all();
+            more ("After");
+            all();
+            s.save();
+            const bool again = s.open (s.getFile());
+            more ("Later");
+            all();
+            unique = unique && again;
+        }
+        check (made == 3 && wraps && opened && inRange && keptFolder && unique && s.tracks().size() == 8,
+               "a damaged file where things have IDs that can't be (-1): they get real ones, the folder keeps its track, and everything made afterwards has an ID of its own");
+        bad.deleteFile();
+        check (s.open (back), "(back to the test project)");
+    }
+
+    // ---- recovery after a crash: the backup becomes the project, and saving after that goes to the project file
+    {
+        const auto proj = s.getFile();
+        const double was = s.bpm();
+        s.setBpm (151.0);                                  // a change that isn't saved
+        Session::emergencySave();                          // what the crash handler does
+        const bool backedUp = s.autosaveFile().existsAsFile();
+        check (s.open (proj) && std::abs (s.bpm() - was) < 1e-9, "(started again: the saved project, without the change)");
+        check (backedUp && s.openRecovered (proj) && std::abs (s.bpm() - 151.0) < 1e-9 && s.getFile() == proj, "the backup is recovered");
+        s.setBpm (152.0);
+        check (s.save(), "save after recovering");
+        check (s.open (proj) && std::abs (s.bpm() - 152.0) < 1e-9, "after recovering, saving goes to the project file");
+        s.setBpm (was);
+        s.save();
+        proj.withFileExtension ("before-recovery" + juce::String (te::editFileSuffix)).deleteFile();
+    }
+
+    // ---- a new version of a file (same name, same length, different sound) is imported as itself, not mistaken
+    // for the one already in the project
+    {
+        tmp.getChildFile ("v1").createDirectory();
+        tmp.getChildFile ("v2").createDirectory();
+        auto v1 = writeTestWav (tmp.getChildFile ("v1").getChildFile ("bounce.wav"), 1.0, 0.1f);
+        auto v2 = writeTestWav (tmp.getChildFile ("v2").getChildFile ("bounce.wav"), 1.0, 0.3f);
+        auto* t = s.tracks().getFirst();
+        auto* c1 = t != nullptr ? dynamic_cast<te::WaveAudioClip*> (s.importFile (v1, *t, te::TimePosition::fromSeconds (40.0))) : nullptr;
+        auto* c2 = t != nullptr ? dynamic_cast<te::WaveAudioClip*> (s.importFile (v2, *t, te::TimePosition::fromSeconds (42.0))) : nullptr;
+        auto* c3 = t != nullptr ? dynamic_cast<te::WaveAudioClip*> (s.importFile (v1, *t, te::TimePosition::fromSeconds (44.0))) : nullptr;
+        check (v1.getSize() == v2.getSize() && c1 != nullptr && c2 != nullptr && c3 != nullptr
+               && c1->getOriginalFile() != c2->getOriginalFile() && c2->getOriginalFile().hasIdenticalContentTo (v2)
+               && c1->getOriginalFile().hasIdenticalContentTo (v1) && c3->getOriginalFile() == c1->getOriginalFile(),
+               "a new version of a file with the same name and length is imported as itself (and the same file again isn't copied twice)");
+
+        // a file that would run past the song's end is cut there, and one placed after the end isn't imported
+        const auto end = s.songEnd();
+        const int before = t != nullptr ? t->getClips().size() : 0;
+        auto* late = t != nullptr ? s.importFile (v1, *t, end - te::TimeDuration::fromSeconds (0.25)) : nullptr;
+        check (late != nullptr && std::abs ((late->getEditTimeRange().getEnd() - end).inSeconds()) < 1.0e-6,
+               "a file imported just before the song's end is cut at the end");
+        check (t != nullptr && s.importFile (v1, *t, end + te::TimeDuration::fromSeconds (1.0)) == nullptr && t->getClips().size() == before + 1,
+               "a file placed after the song's end isn't imported");
+        if (late != nullptr) late->removeFromParent();
+        for (auto* c : { c1, c2, c3 }) if (c != nullptr) c->removeFromParent();
+    }
+
+    // ---- Save As: the project is the new file from then on. Saving goes there (the old file stays as it was),
+    // and opened from its new folder it still finds its audio.
+    {
+        const auto oldFile = s.getFile();
+        const auto oldText = oldFile.loadFileAsString();
+        const double oldBpm = s.bpm();
+        auto dir2 = tmp.getChildFile ("Saved as");
+        dir2.deleteRecursively();
+        dir2.createDirectory();
+        const auto newFile = dir2.getChildFile ("Moved" + juce::String (te::editFileSuffix));
+        check (s.saveAs (newFile) && newFile.existsAsFile() && s.getFile() == newFile, "Save As writes the new file");
+        s.setBpm (133.0);
+        check (s.save(), "save after Save As");
+        check (oldFile.loadFileAsString() == oldText, "after Save As, saving leaves the old file as it was");
+        const bool opened = s.open (newFile);
+        check (opened && std::abs (s.bpm() - 133.0) < 1e-9, "after Save As, saving goes to the new file");
+        int audio = 0, found = 0;
+        for (auto* t : s.tracks())
+            for (auto* c : t->getClips())
+                if (auto* w = dynamic_cast<te::WaveAudioClip*> (c)) { ++audio; if (w->getOriginalFile().existsAsFile()) ++found; }
+        check (audio > 0 && found == audio, "a project saved to another folder still finds its audio (" + juce::String (found) + " of " + juce::String (audio) + ")");
+        check (s.open (oldFile) && std::abs (s.bpm() - oldBpm) < 1e-9, "the old project is still there, unchanged");
+    }
+
     // ---- FX track and send
     {
         auto* fx = s.addTrack (TrackKind::fx);
@@ -473,6 +691,26 @@ int runSelfTest (te::Engine& engine, juce::PropertiesFile& props)
                "add a tempo + signature change at bar 9");
         s.removeTempoMark (32.0);
         check (s.tempoMarks().size() == 1, "remove it again");
+
+        // moved to another bar, a change lands on that bar, also when it changes the time signature (which makes
+        // the bars after it shorter or longer)
+        const auto base = s.tempoMarks()[0];
+        const double barLen = base.num * 4.0 / base.den;
+        const int otherNum = base.num == 3 ? 5 : 3;
+        s.setTempoMark (4.0 * barLen, base.bpm, otherNum, base.den);          // from bar 5 on: another time signature
+        auto& seq = s.edit().tempoSequence;
+        te::tempo::BarsAndBeats nine;
+        nine.bars = 8;
+        const double withItInPlace = seq.toBeats (nine).inBeats();            // (where bar 9 seems to be while the change is still at bar 5)
+        const double moved = s.moveTempoMark (4.0 * barLen, 9);
+        auto after = s.tempoMarks();
+        const auto where = seq.toBarsAndBeats (seq.toTime (te::BeatPosition::fromBeats (moved)));
+        check (std::abs (withItInPlace - 8.0 * barLen) > 0.5 && after.size() == 2 && std::abs (after[1].beat - moved) < 1e-6 && std::abs (moved - 8.0 * barLen) < 1e-6
+               && where.bars == 8 && std::abs (where.beats.inBeats()) < 1e-6 && after[1].num == otherNum,
+               "a tempo change moved to bar 9 starts at bar 9, with its time signature (it's at beat " + juce::String (moved, 2)
+                   + ", bar " + juce::String (where.bars + 1) + ")");
+        s.removeTempoMark (moved);
+        check (s.tempoMarks().size() == 1, "(and it's removed again)");
     }
 
     // ---- export: one mixed FLAC, and one WAV per track
@@ -488,6 +726,17 @@ int runSelfTest (te::Engine& engine, juce::PropertiesFile& props)
         o.file = tmp.getChildFile ("stems");
         files = s.exportAudio (o);
         check (files.size() == 2, "export one WAV per track (" + juce::String (files.size()) + ")");
+        // two tracks with the same name: each still gets its own file
+        if (s.tracks().size() >= 2)
+        {
+            const auto n0 = s.tracks()[0]->getName(), n1 = s.tracks()[1]->getName();
+            s.tracks()[1]->setName (n0);
+            o.file = tmp.getChildFile ("same names");
+            files = s.exportAudio (o);
+            check (files.size() == 2 && files[0] != files[1] && juce::File (files[0]).existsAsFile() && juce::File (files[1]).existsAsFile(),
+                   "two tracks with the same name are exported to two files (" + files.joinIntoString (", ") + ")");
+            s.tracks()[1]->setName (n1);
+        }
     }
 
     // ---- render the song to a file and make sure there is sound in it
@@ -896,6 +1145,25 @@ int runSelfTest (te::Engine& engine, juce::PropertiesFile& props)
                 a->setSolo (false);
                 say ("solo: " + juce::String (solo.l, 3) + " / " + juce::String (solo.r, 3) + ", without: " + juce::String (open.l, 3) + " / " + juce::String (open.r, 3));
                 check (open.l > mono.l * 1.01f && near (solo.l, open.l) && near (solo.r, open.r), "solo keeps the sound the same (its reverb send too)");
+                // mute: the track is silent, its reverb send too (only its own sound goes; nothing else's)
+                a->setMute (true);
+                auto muted = render ("muted");
+                a->setMute (false);
+                say ("mute: " + juce::String (muted.l, 6) + " / " + juce::String (muted.r, 6));
+                check (muted.l < 1.0e-5f && muted.r < 1.0e-5f, "a muted track is silent, its send to an FX track too");
+                // another track soloed: this one is silent, its send too
+                if (other != nullptr)
+                {
+                    other->setMute (false);
+                    other->setSolo (true);
+                    auto byOther = render ("other soloed");
+                    other->setSolo (false);
+                    other->setMute (true);
+                    auto alone = render ("other alone");
+                    say ("other soloed: " + juce::String (byOther.l, 4) + ", that track alone would be about " + juce::String (mono.l, 4));
+                    check (byOther.l < mono.l * 1.01f && byOther.l > mono.l * 0.5f && near (alone.l, open.l),
+                           "soloing another track silences this one and its send (only the soloed track is heard)");
+                }
             }
 
             // a project saved before the +12 dB faders: its volumes and their automation play the same
@@ -920,6 +1188,28 @@ int runSelfTest (te::Engine& engine, juce::PropertiesFile& props)
                 const float setting = bv != nullptr ? Headroom::shownFromEngine (te::volumeFaderPositionToDB (bv->volParam->getCurrentExplicitValue())) : 0.0f;
                 check (stage && std::abs (setting + 3.0f) < 0.02f && std::abs (pointDb + 10.0f) < 0.05f,
                        "an older project keeps its volumes (-3 dB) and its automation (-10 dB)");
+            }
+
+            // ---- a take a mono track recorded from a stereo pair of inputs holds both inputs: it plays only its own
+            // (what nameTakes sets on such a take)
+            {
+                s.newProject();
+                auto* t = s.addTrack (TrackKind::audio);
+                auto both = writeStereoWav (tmp.getChildFile ("both-inputs.wav"), 1.0, 0.1f, 0.3f, true);
+                auto* w = t != nullptr ? dynamic_cast<te::WaveAudioClip*> (s.importFile (both, *t, {})) : nullptr;
+                if (w != nullptr)
+                {
+                    s.setStereo (*t, false);                 // (the import made the track stereo)
+                    auto mixed = render ("both inputs");
+                    w->setLeftChannelActive (false);
+                    w->setRightChannelActive (true);
+                    auto own = render ("own input");
+                    say ("a take with both inputs: mixed " + juce::String (mixed.l, 3) + ", its own input only " + juce::String (own.l, 3) + " / " + juce::String (own.r, 3));
+                    check (near (own.l, 0.3f) && near (own.r, 0.3f) && mixed.l < 0.25f,
+                           "a take holding both inputs of a pair plays only the track's own input, on both sides");
+                }
+                else
+                    check (false, "import for the shared-pair take test");
             }
 
             // ---- folders: a track in a folder plays through it, so the folder's fader and mute set it; solo still works

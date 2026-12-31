@@ -31,6 +31,8 @@ private:
     std::mutex lock;
     std::map<juce::String, std::shared_ptr<const Hits>> found;   // key: path + size + date
     std::set<juce::String> pending;
+    struct Checked { juce::String key; juce::uint32 at = 0; };
+    std::map<juce::String, Checked> checked;                     // (message thread only) path -> its key, asked once a second
 
     static juce::String keyFor (const juce::File&);
     void finished (const juce::String& key, std::shared_ptr<const Hits>);

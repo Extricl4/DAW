@@ -172,6 +172,7 @@ private:
     static constexpr int margin = 40;                       // room for the shadow
     Pop()                                                   { setOpaque (false); }
     struct Catcher;
+    juce::Component::SafePointer<juce::Component> catcher;  // the layer behind it: a click there closes it
     std::unique_ptr<juce::Component> body;
     juce::String title;
     bool closing = false;
@@ -191,7 +192,7 @@ public:
         if (! getLocalBounds().contains (e.getPosition())) return;
         checked = ! checked;
         repaint();
-        if (onToggle) onToggle (checked);
+        if (auto toggled = onToggle) toggled (checked);      // (a copy: what it does may rebuild the list this row is in)
     }
     void paint (juce::Graphics& g) override
     {

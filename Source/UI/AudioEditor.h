@@ -45,6 +45,7 @@ private:
     double grabSec = 0, startOff = 0;
     te::ClipPosition startPos;
     float peakDb = -100.0f;
+    juce::String measured;                          // the part of the file peakDb is of
     juce::String tip;
 
     static constexpr int barH = 36;
@@ -56,6 +57,7 @@ private:
     int secToX (double s) const;
     void updateInfo();
     void measurePeak();
-    void handleAsyncUpdate() override               { updateInfo(); repaint(); }
+    // the clip changed (an edit here, undo, a change in the arrangement): its peak is looked up again once the mouse is up
+    void handleAsyncUpdate() override               { if (mode == Mode::none) measurePeak(); updateInfo(); repaint(); }
     void valueTreePropertyChanged (juce::ValueTree&, const juce::Identifier&) override { triggerAsyncUpdate(); }
 };

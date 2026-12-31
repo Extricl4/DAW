@@ -97,7 +97,10 @@ public:
 
     // ---- clips
     bool canImport (const juce::File&) const;
+    // (a file that would run past the song's end is cut there; one placed after the end isn't imported)
     te::Clip* importFile (const juce::File&, te::AudioTrack&, te::TimePosition at);
+    static constexpr int maxBars = 300;              // how long a song can be
+    te::TimePosition songEnd() const                { return editPtr->tempoSequence.toTime (te::tempo::BarsAndBeats { maxBars, {} }); }
     te::MidiClip* createMidiClip (te::AudioTrack&, te::TimeRange);
     juce::Array<te::Clip*> splitAt (const juce::Array<te::Clip*>&, te::TimePosition);
 
@@ -120,6 +123,8 @@ public:
     te::InputDevice* armedInput (te::AudioTrack&) const;   // the input it records from, when armed
     void setArmed (te::AudioTrack&, bool);
     bool isMonitoring (te::AudioTrack&) const;
+    static bool wantsMonitoring (const te::AudioTrack&);   // the track's own setting
+    void applyLiveFlags();
     void setMonitoring (te::AudioTrack&, bool);
     void routeLiveMidiTo (te::AudioTrack*);          // the MIDI keyboard plays the selected instrument track (Settings > MIDI)
     void refreshLiveMidi();                          // that setting changed
@@ -151,6 +156,7 @@ public:
     // ---- FX tracks and sends (each FX track listens on its own bus)
     juce::Array<te::AudioTrack*> fxTracks() const;
     int busOf (te::AudioTrack& fx) const;
+    int freeBus (te::AudioTrack* except) const;
     te::AuxSendPlugin* sendTo (te::AudioTrack& source, int bus) const;
     te::AuxSendPlugin* addSend (te::AudioTrack& source, te::AudioTrack& fx);
     void removeSend (te::AudioTrack& source, int bus);
@@ -169,6 +175,7 @@ public:
     std::vector<TempoMark> tempoMarks() const;
     void setTempoMark (double beat, double bpm, int num, int den);      // adds or changes the change at that beat
     void removeTempoMark (double beat);
+    double moveTempoMark (double beat, int bar);                        // to the start of that bar (from 1); returns its new beat
 
     // ---- export
     struct ExportOptions
@@ -181,7 +188,8 @@ public:
         double tailSeconds = 2.0;
     };
     juce::StringArray exportAudio (const ExportOptions&);              // returns the files written (replaces files of the same name)
-    juce::Array<juce::File> exportTargets (const ExportOptions&) const; // the files an export would write
+    juce::Array<juce::File> exportTargets (const ExportOptions&) const;
+    std::vector<std::pair<te::AudioTrack*, juce::File>> stemFiles (const juce::File& base) const; // the files an export would write
 
     // ---- crash recovery
     juce::File autosaveFile() const                 { return file.withFileExtension ("autosave" + juce::String (te::editFileSuffix)); }
@@ -190,7 +198,7 @@ public:
     std::function<void()> onEditChanged;             // a different project was loaded
     std::function<void()> onLookChanged;             // a setting that changes how things are drawn
     std::function<void()> onEditAboutToChange;       // the current project is about to be deleted: let go of it
-    juce::String lastError;                          // why the last open() failed
+    juce::String lastError;                          // why the last open() or saveAs() failed
     juce::String startupNote;                        // something to tell you once the window is up
     bool pluginsOff = false;                         // safe start: VST3 plugins aren't loaded this session
     te::EditItemID liveMidiTrack;                    // the track the MIDI keyboard should play
@@ -204,6 +212,14 @@ private:
     juce::File file;
     struct HoldTimer : public juce::Timer { Session& s; explicit HoldTimer (Session& x) : s (x) {} void timerCallback() override { s.holdPlayhead(); } };
     HoldTimer holdTimer { *this };
+    // The engine won't move a track between inputs while one of them is writing a take (a track added mid-take), and
+    // while it renders (an export, a freeze) there are no inputs at all. applyInputs() starts this when it couldn't
+    // do its work, and it tries again until every track is on its input.
+    juce::TimedCallback inputsRetry { [this]
+    {
+        if (editPtr == nullptr)                 inputsRetry.stopTimer();
+        else if (! transport().isRecording())   applyInputs();
+    } };
     te::TimePosition heldPlayhead;                   // where setPlayhead put it, while no sound is flowing
     te::Edit* heldFor = nullptr;
     friend class StressTest;
@@ -213,12 +229,13 @@ private:
     void valueTreeChildRemoved (juce::ValueTree&, juce::ValueTree&, int) override;
     void valueTreeChildOrderChanged (juce::ValueTree&, int, int) override;
     bool fresh = false;                              // a new project you haven't saved yet
-    void closeEdit();
+    void swapEdit (std::unique_ptr<te::Edit> next, const juce::File& nextFile);
 
     void adopt (std::unique_ptr<te::Edit>, const juce::File&);
     te::Plugin::Ptr insert (te::AudioTrack&, te::Plugin::Ptr, int index);
-    std::unique_ptr<te::Edit> loadProject (const juce::File&);     // a damaged file is put right first
+    std::unique_ptr<te::Edit> loadProject (const juce::File&, const juce::File& as = {});     // a damaged file is put right first
     te::InputDeviceInstance* instanceOn (te::AudioTrack&) const;
+    te::InputDeviceInstance* defaultMidiInput() const;
     bool applyingInputs = false;
     void applyMonoPlugin (te::AudioTrack&);
     void ensureHeadroom (te::AudioTrack*, bool olderProject);    // nullptr: the master

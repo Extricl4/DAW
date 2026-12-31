@@ -384,6 +384,9 @@ public:
         }
     }
 
+    // the list was filled again: a row under the mouse or held down may now be another plugin (or gone)
+    void forget()                                   { hover = pressed = -1; dragging = onStarDown = false; }
+
     static juce::Rectangle<int> starArea (const Row& row)  { return row.r.withTrimmedRight (6).removeFromRight (22).withSizeKeepingCentre (22, 22); }
     int rowAt (juce::Point<int> p) const
     {
@@ -599,14 +602,15 @@ void Browser::refill()
     int total = 0;
     std::set<juce::String> seen;                  // the same plugin twice (a mono and a stereo version, say): once
     std::map<juce::String, std::vector<Item>> byMakerGroups;
+    const auto types = engine.getPluginManager().knownPluginList.getTypes();
     {
         // the makers' colours, from every plugin you have (effects and instruments alike, so they match on both tabs)
         juce::StringArray makers;
-        for (auto& d : engine.getPluginManager().knownPluginList.getTypes())
+        for (auto& d : types)
             makers.add (PluginKinds::maker (d.manufacturerName));
         PluginColours::assign (makers);
     }
-    for (auto& d : engine.getPluginManager().knownPluginList.getTypes())
+    for (auto& d : types)
     {
         if (d.isInstrument != instruments || (d.pluginFormatName != "VST3" && ! StockPlugins::isStock (d))) continue;
         auto maker = PluginKinds::maker (d.manufacturerName);
@@ -648,6 +652,7 @@ void Browser::refill()
                                        + (Dialogs::pluginScanStatus().running ? "\n" + Dialogs::pluginScanStatus().now : juce::String())
                                  : juce::String ("Nothing matches");
     showScanState();
+    list->forget();
     resized();
     list->repaint();
 }

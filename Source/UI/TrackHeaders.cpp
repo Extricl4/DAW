@@ -95,7 +95,7 @@ TrackHeader::TrackHeader (ViewState& v, te::AudioTrack& t) : track (&t), view (v
     {
         if (auto p = params[autoParam.getSelectedItemIndex()])
         {
-            view.autoParam[track->itemID] = p->paramID;
+            view.autoParam[track->itemID] = ViewState::laneKey (*p);
             view.changed();
         }
     };
@@ -105,6 +105,7 @@ TrackHeader::TrackHeader (ViewState& v, te::AudioTrack& t) : track (&t), view (v
     {
         if (auto* p = view.autoParamOf (*track))
         {
+            view.session.mark ("Read automation");      // its own undo step
             auto& c = p->getCurve();
             c.bypass = ! c.bypass.get();
             refresh (number);

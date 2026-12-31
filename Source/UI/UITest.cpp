@@ -437,6 +437,43 @@ private:
                             const double endBefore = dp->getEndBeat().inBeats();
                             r.pasteNotes();
                             check (dp->getEndBeat().inBeats() > endBefore + 1.0, "piano roll: a paste past the end makes the part longer");
+
+                            // a group of notes dragged down past the lowest key: they stop together (a chord keeps its
+                            // shape), and their names are drawn on the way without trouble
+                            mc.setRollClip (kp);
+                            r.updateDrums (true);
+                            auto& ks = kp->getSequence();
+                            ks.addNote (4, te::BeatPosition::fromBeats (0.0), te::BeatDuration::fromBeats (1.0), 100, 0, nullptr);
+                            ks.addNote (64, te::BeatPosition::fromBeats (0.0), te::BeatDuration::fromBeats (1.0), 100, 0, nullptr);
+                            r.fitToView();
+                            r.topNote = 70;
+                            r.setToolIndex (0);
+                            r.selected.clear();
+                            te::MidiNote* high = nullptr;
+                            for (auto* n : ks.getNotes()) { r.selected.add (n->state); if (n->getNoteNumber() == 64) high = n; }
+                            if (high != nullptr)
+                            {
+                                const auto nr = r.noteRect (*high);
+                                const juce::Point<float> a ((float) nr.getX() + 3.0f, (float) nr.getCentreY()), b = a.translated (0.0f, 30.0f * (float) r.rowH);
+                                auto mouse = juce::Desktop::getInstance().getMainMouseSource();
+                                const auto when = juce::Time::getCurrentTime();
+                                const juce::ModifierKeys left (juce::ModifierKeys::leftButtonModifier);
+                                auto ev = [&] (juce::Point<float> p, juce::ModifierKeys m, bool dragged)
+                                {
+                                    return juce::MouseEvent (mouse, p, m, 1.0f, 0, 0, 0, 0, &r, &r, when, a, when, 1, dragged);
+                                };
+                                r.mouseDown (ev (a, left, false));
+                                for (int k = 1; k <= 6; ++k) r.mouseDrag (ev (a + (b - a) * ((float) k / 6.0f), left, true));
+                                const auto pic = r.createComponentSnapshot (r.getLocalBounds(), true, 1.0f);      // drawn mid-drag
+                                r.mouseUp (ev (b, {}, true));
+                                int lo = 999, hi = -1;
+                                for (auto* n : ks.getNotes()) { lo = juce::jmin (lo, n->getNoteNumber()); hi = juce::jmax (hi, n->getNoteNumber()); }
+                                check (pic.isValid() && ks.getNumNotes() == 2 && lo == 0 && hi == 60,
+                                       "piano roll: notes dragged past the lowest key stop together, the chord keeps its shape (now "
+                                       + juce::String (lo) + " and " + juce::String (hi) + ")");
+                            }
+                            else
+                                check (false, "notes for the drag test");
                         }
                         mc.setRollClip (nullptr);
                     }
@@ -540,6 +577,102 @@ private:
                     check (session.edit().getMasterPluginList().size() == masterBefore, "an effect that won't start isn't added to the master");
                     known.removeType (synth);
                     known.removeType (fx);
+                }
+
+                // ---- every track is its own: a copy shares nothing with the original (plugins, automation, its FX
+                // bus, monitoring), and two sends on one track each have their own automation lane
+                {
+                    auto* src = session.addTrack (TrackKind::audio, -1, "Separate");
+                    auto* fxA = session.addTrack (TrackKind::fx, -1, "Verb");
+                    auto* fxB = session.addTrack (TrackKind::fx, -1, "Echo");
+                    if (src != nullptr && fxA != nullptr && fxB != nullptr)
+                    {
+                        session.addBuiltIn (*src, "volume", -1);
+                        session.addSend (*src, *fxA);
+                        session.addSend (*src, *fxB);
+                        session.setMonitoring (*src, true);
+                        auto* vol = Session::automationParams (*src)[0];
+                        vol->getCurve().addPoint (te::TimePosition::fromSeconds (1.0), 0.3f, 0.0f);
+
+                        // two sends: each lane shows its own send, not the first one twice
+                        auto params = Session::automationParams (*src);
+                        te::AutomatableParameter* sendB = nullptr;
+                        for (auto* p : params)
+                            if (auto* as = dynamic_cast<te::AuxSendPlugin*> (p->getPlugin()); as != nullptr && as->getBusNumber() == session.busOf (*fxB))
+                                sendB = p;
+                        if (sendB != nullptr) mc.view.autoParam[src->itemID] = ViewState::laneKey (*sendB);
+                        check (sendB != nullptr && mc.view.autoParamOf (*src) == sendB, "two sends on a track: each has its own automation lane");
+
+                        auto* copy = session.duplicateTrack (*src);
+                        auto* fxCopy = session.duplicateTrack (*fxA);
+                        bool ownIDs = copy != nullptr;
+                        if (copy != nullptr)
+                            for (auto* p : copy->pluginList.getPlugins())
+                                for (auto* q : src->pluginList.getPlugins())
+                                    if (p->itemID == q->itemID) ownIDs = false;
+                        check (ownIDs, "a copied track's plugins are its own (none shares an ID with the original's)");
+                        if (copy != nullptr)
+                        {
+                            auto* copyVol = Session::automationParams (*copy)[0];
+                            copyVol->getCurve().addPoint (te::TimePosition::fromSeconds (2.0), 0.9f, 0.0f);
+                            check (vol->getCurve().getNumPoints() == 1 && copyVol->getCurve().getNumPoints() == 2,
+                                   "a copied track's automation is its own (a point added to the copy isn't on the original)");
+                            check (session.isMonitoring (*src) && ! session.isMonitoring (*copy),
+                                   "a copy of a monitoring track doesn't monitor too");
+                        }
+                        check (fxCopy != nullptr && session.busOf (*fxCopy) != session.busOf (*fxA) && session.busOf (*fxCopy) != session.busOf (*fxB),
+                               "a copied FX track gets its own bus (the original's sends don't reach it)");
+
+                        // a project where two FX tracks share a bus: split as it opens
+                        if (fxCopy != nullptr)
+                            for (auto* p : fxCopy->pluginList.getPlugins())
+                                if (auto* ar = dynamic_cast<te::AuxReturnPlugin*> (p)) ar->busNumber = session.busOf (*fxA);
+                        const auto fxCopyID = fxCopy != nullptr ? fxCopy->itemID : te::EditItemID();
+                        session.save();
+                        session.open (session.getFile());
+                        auto* fxA2 = [&]() -> te::AudioTrack* { for (auto* t : session.fxTracks()) if (t->getName() == "Verb") return t; return nullptr; }();
+                        auto* fxCopy2 = dynamic_cast<te::AudioTrack*> (te::findTrackForID (session.edit(), fxCopyID));
+                        check (fxA2 != nullptr && fxCopy2 != nullptr && session.busOf (*fxA2) != session.busOf (*fxCopy2),
+                               "two FX tracks on one bus are given a bus each when the project opens");
+                    }
+                    else
+                        check (false, "tracks for the separation test");
+                }
+
+                // ---- automation only moves the mixer's fader to show it: the track's own setting is left as it was
+                if (auto* at = session.addTrack (TrackKind::audio, -1, "Automated"))
+                {
+                    session.setVolumeDb (at, -6.0f);
+                    auto& param = *at->getVolumePlugin()->volParam;
+                    const float setting = param.getCurrentExplicitValue();
+                    param.getCurve().addPoint (te::TimePosition(), te::decibelsToVolumeFaderPosition (-30.0f), 0.0f);
+                    param.getCurve().addPoint (te::TimePosition::fromSeconds (4.0), te::decibelsToVolumeFaderPosition (-20.0f), 0.0f);
+                    param.updateToFollowCurve (te::TimePosition::fromSeconds (2.0));       // (what playing does)
+                    const float live = param.getCurrentValue(), playing = session.volumeDb (at);
+                    mc.mixer.rebuild();
+                    MixerStrip* strip = nullptr;
+                    for (auto* st : mc.mixer.strips) if (st->track.get() == at) strip = st;
+                    if (strip != nullptr) strip->tick();
+                    check (strip != nullptr && std::abs (playing + 6.0f) > 3.0f && std::abs ((float) strip->fader.getValue() - playing) < 0.02f,
+                           "the mixer's fader follows automation as it plays");
+                    check (std::abs (param.getCurrentExplicitValue() - setting) < 1.0e-6f && std::abs (param.getCurrentValue() - live) < 1.0e-7f,
+                           "automation playing changes neither the track's own volume setting nor the value that's playing");
+                }
+                else
+                    check (false, "a track for the automation test");
+
+                // ---- the start window lists every saved project that has tracks, however little is on them yet;
+                // the empty one made at start isn't listed
+                {
+                    session.newProject();
+                    session.addTrack (TrackKind::audio, -1, "Guitar");
+                    session.addTrack (TrackKind::instrument, -1, "Keys");
+                    session.save();
+                    const auto small = session.getFile();
+                    session.newProject();
+                    const auto listed = StartWindow::projects (session, session.settings, 14);
+                    check (listed.contains (small), "the start window lists a saved project with only empty tracks on it");
+                    check (! listed.contains (session.getFile()), "the start window doesn't list the empty project just made");
                 }
                 finish();
                 break;

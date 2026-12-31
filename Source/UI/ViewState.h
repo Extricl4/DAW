@@ -26,7 +26,14 @@ struct ViewState : public juce::ChangeBroadcaster
     te::EditItemID pianoClip;           // the MIDI clip open in the piano roll
     bool follow = true;                 // page along with the playhead
     std::set<te::EditItemID> autoShown;             // tracks showing an automation lane
-    std::map<te::EditItemID, juce::String> autoParam;  // which setting each lane shows (parameter ID)
+    std::map<te::EditItemID, juce::String> autoParam;  // which setting each lane shows (laneKey)
+    // a lane's setting by its plugin and parameter: every send's level has the same parameter ID ("send level"),
+    // so with two sends on a track the ID alone would show the first send's automation for both
+    static juce::String laneKey (const te::AutomatableParameter& p)
+    {
+        auto* plugin = p.getPlugin();
+        return (plugin != nullptr ? plugin->itemID.toString() : juce::String()) + "/" + p.paramID;
+    }
     static constexpr int autoH = 56;
 
     static constexpr int minHeight = 34, maxHeight = 160;
@@ -46,7 +53,7 @@ struct ViewState : public juce::ChangeBroadcaster
     static constexpr double minZoom = 1.5, maxZoom = 200000.0;   // in: down to single samples
 
     // the song is at most 300 bars long: nothing is drawn, played or recorded after that
-    static constexpr int maxBars = 300;
+    static constexpr int maxBars = Session::maxBars;
     double endBeat() const              { return tempo().toBeats (te::tempo::BarsAndBeats { maxBars, {} }).inBeats(); }
     te::TimePosition endTime() const    { return toTime (endBeat()); }
     te::TimePosition clampedTime (double beat) const { return toTime (juce::jlimit (0.0, endBeat(), beat)); }
@@ -181,7 +188,7 @@ struct ViewState : public juce::ChangeBroadcaster
         auto it = autoParam.find (t.itemID);
         if (it != autoParam.end())
             for (auto* p : params)
-                if (p->paramID == it->second) return p;
+                if (laneKey (*p) == it->second) return p;
         return params.getFirst();
     }
 

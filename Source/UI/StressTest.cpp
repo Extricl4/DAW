@@ -13,7 +13,8 @@
 namespace
 {
     // A stand-in for an audio interface: calls the engine from its own thread, in real time,
-    // with a little noise on the inputs so recordings have something in them.
+    // with a little noise on the inputs so recordings have something in them (input 1 at -20 dB, input 2 at -32 dB:
+    // different, so a test can tell which one a track is given).
     class FakeAudioThread : public juce::Thread
     {
     public:
@@ -31,7 +32,7 @@ namespace
             {
                 for (int c = 0; c < 2; ++c)
                     for (int i = 0; i < block; ++i)
-                        buf.setSample (c, i, (r.nextFloat() - 0.5f) * 0.2f);
+                        buf.setSample (c, i, (r.nextFloat() - 0.5f) * (c == 0 ? 0.2f : 0.05f));
                 hosted.processBlock (buf, midi);
                 ++blocks;
                 next += block * 1000.0 / rate;
@@ -237,12 +238,111 @@ private:
         }
     }
 
+    // Then: two audio tracks on the same input, only one monitoring. Only that one plays the live input (its meter
+    // moves); the other stays silent until it monitors too (the engine monitors per input: see Session::applyInputs).
+    int monStage = 0, monTicks = 0;
+    float monA = -100.0f, monB = -100.0f, monAOn = -100.0f, monShared = -100.0f, monAfterRender = -100.0f;
+    bool monFailed = false;
+    LevelWatcher monMeterA, monMeterB;
+    te::AudioTrack::Ptr monTrackA, monTrackB;
+    static float levelOf (LevelWatcher& w)
+    {
+        float l = -100.0f;
+        if (w.measurer != nullptr)
+            for (int ch = 0; ch < 2; ++ch) l = juce::jmax (l, w.client.getAndClearAudioLevel (ch).dB);
+        return l;
+    }
+    bool checkingMonitoring()
+    {
+        switch (monStage)
+        {
+            case 0:
+            {
+                monTrackA = session.addTrack (TrackKind::audio);
+                monTrackB = session.addTrack (TrackKind::audio);
+                if (monTrackA == nullptr || monTrackB == nullptr || session.numInputChannels() < 1) { monStage = 9; return false; }
+                for (auto* t : { monTrackA.get(), monTrackB.get() })
+                {
+                    session.setStereo (*t, false, false);
+                    session.setInputChoice (*t, 0);
+                }
+                session.setMonitoring (*monTrackA, false);
+                session.setMonitoring (*monTrackB, true);
+                if (auto* lm = monTrackA->getLevelMeterPlugin()) monMeterA.attach (*lm);
+                if (auto* lm = monTrackB->getLevelMeterPlugin()) monMeterB.attach (*lm);
+                monStage = 1; monTicks = 0;
+                return true;
+            }
+            case 1:
+                levelOf (monMeterA); levelOf (monMeterB);
+                if (++monTicks < 60) return true;                   // the engine picks up the new tracks
+                monStage = 2; monTicks = 0;
+                return true;
+            case 2:
+                monA = juce::jmax (monA, levelOf (monMeterA));
+                monB = juce::jmax (monB, levelOf (monMeterB));
+                if (++monTicks < 60) return true;
+                session.setMonitoring (*monTrackA, true);
+                monStage = 3; monTicks = 0;
+                return true;
+            case 3:
+                if (++monTicks > 60) monAOn = juce::jmax (monAOn, levelOf (monMeterA)); else levelOf (monMeterA);
+                if (monTicks < 120) return true;
+                monFailed = ! (monB > -40.0f && monA < -80.0f && monAOn > -40.0f);
+                std::cout << (monFailed ? "FAILED" : "PASS") << "  only the monitoring track plays the live input (monitoring "
+                          << juce::String (monB, 1) << " dB, the other on the same input " << juce::String (monA, 1)
+                          << " dB, then monitoring too " << juce::String (monAOn, 1) << " dB)" << std::endl;
+                // next: the other track goes stereo (inputs 1 + 2 become a pair), and this mono one moves to input 2:
+                // it must be given input 2 only (-32 dB), not the louder input 1 or the two mixed
+                session.setStereo (*monTrackB, true, false);
+                session.setInputChoice (*monTrackA, 1);
+                monStage = 4; monTicks = 0;
+                return true;
+            case 4:
+            {
+                const float l = levelOf (monMeterA);
+                if (++monTicks > 80) monShared = juce::jmax (monShared, l);
+                if (monTicks < 160) return true;
+                const bool ok = monShared > -35.0f && monShared < -29.0f;
+                monFailed = monFailed || ! ok;
+                std::cout << (ok ? "PASS" : "FAILED") << "  a mono track sharing a stereo pair of inputs gets only its own input (input 2 is at -32 dB: "
+                          << juce::String (monShared, 1) << " dB)" << std::endl;
+                // next: the engine takes the inputs away while it renders (an export, a freeze), and a timer or a
+                // message from the interface can ask for the tracks to be put on their inputs right then. Nothing may
+                // come of it: afterwards the track still gets input 2 only
+                {
+                    const te::Edit::ScopedRenderStatus rendering (session.edit(), true);
+                    session.applyInputs();
+                }
+                monStage = 5; monTicks = 0;
+                return true;
+            }
+            case 5:
+            {
+                const float l = levelOf (monMeterA);
+                if (++monTicks > 80) monAfterRender = juce::jmax (monAfterRender, l);
+                if (monTicks < 160) return true;
+                const bool ok = monAfterRender > -35.0f && monAfterRender < -29.0f;
+                monFailed = monFailed || ! ok;
+                std::cout << (ok ? "PASS" : "FAILED") << "  ... also after the inputs were asked for during a render ("
+                          << juce::String (monAfterRender, 1) << " dB)" << std::endl;
+                monMeterA.detach(); monMeterB.detach();
+                for (auto* t : { monTrackA.get(), monTrackB.get() }) session.deleteTrack (*t);
+                monTrackA = monTrackB = nullptr;
+                session.edit().getUndoManager().clearUndoHistory();
+                monStage = 9;
+                return false;
+            }
+            default: return false;
+        }
+    }
+
     void timerCallback() override
     {
         // a render is running (exporting from the dialog): the app is waiting for it, and so does the test
         if (AppUIBehaviour::rendering)
             return;
-        if (checkingGuideNotes())
+        if (checkingGuideNotes() || checkingMonitoring())
             return;
         // a dialog or progress window is up: you couldn't touch the project either
         if (juce::ModalComponentManager::getInstance()->getNumModalComponents() > 0)
@@ -289,6 +389,8 @@ private:
         checkMono();
         checkSongEnd();
         checkFolders();
+        checkInputs();
+        checkSeparate();
 
         if (done % 5 == 0 && done % 25 != 0)
             checkClipPictures();
@@ -324,11 +426,16 @@ private:
         auto fresh = lanes.createComponentSnapshot (lanes.getLocalBounds(), true, 1.0f);
         counts["checked the clip pictures"]++;
 
+        // (a take being recorded isn't a kept picture: it's drawn from the recording as it grows, so two looks at it
+        // a moment apart are allowed to differ)
+        juce::RectangleList<int> live;
+        for (auto& lt : lanes.liveTakes) live.add (lt.drawn.expanded (2));
         juce::Image::BitmapData a (shown, juce::Image::BitmapData::readOnly), b (fresh, juce::Image::BitmapData::readOnly);
         int differing = 0;
         for (int y = 0; y < a.height; ++y)
             for (int x = 0; x < a.width; ++x)
             {
+                if (! live.isEmpty() && live.containsPoint (x, y)) continue;
                 // (smoothed edges can come out a level or two apart where a redraw's pieces meet: the same picture)
                 const auto p = a.getPixelColour (x, y), q = b.getPixelColour (x, y);
                 if (std::max ({ std::abs (p.getRed() - q.getRed()), std::abs (p.getGreen() - q.getGreen()),
@@ -427,6 +534,188 @@ private:
         }
     }
 
+    // every audio track: plays its input live exactly when it monitors (its own setting, whatever other tracks on the
+    // same input do), and an input monitors exactly when a track on it does (also after undo / redo, open, delete)
+    int inputMismatches = 0, inputsBusy = 0;
+    // everything about the inputs in one line: each input with its channels and the tracks on it, which pairs are
+    // paired, and what each audio track wants and has
+    juce::String inputsNow()
+    {
+        juce::String text;
+        auto& dm = session.engine.getDeviceManager();
+        if (session.edit().getCurrentPlaybackContext() == nullptr) text << "(no inputs: rendering " << (int) session.edit().isRendering() << ") ";
+        for (auto* inst : session.instances (TrackKind::audio))
+        {
+            text << "[" << inst->getInputDevice().getName() << " ch";
+            if (auto* wd = dynamic_cast<te::WaveInputDevice*> (&inst->getInputDevice()))
+                for (auto& ch : wd->getChannels()) text << " " << (int) ch.indexInDevice;
+            text << (inst->isRecording() ? " writing" : "") << " ->";
+            for (auto id : inst->getTargets())
+                if (auto* x = te::findTrackForID (session.edit(), id)) text << " " << x->getName(); else text << " ?" << id.toString();
+            text << "] ";
+        }
+        text << "paired:";
+        for (int p = 0; p + 1 < session.numInputChannels(); p += 2) text << " " << (int) dm.isDeviceInChannelStereo (p);
+        for (auto* t : tracks())
+            if (Session::kindOf (*t) == TrackKind::audio)
+            {
+                text << " | " << t->getName() << (session.isStereo (*t) ? " st" : " mono") << " in " << session.inputChannelOf (*t)
+                     << (session.isMonitoring (*t) ? " mon" : "") << (t->isFrozen (te::Track::anyFreeze) ? " frozen" : "");
+                for (auto* p : t->pluginList.getPlugins())
+                    if (auto* c = dynamic_cast<CentrePlugin*> (p); c != nullptr && c->isInput())
+                        text << " pick " << c->pick.load() << "/" << c->state.getProperty ("pick", -99).toString();
+            }
+        if (session.inputsRetry.isTimerRunning()) text << " (retrying)";
+        if (session.transport().isRecording()) text << " (recording)";
+        return text;
+    }
+    void checkInputs()
+    {
+        // what the app does a moment after a change: the interface's inputs finish being rebuilt, the session hears
+        // of it, and puts the tracks on their inputs
+        session.engine.getDeviceManager().dispatchPendingUpdates();
+        session.engine.getDeviceManager().dispatchPendingMessages();
+        session.handleUpdateNowIfNeeded();
+        if (session.transport().isRecording())
+            return;                                       // tracks stay on their inputs until the take ends
+        if (session.inputsRetry.isTimerRunning())
+            session.applyInputs();                        // ... and are put right a moment after it
+        if (session.inputsRetry.isTimerRunning())
+        {
+            // the engine is still writing the take: the tracks are moved when it's done (tried again 4 times a second)
+            if (++inputsBusy <= 3) std::cout << "(inputs busy after a take at step " << done << ")" << std::endl;
+            return;
+        }
+        std::map<te::InputDevice*, bool> wanted;
+        for (auto* inst : session.instances (TrackKind::audio))
+            for (auto* t : tracks())
+                if (Session::kindOf (*t) == TrackKind::audio && inst->getTargets().contains (t->itemID))
+                    wanted[&inst->getInputDevice()] |= session.isMonitoring (*t);
+        // each audio track with an input is on exactly one input device (and none without one)
+        for (auto* t : tracks())
+            if (Session::kindOf (*t) == TrackKind::audio)
+            {
+                int on = 0;
+                for (auto* inst : session.instances (TrackKind::audio))
+                    if (inst->getTargets().contains (t->itemID)) ++on;
+                const bool hasInput = session.inputChoice (*t) >= 0;
+                if (on != (hasInput ? 1 : 0) && ++inputMismatches <= 5)
+                {
+                    std::cout << "INPUT MISMATCH after step " << done << " on " << t->getName() << ": input " << session.inputChoice (*t)
+                              << " (channel " << session.inputChannelOf (*t) << ", stereo " << (int) session.isStereo (*t) << "), on " << on << " input devices;";
+                    for (auto* inst : session.instances (TrackKind::audio))
+                    {
+                        std::cout << " [" << inst->getInputDevice().getName() << ":";
+                        for (auto id : inst->getTargets())
+                            if (auto* x = te::findTrackForID (session.edit(), id)) std::cout << " " << x->getName();
+                        std::cout << "]";
+                    }
+                    std::cout << std::endl;
+                }
+            }
+        for (auto* inst : session.instances (TrackKind::audio))
+        {
+            auto& d = inst->getInputDevice();
+            const bool on = d.getMonitorMode() == te::InputDevice::MonitorMode::on;
+            if (on != wanted[&d] && ++inputMismatches <= 5)
+                std::cout << "INPUT MISMATCH after step " << done << ": " << d.getName() << " monitors " << (int) on
+                          << ", tracks on it want " << (int) wanted[&d] << std::endl;
+            for (auto* t : tracks())
+                if (Session::kindOf (*t) == TrackKind::audio && inst->getTargets().contains (t->itemID)
+                    && inst->isLivePlayEnabled (*t) != (on && session.isMonitoring (*t)) && ++inputMismatches <= 5)
+                    std::cout << "INPUT MISMATCH after step " << done << " on " << t->getName() << ": monitoring "
+                              << (int) session.isMonitoring (*t) << ", plays " << d.getName() << " live "
+                              << (int) inst->isLivePlayEnabled (*t) << std::endl;
+        }
+        // a mono track on a stereo pair of inputs (a stereo track uses the pair) takes only its own input
+        for (auto* t : tracks())
+            if (Session::kindOf (*t) == TrackKind::audio)
+            {
+                int expected = -1;
+                if (! session.isStereo (*t))
+                    if (auto* inst = session.instanceOn (*t))
+                        if (auto* wd = dynamic_cast<te::WaveInputDevice*> (&inst->getInputDevice()); wd != nullptr && wd->isStereoPair())
+                            expected = session.inputChannelOf (*t) & 1;
+                for (auto* p : t->pluginList.getPlugins())
+                    if (auto* c = dynamic_cast<CentrePlugin*> (p); c != nullptr && c->isInput() && c->pick.load() != expected && ++inputMismatches <= 5)
+                        std::cout << "INPUT MISMATCH after step " << done << " (" << recent.joinIntoString (", ") << ") on " << t->getName() << ": takes input side "
+                                  << c->pick.load() << " of its pair, should be " << expected << "\n   " << inputsNow() << std::endl;
+            }
+        // ... and putting the tracks on their inputs again changes nothing (it's done after every change, so what it
+        // leaves is where things must stay). Now and then only: the rest of the time the test just looks.
+        if (done % 30 == 0)
+        {
+            const auto before = inputsNow();
+            session.applyInputs();
+            if (const auto after = inputsNow(); after != before && ++inputMismatches <= 5)
+                std::cout << "INPUT MISMATCH after step " << done << " (" << recent.joinIntoString (", ") << "): the inputs changed when they were applied again\n   before: "
+                          << before << "\n   after:  " << after << std::endl;
+        }
+        // an instrument track is on one MIDI input at most (on two, each note would reach it twice)
+        for (auto* t : tracks())
+            if (Session::kindOf (*t) == TrackKind::instrument)
+            {
+                int on = 0;
+                for (auto* inst : session.instances (TrackKind::instrument))
+                    if (inst->getTargets().contains (t->itemID)) ++on;
+                if (on > 1 && ++inputMismatches <= 5)
+                    std::cout << "INPUT MISMATCH after step " << done << " on " << t->getName() << ": on " << on << " MIDI inputs at once" << std::endl;
+            }
+        // instrument tracks the same: one plays the keyboard live exactly when it monitors (not because another does)
+        for (auto* inst : session.instances (TrackKind::instrument))
+            for (auto* t : tracks())
+                if (Session::kindOf (*t) == TrackKind::instrument && inst->getTargets().contains (t->itemID))
+                {
+                    const auto mode = inst->getInputDevice().getMonitorMode();
+                    const bool expected = Session::wantsMonitoring (*t) && (mode == te::InputDevice::MonitorMode::on
+                                              || (mode == te::InputDevice::MonitorMode::automatic && inst->isRecordingEnabled (t->itemID)));
+                    if (inst->isLivePlayEnabled (*t) != expected && ++inputMismatches <= 5)
+                        std::cout << "INPUT MISMATCH after step " << done << " on " << t->getName() << ": monitoring "
+                                  << (int) Session::wantsMonitoring (*t) << ", plays " << inst->getInputDevice().getName() << " live "
+                                  << (int) inst->isLivePlayEnabled (*t) << std::endl;
+                }
+    }
+
+    // every track is its own: no two tracks, parts or plugins share an ID (a plugin window or an automation lane
+    // would reach the other one), no two FX tracks share a bus (a send would reach both), and a track's automation
+    // lane shows one of its own settings
+    int sharedThings = 0;
+    void checkSeparate()
+    {
+        std::map<te::EditItemID, juce::String> seen;
+        auto note = [&] (te::EditItemID id, const juce::String& what)
+        {
+            auto [it, isNew] = seen.emplace (id, what);
+            if (! isNew && ++sharedThings <= 5)
+                std::cout << "SHARED after step " << done << " (" << recent.joinIntoString (", ") << "): " << what << " has the same ID as " << it->second << std::endl;
+        };
+        std::map<int, juce::String> buses;
+        for (auto* t : tracks())
+        {
+            note (t->itemID, "track " + t->getName());
+            for (auto* c : t->getClips()) note (c->itemID, "part " + c->getName() + " on " + t->getName());
+            for (auto* p : t->pluginList.getPlugins()) note (p->itemID, p->getName() + " on " + t->getName());
+            if (Session::kindOf (*t) == TrackKind::fx)
+            {
+                const int bus = session.busOf (*t);
+                if (auto [it, isNew] = buses.emplace (bus, t->getName()); ! isNew && ++sharedThings <= 5)
+                    std::cout << "SHARED after step " << done << ": FX tracks " << t->getName() << " and " << it->second << " on bus " << bus << std::endl;
+            }
+            if (auto* p = mc.view.autoParamOf (*t); p != nullptr && p->getPlugin() != nullptr
+                && t->pluginList.indexOf (p->getPlugin()) < 0 && ++sharedThings <= 5)
+                std::cout << "SHARED after step " << done << ": " << t->getName() << "'s automation lane shows " << p->getPlugin()->getName()
+                          << " of another track" << std::endl;
+        }
+        for (auto* p : session.edit().getMasterPluginList().getPlugins()) note (p->itemID, p->getName() + " on the master");
+        // a send reaches an FX track that's there (one left over would reach whichever FX track gets its bus next)
+        for (auto* t : tracks())
+            for (auto* p : t->pluginList.getPlugins())
+                if (auto* as = dynamic_cast<te::AuxSendPlugin*> (p); as != nullptr && buses.count (as->getBusNumber()) == 0 && ++sharedThings <= 5)
+                    std::cout << "SHARED after step " << done << ": " << t->getName() << " sends to bus " << as->getBusNumber() << ", which no FX track has" << std::endl;
+    }
+
+    int failures() const { return stalePictures + monoMismatches + pastEnd + folderMismatches + inputMismatches + sharedThings + (guideFailed ? 1 : 0) + (monFailed ? 1 : 0); }
+
     void finish()
     {
         stopTimer();
@@ -440,16 +729,19 @@ private:
         if (monoMismatches > 0) std::cout << "FAILED: " << monoMismatches << " times a track's mono setting and its mono plugin disagreed\n";
         if (pastEnd > 0) std::cout << "FAILED: " << pastEnd << " times the playhead or the view was past the song's end\n";
         if (folderMismatches > 0) std::cout << "FAILED: " << folderMismatches << " times a folder and its tracks disagreed\n";
+        if (inputMismatches > 0) std::cout << "FAILED: " << inputMismatches << " times a track's monitoring and what it played live disagreed\n";
+        if (sharedThings > 0) std::cout << "FAILED: " << sharedThings << " times two tracks shared something that should be their own\n";
         if (guideFailed) std::cout << "FAILED: notes played in the piano roll made no sound\n";
+        if (monFailed) std::cout << "FAILED: the live input reached a track it shouldn't have (the checks at the start)\n";
         std::cout << std::flush;
         audio.reset();
-        juce::JUCEApplication::getInstance()->setApplicationReturnValue (stalePictures + monoMismatches + pastEnd + folderMismatches + (guideFailed ? 1 : 0) > 0 ? 1 : 0);
+        juce::JUCEApplication::getInstance()->setApplicationReturnValue (failures() > 0 ? 1 : 0);
         juce::MessageManager::callAsync ([this] { delete this; });     // before the app (and the engine) close
         juce::JUCEApplication::quit();
        #if JUCE_LINUX
         // JUCE's Linux message loop can miss a quit that arrives while a nested loop has just run (it then waits
         // for an event that never comes). Only a test run ends this way, so it ends itself if that happens.
-        const int code = stalePictures + monoMismatches + pastEnd + folderMismatches + (guideFailed ? 1 : 0) > 0 ? 1 : 0;
+        const int code = failures() > 0 ? 1 : 0;
         std::thread ([code]
         {
             std::this_thread::sleep_for (std::chrono::seconds (20));
@@ -580,7 +872,7 @@ private:
                 if (! params.isEmpty())
                 {
                     auto* p = params[rng.nextInt (params.size())];
-                    v.autoParam[t->itemID] = p->paramID;
+                    v.autoParam[t->itemID] = ViewState::laneKey (*p);
                     s.mark (what);
                     auto& curve = p->getCurve();
                     if (curve.getNumPoints() > 0 && rng.nextInt (3) == 0) curve.removePoint (rng.nextInt (curve.getNumPoints()));
@@ -871,6 +1163,8 @@ private:
         counts[what]++;
         if (verbose) std::cout << "   done: " << what << std::endl;
         lastWhat = what;
+        recent.add (what);
+        if (recent.size() > 6) recent.remove (0);
     }
     // ---- the mouse: real down / drag / up sequences (and double-clicks, wheel, right-clicks) sent straight
     // into the editors, with every tool and modifier, the way a hand on a mouse would
@@ -989,6 +1283,7 @@ private:
 
 public:
     juce::String lastWhat;
+    juce::StringArray recent;                    // the last few steps, for a failure's message
     const bool keepDamaged = juce::SystemStats::getEnvironmentVariable ("OBSIDIAN_KEEP_DAMAGED", {}).isNotEmpty();
     bool verbose = false, stay = false, focusNew = false, damage = false;   // --damage: many damaged projects
     int mouseWeight = 0;                       // --mouse: how much of the run is mouse work (out of 100 + this)

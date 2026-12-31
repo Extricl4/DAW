@@ -515,7 +515,6 @@ void Ruler::mouseDrag (const juce::MouseEvent& e)
     switch (drag)
     {
         case Drag::scrub:    seek (e.x); break;
-        case Drag::loopNew:  if (e.mouseWasDraggedSinceMouseDown()) { setLoop (grabBeat, beat); tc.looping = true; } break;
         case Drag::loopA:    setLoop (beat, loopB0); break;
         case Drag::loopB:    setLoop (loopA0, beat); break;
         case Drag::loopMove: { auto d = view.snapBeat (loopA0 + (beat - grabBeat)) - loopA0; setLoop (loopA0 + d, loopB0 + d); break; }
@@ -1421,6 +1420,8 @@ void Lanes::mouseDown (const juce::MouseEvent& e)
     {
         view.selectedClips = { hit.clip->itemID };
         view.changed();
+        if (mode == Mode::fadeIn || mode == Mode::fadeOut)
+            view.session.mark ("Fade");       // its own undo step (it would undo together with whatever came before)
     }
     else if (view.snap)
         snapAnchor = hitNear (*hit.clip, downPos.x, grabRange);     // the attack you grabbed it by
@@ -1730,7 +1731,7 @@ void Lanes::filesDropped (const juce::StringArray& files, int x, int y)
     for (auto& path : files)
     {
         juce::File f (path);
-        if (! s.canImport (f)) continue;
+        if (! s.canImport (f) || at >= view.endTime()) continue;          // (nothing goes after the song's end)
         const auto kind = f.hasFileExtension ("mid;midi") ? TrackKind::instrument : TrackKind::audio;
         auto* t = track;
         if (t == nullptr || Session::kindOf (*t) != kind)       // below the tracks, or the wrong kind: a new track per file

@@ -187,7 +187,7 @@ struct StartWindow::Content : public juce::Component
     {
         setOpaque (true);
         list.files = StartWindow::projects (s, p, 14);
-        list.onPick = [this] (const juce::File& f) { owner.finish ([o = &owner, f] { if (o->onOpen) o->onOpen (f); }); };
+        list.onPick = [this] (const juce::File& f) { owner.finish ([o = juce::Component::SafePointer<StartWindow> (&owner), f] { if (o != nullptr && o->onOpen) o->onOpen (f); }); };
         list.onForget = [this] (const juce::File& f)
         {
             auto recent = juce::StringArray::fromLines (props.getValue ("recent"));
@@ -206,7 +206,7 @@ struct StartWindow::Content : public juce::Component
         addAndMakeVisible (openBtn);
         addAndMakeVisible (atStart);
         newBtn.onClick  = [this] { owner.finish ({}); };                     // the new, empty project is already open
-        openBtn.onClick = [this] { owner.finish ([o = &owner] { if (o->onOpenOther) o->onOpenOther(); }); };
+        openBtn.onClick = [this] { owner.finish ([o = juce::Component::SafePointer<StartWindow> (&owner)] { if (o != nullptr && o->onOpenOther) o->onOpenOther(); }); };
         atStart.setToggleState (props.getBoolValue ("showStartWindow", true), juce::dontSendNotification);
         atStart.onClick = [this] { props.setValue ("showStartWindow", atStart.getToggleState()); };
         setSize (880, 560);
@@ -344,7 +344,7 @@ juce::Array<juce::File> StartWindow::projects (Session& s, juce::PropertiesFile&
         if (f.getFileNameWithoutExtension().endsWith (".autosave")) return;              // backups aren't projects
         if (hidden.contains (f.getFullPathName())) return;
         if (f == current && s.isFresh()) return;                                         // the empty one just made
-        if (f.getSize() < 8192 && ! f.loadFileAsString().contains ("AUDIOTRACK")) return;  // an empty one left behind
+        if (f.getSize() < 8192 && ! f.loadFileAsString().contains ("<TRACK ")) return;   // an empty one left behind (no tracks at all)
         all.add (f);
     };
     for (auto& path : juce::StringArray::fromLines (p.getValue ("recent")))

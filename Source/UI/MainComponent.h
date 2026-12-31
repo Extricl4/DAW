@@ -152,9 +152,12 @@ private:
     void openProject();
 public:
     bool isStartWindowOpen() const                  { return startWindow != nullptr; }
-    void openFromOutside (const juce::File&);       // a project double-clicked in Windows while the app is open
+    void openFromOutside (const juce::File&);
+    void takeStarted();
+    void openFile (const juce::File&);       // a project double-clicked in Windows while the app is open
 private:
     void chooseProjectToOpen();
+    void saveProject();
     void saveProjectAs();
     void trackMenu (te::AudioTrack*);
     te::AudioTrack* trackById (te::EditItemID) const;

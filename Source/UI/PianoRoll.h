@@ -40,6 +40,7 @@ public:
     void setBig (bool);                                 // in its own window: bigger rows and keys (.roll.big)
     int toolIndex() const                               { return (int) tool; }
     void setToolIndex (int);                            // 0 cursor, 1 pencil, 2 eraser (keys 1, 2, 3 while the roll is active)
+    void transposeSelected (int semitones);
     void fitToView()                                    { if (clip != nullptr) { needsFit = true; resized(); repaint(); } }
     std::function<bool (const juce::KeyPress&)> onOtherKey;   // play/stop etc. still work while the roll has the keyboard
 

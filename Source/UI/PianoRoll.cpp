@@ -7,6 +7,7 @@ static bool isBlack (int n)    { n %= 12; return n == 1 || n == 3 || n == 6 || n
 static juce::String noteName (int n)
 {
     static const char* names[] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
+    n = juce::jlimit (0, 127, n);
     return juce::String (names[n % 12]) + juce::String (n / 12 - 2);
 }
 
@@ -1022,11 +1023,17 @@ void PianoRoll::mouseDrag (const juce::MouseEvent& e)
         {
             dBeat = snap (grabStart + (beat - downBeat)) - grabStart;
             auto minStart = 1e9;
-            for (auto* n : selectedNotes()) minStart = juce::jmin (minStart, n->getStartBeat().inBeats());
+            int lowest = grabPitch, highest = grabPitch;
+            for (auto* n : selectedNotes())
+            {
+                minStart = juce::jmin (minStart, n->getStartBeat().inBeats());
+                lowest = juce::jmin (lowest, n->getNoteNumber());
+                highest = juce::jmax (highest, n->getNoteNumber());
+            }
             if (minStart + dBeat < 0) dBeat = -minStart;
-            auto newPitch = juce::jlimit (0, 127, grabPitch + (yToNote (e.y) - yToNote (downPos.y)));
-            dPitch = newPitch - grabPitch;
-            play (newPitch);
+            // the notes move together and stop together at the lowest and highest key (a chord keeps its shape)
+            dPitch = juce::jlimit (-lowest, 127 - highest, yToNote (e.y) - yToNote (downPos.y));
+            play (grabPitch + dPitch);
             break;
         }
         case Mode::resize:
@@ -1199,7 +1206,8 @@ bool PianoRoll::copyNotes (bool cut)
 namespace
 {
     // the notes go in at `at` (beats into the part), `shift` semitones up; the part grows to hold them; they're selected
-    juce::Array<juce::ValueTree> putNotes (te::MidiClip& clip, const std::vector<NoteCopy>& notes, double at, int shift, juce::UndoManager* um)
+    juce::Array<juce::ValueTree> putNotes (te::MidiClip& clip, const std::vector<NoteCopy>& notes, double at, int shift, juce::UndoManager* um,
+                                           te::TimePosition songEnd)
     {
         juce::Array<juce::ValueTree> added;
         auto& seq = clip.getSequence();
@@ -1214,7 +1222,8 @@ namespace
         // past the end of the part: the part gets longer (notes outside it wouldn't play)
         const double content = clip.getContentStartBeat().inBeats();          // (note beats count from here)
         if (content + end > clip.getEndBeat().inBeats() + 1.0e-6)
-            clip.setEnd (clip.edit.tempoSequence.toTime (te::BeatPosition::fromBeats (content + end)), true);
+            if (const auto to = juce::jmin (songEnd, clip.edit.tempoSequence.toTime (te::BeatPosition::fromBeats (content + end))); to > clip.getPosition().getEnd())
+                clip.setEnd (to, true);                                           // (never past the song's end)
         return added;
     }
 }
@@ -1243,7 +1252,7 @@ bool PianoRoll::pasteNotes()
         if (rollSnap) at = std::floor (at / step() + 1.0e-6) * step();
     }
     view.session.mark ("Paste notes");
-    selected = putNotes (*clip, noteClipboard, at, shift, um());
+    selected = putNotes (*clip, noteClipboard, at, shift, um(), view.endTime());
     lastHeard = -1;
     repaint();
     return true;
@@ -1262,9 +1271,24 @@ bool PianoRoll::duplicateNotes()
     std::vector<NoteCopy> copies;
     for (auto* n : list) copies.push_back ({ n->getNoteNumber(), n->getStartBeat().inBeats() - first, n->getLengthBeats().inBeats(), n->getVelocity() });
     view.session.mark ("Duplicate notes");
-    selected = putNotes (*clip, copies, at, 0, um());
+    selected = putNotes (*clip, copies, at, 0, um(), view.endTime());
     repaint();
     return true;
+}
+
+// The selected notes up or down together: they stop together at the lowest and highest key (a chord keeps its shape).
+void PianoRoll::transposeSelected (int semitones)
+{
+    auto list = selectedNotes();
+    if (list.isEmpty()) return;
+    int lowest = 127, highest = 0;
+    for (auto* n : list) { lowest = juce::jmin (lowest, n->getNoteNumber()); highest = juce::jmax (highest, n->getNoteNumber()); }
+    const int d = juce::jlimit (-lowest, 127 - highest, semitones);
+    if (d == 0) return;
+    view.session.mark ("Transpose");
+    for (auto* n : list) n->setNoteNumber (n->getNoteNumber() + d, um());
+    lastHeard = -1;
+    play (list.getLast()->getNoteNumber(), 100, false);
 }
 
 bool PianoRoll::keyPressed (const juce::KeyPress& k)
@@ -1317,22 +1341,12 @@ bool PianoRoll::keyPressed (const juce::KeyPress& k)
     }
     if ((k.isKeyCode (juce::KeyPress::upKey) || k.isKeyCode (juce::KeyPress::downKey)) && ! selected.isEmpty())
     {
-        const int d = (k.isKeyCode (juce::KeyPress::upKey) ? 1 : -1) * (k.getModifiers().isShiftDown() ? 12 : 1);
-        view.session.mark ("Transpose");
-        int last = -1;
-        for (auto* n : selectedNotes()) { n->setNoteNumber (juce::jlimit (0, 127, n->getNoteNumber() + d), um()); last = n->getNoteNumber(); }
-        lastHeard = -1;
-        if (last >= 0) play (last, 100, false);
+        transposeSelected ((k.isKeyCode (juce::KeyPress::upKey) ? 1 : -1) * (k.getModifiers().isShiftDown() ? 12 : 1));
         return true;
     }
     if ((k == juce::KeyPress::homeKey || k == juce::KeyPress::endKey) && ! selected.isEmpty())
     {
-        const int d = k == juce::KeyPress::homeKey ? 1 : -1;   // Home: a half step up, End: a half step down
-        view.session.mark ("Transpose");
-        int last = -1;
-        for (auto* n : selectedNotes()) { n->setNoteNumber (juce::jlimit (0, 127, n->getNoteNumber() + d), um()); last = n->getNoteNumber(); }
-        lastHeard = -1;
-        if (last >= 0) play (last, 100, false);
+        transposeSelected (k == juce::KeyPress::homeKey ? 1 : -1);   // Home: a half step up, End: a half step down
         return true;
     }
     if (getParentComponent() != nullptr && dynamic_cast<juce::DocumentWindow*> (getTopLevelComponent()) != nullptr

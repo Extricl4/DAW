@@ -71,6 +71,7 @@ void AudioEditor::setClip (te::WaveAudioClip* c)
     if (watched.isValid()) watched.removeListener (this);
     clip = c;
     peakDb = -100.0f;
+    measured = {};
     watched = c != nullptr ? c->state : juce::ValueTree();
     if (watched.isValid()) watched.addListener (this);
     if (c != nullptr)
@@ -90,21 +91,43 @@ double AudioEditor::fileLen() const
 double AudioEditor::xToSec (int x) const    { auto b = body(); return (x - b.getX()) / (double) juce::jmax (1, b.getWidth()) * fileLen(); }
 int AudioEditor::secToX (double s) const    { auto b = body(); return b.getX() + (int) std::round (s / fileLen() * b.getWidth()); }
 
+// The loudest point of the part that plays.
 void AudioEditor::measurePeak()
 {
-    peakDb = -100.0f;
-    if (clip == nullptr) return;
-    auto f = clip->getOriginalFile();
-    std::unique_ptr<juce::AudioFormatReader> r (clip->edit.engine.getAudioFileFormatManager().readFormatManager.createReaderFor (f));
-    if (r == nullptr) return;
-    auto pos = clip->getPosition();
-    auto start = (juce::int64) (pos.getOffset().inSeconds() * r->sampleRate);
-    auto num = (juce::int64) (pos.getLength().inSeconds() * r->sampleRate);
-    std::vector<juce::Range<float>> levels ((size_t) juce::jmax (1, (int) r->numChannels));
-    r->readMaxLevels (start, num, levels.data(), (int) r->numChannels);
-    float peak = 0;
-    for (auto& l : levels) peak = juce::jmax (peak, std::abs (l.getStart()), std::abs (l.getEnd()));
+    if (clip == nullptr) { peakDb = -100.0f; measured = {}; return; }
+    const auto f = clip->getOriginalFile();
+    const auto pos = clip->getPosition();
+    const double len = pos.getLength().inSeconds();
+    double from = pos.getOffset().inSeconds();
+    if (clip->getIsReversed())                       // a reversed clip plays the file backwards: counted from its end
+        from = clip->getSourceLength().inSeconds() - from - len;
+    const auto part = f.getFullPathName() + "|" + juce::String (from, 6) + "|" + juce::String (len, 6);
+    if (part == measured) return;                    // the same part as last time: nothing is read again
+
+    float peak = -1.0f;
+    if (auto p = view.session.peaks != nullptr ? view.session.peaks->peaksFor (f) : nullptr)
+    {
+        // from the waveform that's already in memory (the lowest and highest of every 64 samples): no reading at all
+        using P = WavePeaks::Peaks;
+        const int bins = p->bins (false), per = p->channels * 3;
+        const int a = juce::jlimit (0, bins, (int) std::floor (from * p->sampleRate / P::fineBin));
+        const int b = juce::jlimit (a, bins, (int) std::ceil ((from + len) * p->sampleRate / P::fineBin));
+        int top = 0;
+        for (size_t i = (size_t) a * (size_t) per, end = (size_t) b * (size_t) per; i + 1 < end; i += 3)
+            top = juce::jmax (top, std::abs ((int) p->fine[i]), std::abs ((int) p->fine[i + 1]));
+        if (top < 32767) peak = (float) top / 32767.0f;       // at full scale the file may be louder still: it's read
+    }
+    if (peak < 0.0f)
+    {
+        std::unique_ptr<juce::AudioFormatReader> r (clip->edit.engine.getAudioFileFormatManager().readFormatManager.createReaderFor (f));
+        if (r == nullptr) { peakDb = -100.0f; measured = {}; return; }       // (not there yet: asked again next time)
+        std::vector<juce::Range<float>> levels ((size_t) juce::jmax (1, (int) r->numChannels));
+        r->readMaxLevels ((juce::int64) (from * r->sampleRate), (juce::int64) (len * r->sampleRate), levels.data(), (int) r->numChannels);
+        peak = 0.0f;
+        for (auto& l : levels) peak = juce::jmax (peak, std::abs (l.getStart()), std::abs (l.getEnd()));
+    }
     peakDb = peak > 0 ? juce::Decibels::gainToDecibels (peak) : -100.0f;
+    measured = part;
 }
 
 void AudioEditor::updateInfo()
@@ -394,6 +417,7 @@ void AudioEditor::mouseDrag (const juce::MouseEvent& e)
         case Mode::trimEnd:
         {
             auto dd = juce::jlimit (0.01 - len, juce::jmax (0.01 - len, total - startOff - len), d);
+            dd = juce::jmin (dd, juce::jmax (0.0, (view.endTime() - startPos.getEnd()).inSeconds()));    // not past the song's end
             clip->setEnd (startPos.getEnd() + te::TimeDuration::fromSeconds (dd), true);
             tip = juce::String::fromUTF8 ("End cropped \xc2\xb7 length ") + secs (len + dd);
             break;

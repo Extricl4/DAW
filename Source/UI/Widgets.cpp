@@ -261,11 +261,10 @@ Pop* Pop::show (std::unique_ptr<juce::Component> content, const juce::String& ti
     p->body = std::move (content);
     p->addAndMakeVisible (*p->body);
 
-    auto* catcher = new Catcher (*p);
-    host->addAndMakeVisible (catcher);
-    catcher->setBounds (host->getLocalBounds());
+    p->catcher = new Catcher (*p);
+    host->addAndMakeVisible (p->catcher);
+    p->catcher->setBounds (host->getLocalBounds());
     host->addAndMakeVisible (p);
-    p->getProperties().set ("catcher", (juce::int64) (juce::pointer_sized_int) catcher);
 
     // .pop: 6 px padding, the title row (.pop-t) on top; opens at the mouse, kept inside the window
     const int titleH = title.isNotEmpty() ? 25 : 0;
@@ -285,13 +284,12 @@ void Pop::dismiss()
     if (closing) return;
     closing = true;
     setVisible (false);
-    auto* catcher = (juce::Component*) (juce::pointer_sized_int) (juce::int64) getProperties()["catcher"];
     if (current == this) current = nullptr;
     auto cb = std::move (onClose);
     // deleted after this event is done (a click inside us may still be running)
-    juce::MessageManager::callAsync ([self = juce::Component::SafePointer<Pop> (this), catcher = juce::Component::SafePointer<juce::Component> (catcher)]
+    juce::MessageManager::callAsync ([self = juce::Component::SafePointer<Pop> (this), layer = catcher]
     {
-        delete catcher.getComponent();
+        delete layer.getComponent();
         delete self.getComponent();
     });
     if (cb) cb();

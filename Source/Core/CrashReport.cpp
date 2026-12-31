@@ -379,7 +379,7 @@ namespace
 
         void run() override
         {
-            juce::uint32 lastTick = juce::Time::getMillisecondCounter(), lastReinstall = lastTick;
+            juce::uint32 lastTick = juce::Time::getMillisecondCounter();
             bool reported = false;
             juce::File report;
             while (! threadShouldExit())
@@ -409,7 +409,6 @@ namespace
                     if (report.existsAsFile()) report.appendText (line);
                     if (newest.existsAsFile()) newest.appendText (line);
                 }
-                juce::ignoreUnused (lastReinstall);   // (the app's crash handler is put back after each plugin loads instead)
             }
         }
         const juce::uint32 limitMs;

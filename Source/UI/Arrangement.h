@@ -35,7 +35,7 @@ public:
     void renameMarker (juce::ValueTree);         // shows a box over the marker to type its name in
 private:
     ViewState& view;
-    enum class Drag { none, scrub, loopNew, loopA, loopB, loopMove, marker } drag = Drag::none;
+    enum class Drag { none, scrub, loopA, loopB, loopMove, marker } drag = Drag::none;
     struct Chip { double beat; juce::Rectangle<int> area; bool first; };
     std::vector<Chip> chips;
     struct MarkerChip { juce::ValueTree state; juce::Rectangle<int> area; };

@@ -17,12 +17,14 @@ public:
     void mouseDoubleClick (const juce::MouseEvent&) override;
     void refresh();
     bool tick();                                   // true while its meter moves
+    void showValues();
 
     te::AudioTrack::Ptr track;
     std::function<void (te::AudioTrack&)> onMenu;
     std::function<void()> onMixMap;                // the master's Mix Map button
     std::function<bool()> isMixMapOpen;
 private:
+    friend class UITest;
     ViewState& view;
     DButton mapBtn { DButton::Kind::btn, "Mix Map" };
     DButton mute { DButton::Kind::sq, "M", nullptr, DButton::Tone::m }, solo { DButton::Kind::sq, "S", nullptr, DButton::Tone::s },

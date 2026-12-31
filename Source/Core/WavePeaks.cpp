@@ -34,7 +34,7 @@ WavePeaks::Peaks WavePeaks::compute (juce::AudioFormatReader& reader, const std:
     p.length = std::max ((juce::int64) 0, reader.lengthInSamples);
     p.channels = juce::jlimit (1, Peaks::maxChannels, (int) reader.numChannels);
     const auto nb = (int) ((p.length + Peaks::fineBin - 1) / Peaks::fineBin);
-    p.fine.assign ((size_t) (nb * p.channels * 3), 0);
+    p.fine.assign ((size_t) nb * (size_t) p.channels * 3, 0);
 
     constexpr int binsPerBlock = 1024;
     juce::AudioBuffer<float> buf (p.channels, Peaks::fineBin * binsPerBlock);
@@ -112,8 +112,11 @@ bool WavePeaks::load (Peaks& p, const juce::String& key, const juce::File& f)
     if (p.sampleRate <= 0 || p.length < 0 || p.channels < 1 || p.channels > Peaks::maxChannels || nb < 0
         || (juce::int64) nb != (p.length + Peaks::fineBin - 1) / Peaks::fineBin)
         return false;
-    p.fine.assign ((size_t) nb * (size_t) p.channels * 3, 0);
-    const auto bytes = p.fine.size() * sizeof (int16_t);
+    // (the size is checked before any memory is asked for: a damaged file can't ask for the impossible)
+    const auto bytes = (size_t) nb * (size_t) p.channels * 3 * sizeof (int16_t);
+    if (in.getTotalLength() - in.getPosition() != (juce::int64) bytes || bytes > (size_t) std::numeric_limits<int>::max())
+        return false;
+    p.fine.assign (bytes / sizeof (int16_t), 0);
     if ((size_t) in.read (p.fine.data(), (int) bytes) != bytes)
         return false;
     p.makeCoarse();
@@ -129,20 +132,27 @@ struct WavePeaks::Job : public juce::ThreadPoolJob
     JobStatus runJob() override
     {
         auto peaks = std::make_shared<Peaks>();
-        if (load (*peaks, key, cache))
+        try
         {
-            cache.setLastModificationTime (juce::Time::getCurrentTime());   // still in use: keep it
-        }
-        else
-        {
-            juce::AudioFormatManager formats;
-            formats.registerBasicFormats();
-            if (std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (file)); reader != nullptr)
+            if (load (*peaks, key, cache))
             {
-                *peaks = compute (*reader, [this] { return shouldExit(); });
-                if (! shouldExit() && peaks->length > 0)
-                    save (*peaks, key, cache);
+                cache.setLastModificationTime (juce::Time::getCurrentTime());   // still in use: keep it
             }
+            else
+            {
+                juce::AudioFormatManager formats;
+                formats.registerBasicFormats();
+                if (std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (file)); reader != nullptr)
+                {
+                    *peaks = compute (*reader, [this] { return shouldExit(); });
+                    if (! shouldExit() && peaks->length > 0)
+                        save (*peaks, key, cache);
+                }
+            }
+        }
+        catch (const std::exception&)          // a file that claims an impossible length: it's drawn empty, nothing stops
+        {
+            *peaks = {};
         }
         if (! shouldExit())
             owner.finished (key, std::move (peaks));
@@ -172,8 +182,8 @@ WavePeaks::WavePeaks (juce::File cacheFolder) : folder (std::move (cacheFolder))
 WavePeaks::~WavePeaks()
 {
     stopTimer();
-    cancelPendingUpdate();
     pool.removeAllJobs (true, 4000);
+    cancelPendingUpdate();                     // (after the jobs: one may have finished while it was being stopped)
 }
 
 juce::String WavePeaks::keyFor (const juce::File& f)

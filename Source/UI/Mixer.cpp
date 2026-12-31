@@ -32,14 +32,12 @@ MixerStrip::MixerStrip (ViewState& v, te::AudioTrack* t) : track (t), view (v)
     fader.onValueChange = [this]
     {
         if (vol() != nullptr) view.session.setVolumeDb (track.get(), (float) fader.getValue());
-        fader.setTooltip ("Volume " + Fmt::db (fader.getValue(), 1) + " dB");
-        repaint (readout);
+        showValues();
     };
     pan.slider.onValueChange = [this]
     {
         if (auto* vp = vol()) vp->setPan ((float) pan.slider.getValue());
-        pan.setTag (Fmt::pan (pan.slider.getValue()));
-        pan.slider.setTooltip ("Pan " + Fmt::pan (pan.slider.getValue()));
+        showValues();
     };
 
     Theme::setKind (rename, "rn");
@@ -114,6 +112,15 @@ te::VolumeAndPanPlugin* MixerStrip::vol() const
     return track != nullptr ? track->getVolumePlugin() : view.session.edit().getMasterVolumePlugin().get();
 }
 
+// the words that go with the fader and the pan: their tooltips, the pan's tag, the dB readout
+void MixerStrip::showValues()
+{
+    fader.setTooltip ("Volume " + Fmt::db (fader.getValue(), 1) + " dB");
+    pan.setTag (Fmt::pan (pan.slider.getValue()));
+    pan.slider.setTooltip ("Pan " + Fmt::pan (pan.slider.getValue()));
+    repaint (readout);
+}
+
 void MixerStrip::refresh()
 {
     if (auto* vp = vol())
@@ -121,9 +128,7 @@ void MixerStrip::refresh()
         if (! fader.isMouseButtonDown())       fader.setValue (view.session.volumeDb (track.get()), juce::dontSendNotification);
         if (! pan.slider.isMouseButtonDown())  pan.slider.setValue (vp->getPan(), juce::dontSendNotification);
     }
-    fader.setTooltip ("Volume " + Fmt::db (fader.getValue(), 1) + " dB");
-    pan.setTag (Fmt::pan (pan.slider.getValue()));
-    pan.slider.setTooltip ("Pan " + Fmt::pan (pan.slider.getValue()));
+    showValues();
     twoMeters = true;
     shownName = track != nullptr ? track->getName() : juce::String ("Stereo Out");
     if (track == nullptr)
@@ -174,14 +179,16 @@ bool MixerStrip::tick()
                 meter.attach (&ctx->masterLevels);
         }
     }
-    // automation moves the fader and the pan while it plays
+    // Automation moves the fader and the pan while it plays. They only show it: nothing is written back (that
+    // would replace the track's own setting with the automation's value, a little rounded, many times a second).
     if (auto* vp = vol())
     {
         const auto shown = view.session.volumeDb (track.get());
-        if (! fader.isMouseButtonDown() && std::abs (fader.getValue() - shown) > 0.005)
-            fader.setValue (shown, juce::sendNotificationSync);
-        if (! pan.slider.isMouseButtonDown() && std::abs (pan.slider.getValue() - vp->getPan()) > 0.005)
-            pan.slider.setValue (vp->getPan(), juce::sendNotificationSync);
+        const bool volMoved = ! fader.isMouseButtonDown() && std::abs (fader.getValue() - shown) > 0.005;
+        const bool panMoved = ! pan.slider.isMouseButtonDown() && std::abs (pan.slider.getValue() - vp->getPan()) > 0.005;
+        if (volMoved) fader.setValue (shown, juce::dontSendNotification);
+        if (panMoved) pan.slider.setValue (vp->getPan(), juce::dontSendNotification);
+        if (volMoved || panMoved) showValues();
     }
     if (track == nullptr)
         mapBtn.setPressed (isMixMapOpen && isMixMapOpen());
