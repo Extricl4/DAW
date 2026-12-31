@@ -308,6 +308,12 @@ void MainComponent::reclaimKeyboard()
         });
         return;
     }
+    // Only when the keyboard is in this window with nobody in it holding it. A plugin's own screen, its menus and
+    // its file dialogs aren't the app's: when one of those has the keyboard the app sees "nobody has it" as well,
+    // and taking it then took it away from the plugin. Its menus closed as they opened (preset lists), and the main
+    // window became the active one behind the plugin's, so the plugin's file dialogs opened under its own window.
+    if (auto* peer = getPeer(); peer == nullptr || ! peer->isFocused())
+        return;
     auto* focused = juce::Component::getCurrentlyFocusedComponent();
     if ((focused == nullptr || focused == getTopLevelComponent()) && isShowing())
         grabKeyboardFocus();

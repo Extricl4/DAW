@@ -4,6 +4,14 @@
 #include "Core/HitFinder.h"
 #include "PluginWindows.h"
 
+namespace ForeignWindow                 // (ForeignWindow.cpp) on Windows, a window in the app that isn't the app's own
+{
+    void* make (void* parent);
+    void giveKeyboard (void*);
+    bool hasKeyboard (void*);
+    void destroy (void*);
+}
+
 class UITest : private juce::Timer
 {
 public:
@@ -23,6 +31,9 @@ private:
     te::EditItemID folderId, memberId;
     juce::String report;
     double hitTimes[3] {};                 // where the finder put the three plucks (seconds into the file)
+    bool hadKeyboard = false;              // the keyboard checks at the end
+    void* foreign = nullptr;
+    te::Plugin::Ptr windowPlugin;
 
     void say (const juce::String& s)       { std::cout << s << std::endl; report << s << "\n"; }
     void check (bool ok, const juce::String& what)
@@ -92,7 +103,12 @@ private:
 
     void timerCallback() override
     {
-        if (juce::ModalComponentManager::getInstance()->getNumModalComponents() > 0) return;
+        if (juce::ModalComponentManager::getInstance()->getNumModalComponents() > 0)
+        {
+            // (the keyboard checks at the end start with nothing open: a "couldn't load" box from the checks before is closed)
+            if (stage >= 9) juce::ModalComponentManager::getInstance()->cancelAllModalComponents();
+            return;
+        }
         ++ticks;
         switch (stage)
         {
@@ -474,6 +490,34 @@ private:
                             }
                             else
                                 check (false, "notes for the drag test");
+
+                            // the keys are the grid's rows: one key per row and level with it, at every row height.
+                            // Down the keys, near their right edge, there's a line at the bottom of each row (where the
+                            // grid has its own) and none anywhere else
+                            {
+                                const int rowBefore = r.rowH, topBefore = r.topNote;
+                                juce::String wrong;
+                                for (int h : { 8, 10, 16, 22, 30, 48 })
+                                {
+                                    r.rowH = h;
+                                    r.topNote = 72;
+                                    const auto pic = r.createComponentSnapshot (r.getLocalBounds(), true, 1.0f);
+                                    const int x = r.keyW - 4, bottom = r.gridArea().getBottom();
+                                    int rows = 0;
+                                    for (int n = r.topNote; n > 0 && r.noteToY (n) + h <= bottom; --n, ++rows)
+                                        for (int y = r.noteToY (n); y < r.noteToY (n) + h; ++y)
+                                        {
+                                            const bool line = pic.getPixelAt (x, y).getBrightness() < 0.68f;
+                                            if (line != (y == r.noteToY (n) + h - 1) && wrong.isEmpty())
+                                                wrong << "rows of " << h << ": key " << n << (line ? " has a line inside its row" : " has no line at the bottom of its row");
+                                        }
+                                    if (rows < 3 && wrong.isEmpty()) wrong << "rows of " << h << ": too few to check";
+                                }
+                                r.rowH = rowBefore;
+                                r.topNote = topBefore;
+                                check (wrong.isEmpty(), "piano roll: every key is one row of the grid and level with it, at any row height"
+                                                        + (wrong.isEmpty() ? juce::String() : " (" + wrong + ")"));
+                            }
                         }
                         mc.setRollClip (nullptr);
                     }
@@ -674,6 +718,60 @@ private:
                     check (listed.contains (small), "the start window lists a saved project with only empty tracks on it");
                     check (! listed.contains (session.getFile()), "the start window doesn't list the empty project just made");
                 }
+                stage = 9; ticks = 0;
+                break;
+            }
+            case 9:
+            {
+                // ---- the keyboard. When nobody in the main window holds it (a box closed, say), the main window takes
+                // it, so the shortcuts keep working...
+                if (ticks == 6)
+                {
+                    mc.grabKeyboardFocus();
+                    hadKeyboard = mc.hasKeyboardFocus (false);
+                    juce::Component::unfocusAllComponents();
+                }
+                if (ticks < 14) break;
+                check (hadKeyboard && mc.hasKeyboardFocus (false),
+                       "with nobody holding the keyboard in the main window, the main window takes it (shortcuts keep working)");
+               #if JUCE_WINDOWS
+                // ... but a plugin's own screen keeps it. That isn't one of the app's windows: to the app nobody has the
+                // keyboard then either, and it used to take it back. The plugin's menus closed as they opened (preset
+                // lists), and its file dialogs opened behind its window.
+                if (auto* t = session.addTrack (TrackKind::audio, -1, "Plugin window"))
+                {
+                    mc.addPluginByKey ("builtin:reverb", t);
+                    if (auto fx = Session::userPlugins (*t); ! fx.isEmpty())
+                    {
+                        windowPlugin = fx.getFirst();
+                        windowPlugin->showWindowExplicitly();
+                        if (auto* w = windowPlugin->windowState->pluginWindow.get())
+                            foreign = ForeignWindow::make (w->getWindowHandle());
+                    }
+                }
+                mc.grabKeyboardFocus();
+                hadKeyboard = mc.hasKeyboardFocus (false);
+                ForeignWindow::giveKeyboard (foreign);
+               #endif
+                stage = 10; ticks = 0;
+                break;
+            }
+            case 10:
+            {
+                if (ticks < 8) break;
+               #if JUCE_WINDOWS
+                const bool nobody = juce::Component::getCurrentlyFocusedComponent() == nullptr;      // (as the app sees it)
+                check (foreign != nullptr && hadKeyboard && nobody && ForeignWindow::hasKeyboard (foreign),
+                       "a plugin's own screen keeps the keyboard once it has it: its menus and file dialogs need that (window "
+                       + juce::String ((int) (foreign != nullptr)) + ", main had it " + juce::String ((int) hadKeyboard)
+                       + ", nobody in the app " + juce::String ((int) nobody) + ")");
+                mc.grabKeyboardFocus();
+                check (! ForeignWindow::hasKeyboard (foreign), "(the check can tell: when the main window does take the keyboard, the plugin's screen has lost it)");
+                ForeignWindow::destroy (foreign);
+                foreign = nullptr;
+                if (windowPlugin != nullptr) windowPlugin->windowState->closeWindowExplicitly();
+                windowPlugin = nullptr;
+               #endif
                 finish();
                 break;
             }

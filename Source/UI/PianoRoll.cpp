@@ -539,54 +539,51 @@ void PianoRoll::paintKeys (juce::Graphics& g)
         g.setColour (juce::Colour (0xff08090a));
         g.fillRect (namesW - 1, grid.getY(), 1, grid.getHeight());
     }
-    auto white = [&] (int n)
+    // Every key is one row of the grid and level with it, at any row height: the lines between the keys are the
+    // grid's own lines carried across. (White keys used to reach half-way into the black keys' rows, as on a real
+    // piano, so their edges fell in the middle of the grid's rows.)
+    const float blackW = std::floor (pw * 0.62f);
+    for (int n = juce::jmin (127, topNote + 1); n >= lowest; --n)
     {
-        float y = (float) noteToY (n), h = (float) rowH;
-        if (n < 127 && isBlack (n + 1)) { y -= rowH * 0.5f; h += rowH * 0.5f; }
-        if (n > 0 && isBlack (n - 1))   h += rowH * 0.5f;
-        auto r = juce::Rectangle<float> (ox, y, pw, h);
-        const bool on = lit.count (n) > 0;
-        juce::Path shape;
-        shape.addRoundedRectangle (r.getX(), r.getY(), r.getWidth(), r.getHeight(), 4.0f, 4.0f, false, true, false, true);
-        juce::ColourGradient grad (on ? juce::Colour (0xffb8333a) : juce::Colour (0xffb9bcc0), r.getX(), 0, on ? juce::Colour (0xffdf4247) : juce::Colour (0xffcfd2d5), r.getRight(), 0, false);
-        if (on)  { grad.addColour (0.22, Theme::rec); grad.addColour (0.70, juce::Colour (0xffea5459)); }
-        else     { grad.addColour (0.16, juce::Colour (0xffe4e6e8)); grad.addColour (0.62, juce::Colour (0xfff6f7f8)); grad.addColour (0.93, juce::Colour (0xffeceef0)); }
+        const auto row = juce::Rectangle<float> (ox, (float) noteToY (n), pw, (float) rowH);
+        const bool on = lit.count (n) > 0, black = isBlack (n);
+        // the white of the row: a white key's own; beside a black key a shade darker, like the grid's rows
+        juce::ColourGradient grad (juce::Colour (0xffb9bcc0), row.getX(), 0, juce::Colour (0xffcfd2d5), row.getRight(), 0, false);
+        if (on && ! black) { grad = juce::ColourGradient (juce::Colour (0xffb8333a), row.getX(), 0, juce::Colour (0xffdf4247), row.getRight(), 0, false);
+                             grad.addColour (0.22, Theme::rec); grad.addColour (0.70, juce::Colour (0xffea5459)); }
+        else if (black)    { grad.addColour (0.16, juce::Colour (0xffc4c7cb)); grad.addColour (0.62, juce::Colour (0xffd3d6d9)); grad.addColour (0.93, juce::Colour (0xffcbced2)); }
+        else               { grad.addColour (0.16, juce::Colour (0xffe4e6e8)); grad.addColour (0.62, juce::Colour (0xfff6f7f8)); grad.addColour (0.93, juce::Colour (0xffeceef0)); }
         g.setGradientFill (grad);
-        g.fillPath (shape);
-        g.setColour (juce::Colour (0xff8b8e93));
-        g.fillRect (r.withTop (r.getBottom() - 1.0f).withTrimmedRight (2.0f));
-        // its name (C3 = middle C), at the right, level with its own row; the Cs stronger
-        if (rowH >= 10 && (namesOnKeys || n % 12 == 0))          // with names off, the Cs stay (to find your way)
+        g.fillRect (row);
+        g.setColour (n % 12 == 0 ? juce::Colour (0xff5d6066) : juce::Colour (0xff8b8e93));     // (under each C: the octave line, stronger)
+        g.fillRect (row.withTop (row.getBottom() - 1.0f));
+        if (black)
+        {
+            const auto r = row.withWidth (blackW).withTrimmedBottom (1.0f);
+            g.setColour (juce::Colours::black.withAlpha (0.35f));
+            g.fillRect (r.getRight(), r.getY(), 1.0f, r.getHeight());                          // its shadow on the white
+            juce::ColourGradient dark (on ? juce::Colour (0xff7e1a1f) : juce::Colour (0xff0b0c0d), r.getX(), 0, on ? juce::Colour (0xffa82a2f) : juce::Colour (0xff1a1b1d), r.getRight(), 0, false);
+            if (on)  { dark.addColour (0.55, juce::Colour (0xffc9353a)); dark.addColour (0.88, Theme::rec); }
+            else     { dark.addColour (0.52, juce::Colour (0xff232528)); dark.addColour (0.86, juce::Colour (0xff3a3d42)); }
+            juce::Path shape;
+            const float rad = juce::jmin (3.0f, r.getHeight() * 0.25f);
+            shape.addRoundedRectangle (r.getX(), r.getY(), r.getWidth(), r.getHeight(), rad, rad, false, true, false, true);
+            g.setGradientFill (dark);
+            g.fillPath (shape);
+            g.setColour (juce::Colours::white.withAlpha (0.07f));
+            g.fillRect (r.withHeight (1.0f).withTrimmedRight (3.0f));
+            if (rowH >= 10 && namesOnKeys)
+            {
+                g.setColour (on ? juce::Colours::white : juce::Colour (0xff9a9da3));
+                g.setFont (Theme::font (big ? 10.0f : 8.5f, 600));
+                g.drawText (noteName (n), r.withTrimmedRight (5.0f), juce::Justification::centredRight, false);
+            }
+        }
+        else if (rowH >= 10 && (namesOnKeys || n % 12 == 0))     // its name (C3 = middle C) at the right; with names off, the Cs stay
         {
             g.setColour (on ? juce::Colour (0xffffe1e2) : n % 12 == 0 ? juce::Colour (0xff3d4045) : juce::Colour (0xff7d8086));
             g.setFont (Theme::font (big ? 10.5f : 9.0f, n % 12 == 0 ? 700 : 600));
-            g.drawText (noteName (n), juce::Rectangle<float> (ox, (float) noteToY (n), pw - 6.0f, (float) rowH),
-                        juce::Justification::centredRight, false);
-        }
-    };
-    for (int n = topNote + 1; n >= lowest; --n)
-        if (n <= 127 && ! isBlack (n)) white (n);
-    for (int n = topNote + 1; n >= lowest; --n)
-    {
-        if (n > 127 || ! isBlack (n)) continue;
-        auto r = juce::Rectangle<float> (ox, noteToY (n) + rowH * 0.08f, pw * 0.6f, rowH * 0.84f);
-        const bool on = lit.count (n) > 0;
-        g.setColour (juce::Colours::black.withAlpha (0.6f));
-        g.fillRoundedRectangle (r.translated (1.0f, 1.0f), 3.0f);
-        juce::ColourGradient grad (on ? juce::Colour (0xff7e1a1f) : juce::Colour (0xff0b0c0d), r.getX(), 0, on ? juce::Colour (0xffa82a2f) : juce::Colour (0xff1a1b1d), r.getRight(), 0, false);
-        if (on)  { grad.addColour (0.55, juce::Colour (0xffc9353a)); grad.addColour (0.88, Theme::rec); }
-        else     { grad.addColour (0.52, juce::Colour (0xff232528)); grad.addColour (0.86, juce::Colour (0xff3a3d42)); }
-        juce::Path shape;
-        shape.addRoundedRectangle (r.getX(), r.getY(), r.getWidth(), r.getHeight(), 3.0f, 3.0f, false, true, false, true);
-        g.setGradientFill (grad);
-        g.fillPath (shape);
-        g.setColour (juce::Colours::white.withAlpha (0.07f));
-        g.fillRect (r.withHeight (1.0f).withTrimmedRight (3.0f));
-        if (rowH >= 10 && namesOnKeys)
-        {
-            g.setColour (on ? juce::Colours::white : juce::Colour (0xff9a9da3));
-            g.setFont (Theme::font (big ? 10.0f : 8.5f, 600));
-            g.drawText (noteName (n), r.withTrimmedRight (5.0f), juce::Justification::centredRight, false);
+            g.drawText (noteName (n), row.withTrimmedRight (6.0f), juce::Justification::centredRight, false);
         }
     }
     if (namesW > 0)

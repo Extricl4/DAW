@@ -102,6 +102,7 @@ target_sources(${APP_TARGET} PRIVATE
     Source/Core/CrashReport.cpp
     Source/UI/Waveform.cpp
     Source/UI/UITest.cpp
+    Source/UI/ForeignWindow.cpp
     Source/Core/SelfTest.cpp
     Source/UI/Theme.cpp
     Source/UI/Widgets.cpp

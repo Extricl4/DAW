@@ -122,7 +122,7 @@ private:
     void changeListenerCallback (juce::ChangeBroadcaster*) override;
     void globalFocusChanged (juce::Component*) override;
 public:
-    void reclaimKeyboard();                       // nothing has the keyboard (a box closed, the window came back): take it
+    void reclaimKeyboard();                       // the keyboard is in this window but nobody in it has it (a box closed): take it
 private:
     juce::Component* bottomPanel (int tab);
 

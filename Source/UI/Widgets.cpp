@@ -141,7 +141,7 @@ void DButton::paint (juce::Graphics& g)
 
         case Kind::cbtn:
             if (over) { g.setColour (juce::Colour (0xff36383c)); tone == Tone::pw ? g.fillEllipse (r) : g.fillRoundedRectangle (r, 4.0f); }
-            drawIcon (tone == Tone::pw ? (pressed ? Theme::text : juce::Colour (0xff55585e)) : faint);
+            drawIcon (tone == Tone::pw ? (pressed ? blue : juce::Colour (0xff55585e)) : faint);      // a plugin's card: blue when it's on, grey when off
             break;
 
         case Kind::ftab:
